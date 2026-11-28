@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -319,7 +321,7 @@ func TestFloodEnds(t *testing.T) {
 				return
 			}
 		}
-	}() // and never read, so requests pile up
+	}() // serving is stalled, so requests pile up
 	if err := <-done; !errors.Is(err, ErrFlood) {
 		t.Fatalf("a flood of requests: %v", err)
 	}
@@ -677,6 +679,8 @@ func TestReplayNoHave(t *testing.T) {
 	go func() { _ = me.Serve(ctx, peer(7), ca) }()
 	haves := make(chan uint32, 1000)
 	subscribed := make(chan struct{})
+	var once sync.Once
+	asked := false
 	go func() {
 		for {
 			kind, body, err := readFrame(cb)
@@ -684,12 +688,13 @@ func TestReplayNoHave(t *testing.T) {
 				return
 			}
 			switch kind {
-			case kindInventory:
-				if inv, _ := decodeInventory(body); len(inv) == 1 && inv[0].ID == b.ID {
+			case kindInventory: // it may hear of the blob twice: ask once
+				if inv, _ := decodeInventory(body); !asked && slices.ContainsFunc(inv, func(x content.Blob) bool { return x.ID == b.ID }) {
+					asked = true
 					_ = writeFrame(cb, kindInterest, b.ID[:])
 				}
 			case kindBitfield:
-				close(subscribed)
+				once.Do(func() { close(subscribed) })
 			case kindHave:
 				_, i, _ := decodeHave(body)
 				haves <- i
