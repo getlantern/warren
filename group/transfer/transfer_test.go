@@ -162,7 +162,13 @@ func rawPeer(ctx context.Context, t *testing.T, h *Hub, hp Peer, rp Peer, b cont
 	done := make(chan error, 1)
 	go func() { done <- h.Serve(ctx, rp, ca) }()
 	r := &raw{t: t, conn: cb}
+	exited := make(chan struct{})
+	t.Cleanup(func() { // its goroutine doesn't outlive the test
+		_ = cb.Close()
+		<-exited
+	})
 	go func() {
+		defer close(exited)
 		defer cb.Close()
 		r.send(kindInventory, encodeInventory([]content.Blob{b}))
 		for {
@@ -1575,5 +1581,157 @@ func TestAdvertiseDuringRebuild(t *testing.T) {
 	}
 	if _, _, ok := h.servable(s.ID, 1); !ok {
 		t.Fatal("a rebuild begun before Advertise left the repaired blob unservable")
+	}
+}
+
+// TestRepairReannounced: a piece held with a bad proof and repaired by a
+// fetch is announced again by inventory, so a peer it was refused to (and
+// that disowned it) asks for a fresh bitfield.
+func TestRepairReannounced(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	mine := content.NewMemStore()
+	p0, _ := seedStore.Get(s.ID, 0)
+	if err := mine.Put(b, 0, p0, []content.Hash{{9}}); err != nil { // bytes right, proof wrong
+		t.Fatal(err)
+	}
+	me := hub(mine, Config{})
+	// A downstream peer, already told of the blob at its session's start.
+	ca, cb := net.Pipe()
+	go func() { _ = me.Serve(ctx, peer(7), ca) }()
+	invs := make(chan struct{}, 16)
+	go func() {
+		for {
+			kind, body, err := readFrame(cb)
+			if err != nil {
+				return
+			}
+			if kind != kindInventory {
+				continue
+			}
+			inv, _ := decodeInventory(body)
+			for _, ib := range inv {
+				if ib == b {
+					invs <- struct{}{}
+				}
+			}
+		}
+	}()
+	select {
+	case <-invs: // the initial inventory
+	case <-ctx.Done():
+		t.Fatal("no initial inventory")
+	}
+	seed := hub(seedStore, Config{})
+	link(ctx, seed, peer(1), me, peer(2))
+	if err := me.Fetch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-invs:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the repaired piece wasn't announced again")
+	}
+}
+
+// resumeRace is a store whose first Put pauses until released, and whose
+// Has of one piece, once armed, pauses until released.
+type resumeRace struct {
+	*content.MemStore
+	putPaused, putRelease chan struct{}
+	putOnce               sync.Once
+	hasAt                 uint32
+	hasArmed              atomic.Bool
+	hasBlocked, hasRel    chan struct{}
+	hasOnce               sync.Once
+}
+
+func (s *resumeRace) Put(b content.Blob, i uint32, piece []byte, proof []content.Hash) error {
+	s.putOnce.Do(func() {
+		close(s.putPaused)
+		<-s.putRelease
+	})
+	return s.MemStore.Put(b, i, piece, proof)
+}
+
+func (s *resumeRace) Has(id content.ID, i uint32) bool {
+	if i == s.hasAt && s.hasArmed.Load() {
+		s.hasOnce.Do(func() {
+			close(s.hasBlocked)
+			<-s.hasRel
+		})
+	}
+	return s.MemStore.Has(id, i)
+}
+
+// TestResumeSeesReleasedReply: a reply to a released fetch, stored while a
+// new fetch of the blob is resuming, still counts: the new fetch finishes
+// with the blob whole in the store and no peer left to ask.
+func TestResumeSeesReleasedReply(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{})
+	st := &resumeRace{MemStore: content.NewMemStore(), putPaused: make(chan struct{}), putRelease: make(chan struct{}),
+		hasAt: 1, hasBlocked: make(chan struct{}), hasRel: make(chan struct{})}
+	d1, proof1, _ := seed.servable(s.ID, 1)
+	if err := st.MemStore.Put(b, 1, d1, proof1); err != nil { // piece 1 held already
+		t.Fatal(err)
+	}
+	me := hub(st, Config{Swarm: swarm.Config{RequestTimeout: time.Hour}})
+	var once sync.Once
+	rawPeer(ctx, t, me, peer(9), peer(8), b, func(r *raw, kind byte, body []byte) {
+		if kind != kindRequest {
+			return
+		}
+		req, id, i, _ := decodeRequest(body)
+		once.Do(func() { // answers once, then never again
+			d, proof, _ := seed.servable(id, i)
+			r.send(kindPiece, encodePiece(req, id, i, proof, d))
+		})
+	})
+	ctxA, cancelA := context.WithCancel(ctx)
+	go func() { _ = me.Fetch(ctxA, b) }()
+	select {
+	case <-st.putPaused: // the reply is being stored
+	case <-ctx.Done():
+		t.Fatal("nothing was stored")
+	}
+	cancelA()
+	for gone := false; !gone; { // until the first fetch is released
+		me.mu.Lock()
+		gone = me.fetch[b.ID] == nil
+		me.mu.Unlock()
+		if ctx.Err() != nil {
+			t.Fatal("the fetch was never released")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	st.hasArmed.Store(true)
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	select { // unfixed, the resume scan has passed piece 0 and waits here
+	case <-st.hasBlocked:
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(st.putRelease)
+	for !st.MemStore.Has(b.ID, 0) { // the reply is stored
+		if ctx.Err() != nil {
+			t.Fatal("the reply was never stored")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // and its handler done
+	close(st.hasRel)
+	select {
+	case err := <-fetched:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a reply stored during the resume was missed: the fetch never finished")
 	}
 }

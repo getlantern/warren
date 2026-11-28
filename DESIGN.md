@@ -1046,8 +1046,9 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          size, piece size, readable without epoch keys) at the start, in
          pages of at most 4096 a peer adds up (keeping at most 65536 per
          session, and asking a peer at that cap about blobs it didn't
-         keep), and again when a blob's first piece arrives or a local one
-         is advertised (`Hub.Advertise`); a peer
+         keep), and again when a blob's first piece arrives, a bad piece
+         is repaired (so a peer that disowned it asks for a fresh
+         bitfield), or a local one is advertised (`Hub.Advertise`); a peer
          interested in a blob gets its bitfield, then a `Have` per new
          piece. Requests carry IDs, so a reply is paired with its request
          and a late one with an expired request isn't taken for its

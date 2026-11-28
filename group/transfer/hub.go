@@ -568,6 +568,7 @@ func (s *session) piece(p piece) error {
 		// held with a bad proof.
 		if old, err := h.cfg.Store.Get(b.ID, p.i); err != nil || !bytes.Equal(old, p.data) || !h.intact(b, p.i) {
 			_, held := h.blob(b.ID)
+			replaced := err == nil // a bad copy repaired: peers may have been refused it
 			if err := h.cfg.Store.Put(b, p.i, p.data, p.proof); err != nil {
 				// Our store failing isn't the peer's doing: the fetch
 				// fails with it, the session goes on.
@@ -580,7 +581,10 @@ func (s *session) piece(p piece) error {
 				return nil
 			}
 			stored = true
-			if !held { // its first piece: peers learn of it by inventory
+			// Its first piece: peers learn of it by inventory. A repaired one
+			// too: a peer we refused it to disowned it, and ignores our Have
+			// until an inventory has it ask for a fresh bitfield.
+			if !held || replaced {
 				h.announce(b)
 			}
 		}
@@ -861,9 +865,11 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 		// Resume from the pieces held, each checked against its stored
 		// proof: a bad one is fetched again (and replaced). A piece with no
 		// proof was sealed here, and is taken as it is. The store is read
-		// outside mu; with no fetch running nothing is stored meanwhile but
-		// a reply to a just-released fetch, which at worst is asked again.
+		// outside mu but under the put lock, held until the fetch is
+		// registered: a reply to a just-released fetch is stored either
+		// before the scan (and seen) or after (and counted by this fetch).
 		h.mu.Unlock()
+		h.put.Lock()
 		have := swarm.NewBitfield(n)
 		for i := range n {
 			if h.intact(b, i) {
@@ -875,9 +881,11 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 		if ft == nil {
 			if ft, err = h.newFetch(b, n, have); err != nil {
 				h.mu.Unlock()
+				h.put.Unlock()
 				return err
 			}
 		}
+		h.put.Unlock()
 	}
 	if ft.blob != b {
 		h.mu.Unlock()
