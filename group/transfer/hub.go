@@ -32,6 +32,9 @@ var (
 	// ErrBacklog means a session ended because its peer stopped reading
 	// what it was sent.
 	ErrBacklog = errors.New("transfer: peer not reading")
+	// ErrFlood means a session ended because its peer had more than
+	// MaxQueued requests waiting.
+	ErrFlood = errors.New("transfer: peer flooding requests")
 )
 
 const (
@@ -55,8 +58,9 @@ type Config struct {
 	// Tick is how often a fetch runs its scheduler without an event, so
 	// timed-out requests are taken back (500ms).
 	Tick time.Duration
-	// MaxQueued is how many of a peer's requests wait to be served before
-	// reading its next one waits (64).
+	// MaxQueued is how many of a peer's requests may wait to be served;
+	// an honest peer's are bounded by its pipelines, so past it the peer
+	// is flooding, and the session ends (ErrFlood) (1024).
 	MaxQueued int
 	// TreeCache is how many blobs' trees are kept for serving (64).
 	TreeCache int
@@ -70,6 +74,7 @@ type Hub struct {
 	fetch map[content.ID]*fetch
 	trees treeCache
 	build sync.Mutex // one tree rebuild at a time
+	put   sync.Mutex // a fetched piece's check-and-store, so one handler stores it
 }
 
 // New returns a Hub.
@@ -78,7 +83,7 @@ func New(cfg Config) *Hub {
 		cfg.Tick = 500 * time.Millisecond
 	}
 	if cfg.MaxQueued == 0 {
-		cfg.MaxQueued = 64
+		cfg.MaxQueued = 1024
 	}
 	if cfg.TreeCache == 0 {
 		cfg.TreeCache = 64
@@ -119,10 +124,15 @@ type session struct {
 	byPiece    map[reqKey]uint32
 	struck     bool // it struck out of a fetch
 
-	queue     chan serveReq
+	// Its requests waiting to be served, which the reader appends to and
+	// never waits on (a reader waiting on a full queue could deadlock two
+	// peers serving each other), and which of them it withdrew.
 	cmu       sync.Mutex
-	queued    map[uint32]bool // its requests waiting to be served
-	cancelled map[uint32]bool // of those, withdrawn
+	ccond     *sync.Cond
+	queue     []serveReq
+	queued    map[uint32]bool
+	cancelled map[uint32]bool
+	qclosed   bool
 }
 
 type reqKey struct {
@@ -236,8 +246,9 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	s := &session{h: h, peer: peer, conn: conn, gone: make(chan struct{}),
 		inventory: map[content.ID]content.Blob{}, interested: map[content.ID]bool{},
 		reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{},
-		queue: make(chan serveReq, h.cfg.MaxQueued), queued: map[uint32]bool{}, cancelled: map[uint32]bool{}}
+		queued: map[uint32]bool{}, cancelled: map[uint32]bool{}}
 	s.wcond = sync.NewCond(&s.wmu)
+	s.ccond = sync.NewCond(&s.cmu)
 	h.mu.Lock()
 	if old := h.peers[peer]; old != nil {
 		_ = old.conn.Close()
@@ -264,7 +275,10 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	err := s.read()
 	_ = conn.Close()
 	close(s.gone)
-	close(s.queue)
+	s.cmu.Lock()
+	s.qclosed = true
+	s.ccond.Broadcast()
+	s.cmu.Unlock()
 	s.closeWrites() // releases a server waiting on the piece budget
 	<-served
 	<-written
@@ -278,8 +292,8 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 			msgs = append(msgs, h.pump(ft)...)
 		}
 	}
+	h.send(msgs) // under mu: frames go in the order of the changes they carry
 	h.mu.Unlock()
-	h.send(msgs)
 	s.wmu.Lock()
 	backlogged := s.backlogged
 	s.wmu.Unlock()
@@ -288,7 +302,7 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 		return ErrStruckOut
 	case backlogged:
 		return ErrBacklog
-	case errors.Is(err, ErrFrame):
+	case errors.Is(err, ErrFrame), errors.Is(err, ErrFlood):
 		return err
 	case errors.Is(err, io.EOF) || ctx.Err() != nil:
 		return nil
@@ -384,8 +398,8 @@ func (s *session) handle(kind byte, body []byte) error {
 			return ErrStruckOut
 		}
 		msgs := h.pump(ft)
+		h.send(msgs) // under mu: frames go in the order of the changes they carry
 		h.mu.Unlock()
-		h.send(msgs)
 	case kindHave:
 		id, i, err := decodeHave(body)
 		if err != nil {
@@ -397,20 +411,22 @@ func (s *session) handle(kind byte, body []byte) error {
 			ft.f.PeerHas(s.peer, i)
 			msgs = h.pump(ft)
 		}
+		h.send(msgs) // under mu: frames go in the order of the changes they carry
 		h.mu.Unlock()
-		h.send(msgs)
 	case kindRequest:
 		req, id, i, err := decodeRequest(body)
 		if err != nil {
 			return err
 		}
 		s.cmu.Lock()
-		s.queued[req] = true
-		s.cmu.Unlock()
-		select { // a full queue makes reading wait: backpressure, not refusal
-		case s.queue <- serveReq{req, id, i}:
-		case <-s.gone:
+		if len(s.queue) >= h.cfg.MaxQueued {
+			s.cmu.Unlock()
+			return ErrFlood
 		}
+		s.queued[req] = true
+		s.queue = append(s.queue, serveReq{req, id, i})
+		s.ccond.Signal()
+		s.cmu.Unlock()
 	case kindCancel:
 		req, err := decodeReq(body)
 		if err != nil {
@@ -443,8 +459,8 @@ func (s *session) handle(kind byte, body []byte) error {
 				msgs = h.pump(ft)
 			}
 		}
+		h.send(msgs) // under mu: frames go in the order of the changes they carry
 		h.mu.Unlock()
-		h.send(msgs)
 		if struck {
 			return ErrStruckOut
 		}
@@ -483,27 +499,36 @@ func (s *session) piece(p piece) error {
 	}
 	b := ft.blob
 	ok := content.Verify(b.ID, b.Size, b.PieceSize, p.i, p.data, p.proof) == nil
-	if ok && !h.cfg.Store.Has(b.ID, p.i) {
-		_, held := h.blob(b.ID)
-		if err := h.cfg.Store.Put(b, p.i, p.data, p.proof); err != nil {
-			return err
+	stored := false // newly held: only then does it go out as a Have
+	if ok {
+		h.put.Lock()
+		if !h.cfg.Store.Has(b.ID, p.i) {
+			_, held := h.blob(b.ID)
+			if err := h.cfg.Store.Put(b, p.i, p.data, p.proof); err != nil {
+				h.put.Unlock()
+				return err
+			}
+			stored = true
+			if !held { // its first piece: peers learn of it by inventory
+				h.announce(b)
+			}
 		}
-		if !held { // its first piece: peers learn of it by inventory
-			h.announce(b)
-		}
+		h.put.Unlock()
 	}
 	h.mu.Lock()
 	var msgs []out
-	if ok {
+	if stored {
 		msgs = h.haves(p.id, p.i)
 	}
-	// The fetch may have been released, or released and begun again,
-	// while we verified and stored: a piece stored counts for the one
-	// running now, and only the one we asked for strikes a failure.
+	// The fetch may have been released, or released and begun again, or
+	// this session replaced by its peer's next, while we verified and
+	// stored: a good piece counts for the fetch running now whichever
+	// session brought it, and only the fetch we asked for strikes a
+	// failure.
 	cur := h.fetch[p.id]
-	if cur == nil || !s.live() || (cur != ft && !ok) {
+	if cur == nil || (cur != ft && !ok) {
+		h.send(msgs) // under mu: frames go in the order of the changes they carry
 		h.mu.Unlock()
-		h.send(msgs)
 		return nil
 	}
 	for _, q := range cur.f.Received(s.peer, p.i, len(p.data), ok) {
@@ -526,8 +551,8 @@ func (s *session) piece(p piece) error {
 	if struck {
 		s.struck = true
 	}
+	h.send(msgs) // under mu: frames go in the order of the changes they carry
 	h.mu.Unlock()
-	h.send(msgs)
 	if struck {
 		return ErrStruckOut
 	}
@@ -554,8 +579,8 @@ func (h *Hub) announce(b content.Blob) {
 	for _, s := range h.peers {
 		msgs = append(msgs, out{s, kindInventory, inv})
 	}
+	h.send(msgs) // under mu: frames go in the order of the changes they carry
 	h.mu.Unlock()
-	h.send(msgs)
 }
 
 // pump runs ft's scheduler for every peer: the requests to send, and the
@@ -600,8 +625,17 @@ func (h *Hub) pump(ft *fetch) []out {
 // serve answers the peer's queued requests, in order, skipping withdrawn
 // ones.
 func (s *session) serve() {
-	for r := range s.queue {
+	for {
 		s.cmu.Lock()
+		for len(s.queue) == 0 && !s.qclosed {
+			s.ccond.Wait()
+		}
+		if s.qclosed {
+			s.cmu.Unlock()
+			return
+		}
+		r := s.queue[0]
+		s.queue = s.queue[1:]
 		cancelled := s.cancelled[r.req]
 		delete(s.cancelled, r.req)
 		delete(s.queued, r.req)
@@ -736,8 +770,8 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 			msgs = append(msgs, out{s, kindInterest, b.ID[:]})
 		}
 	}
+	h.send(msgs) // under mu: frames go in the order of the changes they carry
 	h.mu.Unlock()
-	h.send(msgs)
 	defer h.release(ft)
 	tick := time.NewTicker(h.cfg.Tick)
 	defer tick.Stop()
@@ -750,8 +784,8 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 		case <-tick.C:
 			h.mu.Lock()
 			msgs := h.pump(ft)
+			h.send(msgs) // under mu: frames go in the order of the changes they carry
 			h.mu.Unlock()
-			h.send(msgs)
 		}
 	}
 }
@@ -775,8 +809,8 @@ func (h *Hub) release(ft *fetch) {
 			}
 		}
 	}
+	h.send(msgs) // under mu: frames go in the order of the changes they carry
 	h.mu.Unlock()
-	h.send(msgs)
 }
 
 // SetPlayhead streams blob id's fetch from piece i (swarm.Fetch.SetPlayhead).

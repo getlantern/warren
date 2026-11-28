@@ -295,45 +295,44 @@ func TestBadFrames(t *testing.T) {
 	}
 }
 
-// TestServeBackpressure: requests past MaxQueued wait to be read rather
-// than being refused: every one is answered with its piece.
-func TestServeBackpressure(t *testing.T) {
+// TestFloodEnds: more requests waiting than MaxQueued is a flood, which
+// ends the session, rather than making its reader wait.
+func TestFloodEnds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	store, s := sealed(t, data(t, 2*content.MinPieceSize))
 	h := hub(store, Config{MaxQueued: 2})
 	ca, cb := net.Pipe()
-	go func() { _ = h.Serve(ctx, peer(5), ca) }()
-	const n = 50
-	got := make(chan byte, 2*n)
+	done := make(chan error, 1)
+	go func() { done <- h.Serve(ctx, peer(5), ca) }()
 	go func() {
-		for {
-			kind, _, err := readFrame(cb)
-			if err != nil {
-				return
-			}
-			got <- kind
-		}
-	}()
-	go func() {
-		for k := range uint32(n) {
+		for k := range uint32(50) {
 			if writeFrame(cb, kindRequest, encodeRequest(k, s.ID, k%2)) != nil {
 				return
 			}
 		}
-	}()
-	pieces := 0
-	for pieces < n {
-		select {
-		case k := <-got:
-			switch k {
-			case kindPiece:
-				pieces++
-			case kindNotHave:
-				t.Fatal("a request was refused, not held back")
-			}
-		case <-ctx.Done():
-			t.Fatalf("only %d of %d requests answered", pieces, n)
+	}() // and never read, so requests pile up
+	if err := <-done; !errors.Is(err, ErrFlood) {
+		t.Fatalf("a flood of requests: %v", err)
+	}
+}
+
+// TestServeEachOther: two hubs fetching from each other at once, enough
+// to fill both sides' queues, both finish: a reader never waits on its
+// queue.
+func TestServeEachOther(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sa, blobA := sealed(t, data(t, 64*content.MinPieceSize))
+	sb, blobB := sealed(t, data(t, 64*content.MinPieceSize))
+	a, b := hub(sa, Config{MaxQueued: 64}), hub(sb, Config{MaxQueued: 64})
+	link(ctx, a, peer(1), b, peer(2))
+	errs := make(chan error, 2)
+	go func() { errs <- a.Fetch(ctx, blobOf(blobB)) }()
+	go func() { errs <- b.Fetch(ctx, blobOf(blobA)) }()
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -542,7 +541,7 @@ func TestBacklogBounded(t *testing.T) {
 	ca, cb := net.Pipe()
 	go func() { _ = h.Serve(ctx, peer(5), ca) }()
 	go func() {
-		for k := range uint32(4000) {
+		for k := range uint32(1000) { // under MaxQueued: no flood
 			if writeFrame(cb, kindRequest, encodeRequest(k, s.ID, k%8)) != nil {
 				return
 			}
@@ -639,5 +638,131 @@ func TestStallStrikeOut(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("a peer struck out by stalls stayed connected")
+	}
+}
+
+// TestReplayNoHave: a peer re-sending a piece already held makes no new
+// Have for the peers interested in it.
+func TestReplayNoHave(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 8*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{})
+	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{MinDepth: 1, MaxDepth: 1}})
+	// A watcher, interested once the blob's first piece is held, counts
+	// the Haves it gets.
+	ca, cb := net.Pipe()
+	go func() { _ = me.Serve(ctx, peer(7), ca) }()
+	haves := make(chan uint32, 1000)
+	subscribed := make(chan struct{})
+	go func() {
+		for {
+			kind, body, err := readFrame(cb)
+			if err != nil {
+				return
+			}
+			switch kind {
+			case kindInventory:
+				if inv, _ := decodeInventory(body); len(inv) == 1 && inv[0].ID == b.ID {
+					_ = writeFrame(cb, kindInterest, b.ID[:])
+				}
+			case kindBitfield:
+				close(subscribed)
+			case kindHave:
+				_, i, _ := decodeHave(body)
+				haves <- i
+			}
+		}
+	}()
+	var first []byte
+	var firstProof []content.Hash
+	var firstI uint32
+	replayed := false
+	rawPeer(ctx, t, me, peer(9), peer(8), b, func(r *raw, kind byte, body []byte) {
+		if kind != kindRequest {
+			return
+		}
+		req, id, i, _ := decodeRequest(body)
+		d, proof, _ := seed.servable(id, i)
+		switch {
+		case first == nil:
+			first, firstProof, firstI = d, proof, i
+		case !replayed: // at the second request, replay the first piece
+			replayed = true
+			select {
+			case <-subscribed:
+				for range 20 {
+					r.send(kindPiece, encodePiece(req, id, firstI, firstProof, first))
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("the watcher never subscribed")
+			}
+		}
+		r.send(kindPiece, encodePiece(req, id, i, proof, d))
+	})
+	if err := me.Fetch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	count := map[uint32]int{}
+	for len(haves) > 0 {
+		count[<-haves]++
+	}
+	if count[firstI] > 0 {
+		t.Fatalf("a replayed piece went out as a Have %d times", count[firstI])
+	}
+}
+
+// pausingStore pauses Put until released, the first time it's told to.
+type pausingStore struct {
+	*content.MemStore
+	pause   chan struct{} // closed: pause the next Put
+	paused  chan struct{} // closed when a Put has paused
+	release chan struct{}
+	once    bool
+}
+
+func (s *pausingStore) Put(b content.Blob, i uint32, piece []byte, proof []content.Hash) error {
+	select {
+	case <-s.pause:
+		if !s.once {
+			s.once = true
+			close(s.paused)
+			<-s.release
+		}
+	default:
+	}
+	return s.MemStore.Put(b, i, piece, proof)
+}
+
+// TestStoredDuringReplacement: a piece stored while its peer's session is
+// being replaced still counts toward the fetch, which completes.
+func TestStoredDuringReplacement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 100))
+	b := blobOf(s)
+	st := &pausingStore{MemStore: content.NewMemStore(), pause: make(chan struct{}), paused: make(chan struct{}), release: make(chan struct{})}
+	close(st.pause)
+	me := hub(st, Config{Swarm: swarm.Config{RequestTimeout: time.Hour}})
+	seed := hub(seedStore, Config{})
+	link(ctx, seed, peer(1), me, peer(2))
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	<-st.paused // the one piece is being stored
+	// The peer reconnects meanwhile, with a session that never answers.
+	ca, cb := net.Pipe()
+	go func() { _ = me.Serve(ctx, peer(1), ca) }()
+	go func() { _, _ = io.Copy(io.Discard, cb) }()
+	time.Sleep(50 * time.Millisecond)
+	close(st.release)
+	select {
+	case err := <-fetched:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a piece stored during the replacement didn't complete the fetch")
 	}
 }

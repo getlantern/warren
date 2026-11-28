@@ -1059,10 +1059,13 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          a whole blob's proofs come from its tree, rebuilt from its pieces,
          checked against its ID, and cached (one rebuild at a time, a
          mismatch remembered). Inventories go in pages a peer adds up.
-         Frames are length-prefixed and capped; a peer's requests past 64
-         waiting make reading it wait (backpressure, not refusal); serving
+         Frames are length-prefixed and capped, and queued in the order
+         of the changes they carry. A reader never waits: a peer with more
+         than 1024 requests waiting is flooding and is cut off; serving
          waits while 8 MiB is unread by the peer, and a peer leaving
-         32 MiB unread is cut off. A session replaced by its peer's next
+         32 MiB unread is cut off. Only a newly stored piece goes out as a
+         `Have`, and a piece stored counts for the running fetch whichever
+         session brought it. A session replaced by its peer's next
          gives its requests back; a bitfield is queued before any `Have`
          after it; a peer that disowns too many pieces (`NotHave`) is
          struck, as one that strikes out by stalls is cut off;
