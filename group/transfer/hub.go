@@ -37,6 +37,9 @@ var (
 	// ErrFlood means a session ended because its peer had more than
 	// MaxQueued requests waiting.
 	ErrFlood = errors.New("transfer: peer flooding requests")
+	// ErrConflict means a fetch named a blob already being fetched with
+	// another size or piece size (only one can make its ID).
+	ErrConflict = errors.New("transfer: conflicting blob description")
 	// ErrDeleted means a fetch's pieces were deleted from the store while
 	// it ran, so the blob isn't whole after all.
 	ErrDeleted = errors.New("transfer: fetched pieces deleted")
@@ -547,7 +550,7 @@ func (s *session) piece(p piece) error {
 	hasRetry := false
 	if rk, has := s.reqs[p.req]; has && rk == k {
 		s.forget(p.req, k)
-		current = true
+		current = s.live() // a replaced session's request is no longer the scheduler's
 	}
 	if req, has := s.byPiece[k]; has && ok {
 		s.forget(req, k)
@@ -560,9 +563,10 @@ func (s *session) piece(p piece) error {
 	stored := false // newly held: only then does it go out as a Have
 	if ok {
 		h.put.Lock()
-		// Stored unless these very bytes already are: a replay is a no-op,
-		// but a verified piece replaces bad bytes held for it.
-		if old, err := h.cfg.Store.Get(b.ID, p.i); err != nil || !bytes.Equal(old, p.data) {
+		// Stored unless these very bytes already are, intact: a replay is a
+		// no-op, but a verified piece replaces bad bytes, or good bytes
+		// held with a bad proof.
+		if old, err := h.cfg.Store.Get(b.ID, p.i); err != nil || !bytes.Equal(old, p.data) || !h.intact(b, p.i) {
 			_, held := h.blob(b.ID)
 			if err := h.cfg.Store.Put(b, p.i, p.data, p.proof); err != nil {
 				// Our store failing isn't the peer's doing: the fetch
@@ -617,6 +621,14 @@ func (s *session) piece(p piece) error {
 				qs.forget(req, k)
 				msgs = append(msgs, out{qs, kindCancel, encodeReq(req)})
 			}
+		}
+	}
+	// A replaced session's piece also settles the retry its replacement
+	// was asked, which the scheduler (keyed by peer) just dropped.
+	if ns := h.peers[s.peer]; ok && ns != nil && ns != s {
+		if req, has := ns.byPiece[k]; has {
+			ns.forget(req, k)
+			msgs = append(msgs, out{ns, kindCancel, encodeReq(req)})
 		}
 	}
 	struck := cur.f.StruckOut(s.peer)
@@ -821,11 +833,12 @@ func (h *Hub) intact(b content.Blob, i uint32) bool {
 }
 
 // bitfield is the pieces of b the store holds.
+// It costs what's stored, not the blob's size (Store.Pieces).
 func (h *Hub) bitfield(b content.Blob) *swarm.Bitfield {
 	n, _ := content.Pieces(b.Size, b.PieceSize)
 	bf := swarm.NewBitfield(n)
-	for i := range n {
-		if h.cfg.Store.Has(b.ID, i) {
+	for _, i := range h.cfg.Store.Pieces(b.ID) {
+		if i < n {
 			bf.Set(i)
 		}
 	}
@@ -842,6 +855,10 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 	}
 	h.mu.Lock()
 	ft := h.fetch[b.ID]
+	if ft != nil && ft.blob != b {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: %x", ErrConflict, b.ID[:8])
+	}
 	if ft == nil {
 		// Resume from the pieces held, each checked against its stored
 		// proof: a bad one is fetched again (and replaced). A piece with no

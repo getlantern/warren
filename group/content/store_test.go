@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -259,5 +260,24 @@ func TestInfo(t *testing.T) {
 	_ = w.Commit(Blob{ID: ID{4}})
 	if _, ok := store.Info(ID{4}); ok {
 		t.Fatal("a pieceless blob described")
+	}
+}
+
+// TestStorePieces: the pieces held are listed, and only those.
+func TestStorePieces(t *testing.T) {
+	store := NewMemStore()
+	b := Blob{ID: ID{5}, Size: 4 * MinPieceSize, PieceSize: MinPieceSize}
+	for _, i := range []uint32{3, 1} {
+		if err := store.Put(b, i, []byte("x"), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := store.Pieces(b.ID)
+	slices.Sort(got)
+	if !slices.Equal(got, []uint32{1, 3}) {
+		t.Fatalf("pieces %v", got)
+	}
+	if store.Pieces(ID{6}) != nil {
+		t.Fatal("pieces of an unknown blob")
 	}
 }

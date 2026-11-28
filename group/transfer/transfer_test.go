@@ -809,13 +809,14 @@ type pausingStore struct {
 	paused  chan struct{} // closed when a Put has paused
 	release chan struct{}
 	once    bool
+	at      uint32 // the piece it paused on
 }
 
 func (s *pausingStore) Put(b content.Blob, i uint32, piece []byte, proof []content.Hash) error {
 	select {
 	case <-s.pause:
 		if !s.once {
-			s.once = true
+			s.once, s.at = true, i
 			close(s.paused)
 			<-s.release
 		}
@@ -870,7 +871,8 @@ func TestStoredDuringReplacement(t *testing.T) {
 	}
 }
 
-// slowHas is a store whose Has waits, once armed, until released.
+// slowHas is a store whose Pieces (the bitfield snapshot's scan) waits,
+// once armed, until released.
 type slowHas struct {
 	*content.MemStore
 	armed    chan struct{}
@@ -879,7 +881,7 @@ type slowHas struct {
 	blockOne sync.Once
 }
 
-func (s *slowHas) Has(id content.ID, i uint32) bool {
+func (s *slowHas) Pieces(id content.ID) []uint32 {
 	select {
 	case <-s.armed:
 		s.blockOne.Do(func() {
@@ -888,7 +890,7 @@ func (s *slowHas) Has(id content.ID, i uint32) bool {
 		})
 	default:
 	}
-	return s.MemStore.Has(id, i)
+	return s.MemStore.Pieces(id)
 }
 
 // TestSnapshotNotUnderHubLock: while a store scan for one peer's bitfield
@@ -1314,5 +1316,107 @@ func TestAdvertiseClearsBadTree(t *testing.T) {
 	h.Advertise(blobOf(s))
 	if _, _, ok := h.servable(s.ID, 1); !ok {
 		t.Fatal("after Advertise, a repaired blob isn't served")
+	}
+}
+
+// TestConflictingFetch: a fetch naming a blob already being fetched with
+// another size is refused, not joined.
+func TestConflictingFetch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, s := sealed(t, data(t, 3*content.MinPieceSize))
+	me := hub(content.NewMemStore(), Config{})
+	go func() { _ = me.Fetch(ctx, blobOf(s)) }()
+	for ready := false; !ready; {
+		me.mu.Lock()
+		ready = me.fetch[s.ID] != nil
+		me.mu.Unlock()
+		if ctx.Err() != nil {
+			t.Fatal("the first fetch never began")
+		}
+	}
+	other := blobOf(s)
+	other.Size--
+	if err := me.Fetch(ctx, other); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a conflicting fetch: %v", err)
+	}
+}
+
+// TestBadProofRepaired: good bytes held with a corrupt proof are fetched
+// again and stored with the right proof, so they're served.
+func TestBadProofRepaired(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	mine := content.NewMemStore()
+	p0, _ := seedStore.Get(s.ID, 0)
+	if err := mine.Put(b, 0, p0, []content.Hash{{9}}); err != nil { // bytes right, proof wrong
+		t.Fatal(err)
+	}
+	seed, me := hub(seedStore, Config{}), hub(mine, Config{})
+	link(ctx, seed, peer(1), me, peer(2))
+	if err := me.Fetch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := me.servable(s.ID, 0); !ok {
+		t.Fatal("the piece with a bad proof wasn't repaired")
+	}
+}
+
+// TestReplacementRetryCancelled: a piece an old session stores after its
+// peer reconnected, and the replacement was asked again for it, cancels
+// that retry at the replacement.
+func TestReplacementRetryCancelled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// Two pieces: the replacement never answers, so the fetch stays open
+	// and only the settled piece's retry can be cancelled.
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	st := &pausingStore{MemStore: content.NewMemStore(), pause: make(chan struct{}), paused: make(chan struct{}), release: make(chan struct{})}
+	close(st.pause)
+	me := hub(st, Config{Swarm: swarm.Config{RequestTimeout: time.Hour, MinDepth: 2, MaxDepth: 2}})
+	seed := hub(seedStore, Config{})
+	link(ctx, seed, peer(1), me, peer(2))
+	go func() { _ = me.Fetch(ctx, b) }()
+	select {
+	case <-st.paused: // the old session's piece is being stored
+	case <-ctx.Done():
+		t.Fatal("nothing was stored")
+	}
+	// The peer reconnects; the replacement advertises the blob and is
+	// asked for the piece again.
+	stored := st.at // the piece being stored
+	retried, cancelled := make(chan [2]uint32, 8), make(chan uint32, 8)
+	rawPeer(ctx, t, me, peer(2), peer(1), b, func(r *raw, kind byte, body []byte) {
+		switch kind {
+		case kindRequest:
+			req, _, i, _ := decodeRequest(body)
+			retried <- [2]uint32{req, i}
+		case kindCancel:
+			req, _ := decodeReq(body)
+			cancelled <- req
+		}
+	})
+	var retry uint32
+	for found := false; !found; {
+		select {
+		case r := <-retried:
+			if r[1] == stored {
+				retry, found = r[0], true
+			}
+		case <-ctx.Done():
+			t.Fatal("the replacement was never asked for the piece being stored")
+		}
+	}
+	close(st.release)
+	select {
+	case c := <-cancelled:
+		if c != retry {
+			t.Fatalf("cancelled %d, the retry was %d", c, retry)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the replacement's retry wasn't cancelled")
 	}
 }

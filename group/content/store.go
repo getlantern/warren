@@ -36,6 +36,9 @@ type Store interface {
 	Blobs() []Blob
 	// Info describes blob id, if at least a piece of it is stored.
 	Info(id ID) (Blob, bool)
+	// Pieces lists the pieces of blob id stored, in no order: as costly
+	// as what's stored, not the blob's size.
+	Pieces(id ID) []uint32
 	// Delete drops blob id, if held.
 	Delete(id ID) error
 }
@@ -141,6 +144,21 @@ func (s *MemStore) Info(id ID) (Blob, bool) {
 		return mb.info, true
 	}
 	return Blob{}, false
+}
+
+// Pieces lists the pieces of blob id stored.
+func (s *MemStore) Pieces(id ID) []uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mb := s.blobs[id]
+	if mb == nil {
+		return nil
+	}
+	out := make([]uint32, 0, len(mb.pieces))
+	for i := range mb.pieces {
+		out = append(out, i)
+	}
+	return out
 }
 
 // Delete drops blob id.
