@@ -1043,8 +1043,11 @@ line, B runs alongside it, C waits on device time, D is maintenance.
    2. the wire protocol, in two parts:
       1. `group/transfer` (built): sessions over any stream with a peer
          the caller authenticated. A side sends its inventory (blob ID,
-         size, piece size, readable without epoch keys; at most 4096) at
-         the start and again when a blob's first piece arrives; a peer
+         size, piece size, readable without epoch keys) at the start, in
+         pages of at most 4096 a peer adds up (keeping at most 65536 per
+         session, and asking a peer at that cap about blobs it didn't
+         keep), and again when a blob's first piece arrives or a local one
+         is advertised (`Hub.Advertise`); a peer
          interested in a blob gets its bitfield, then a `Have` per new
          piece. Requests carry IDs, so a reply is paired with its request
          and a late one with an expired request isn't taken for its
@@ -1061,14 +1064,18 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          cached; every piece is verified with its proof before it's sent (one rebuild at a time, a
          mismatch remembered). Inventories go in pages a peer adds up.
          Frames are length-prefixed and capped, and queued in the order
-         of the changes they carry. A reader never waits: a peer with more
+         of the changes they carry, control frames ahead of pieces (so a
+         request isn't timed out waiting behind pieces we're sending). A
+         reader never waits: a peer with more
          than 1024 requests waiting is flooding and is cut off, and a hub
          keeps at most 512 requests outstanding to a peer across all its
          fetches, so peers on the defaults never flood each other; serving
          waits while 8 MiB is unread by the peer, and a peer leaving
          32 MiB unread is cut off. Only a newly stored piece goes out as a
          `Have`, and a piece stored counts for the running fetch whichever
-         session brought it. A session replaced by its peer's next
+         session brought it. Our own store failing fails the fetch with
+         its error, not the session; pieces deleted mid-fetch make it fail
+         (`ErrDeleted`) rather than report a whole blob. A session replaced by its peer's next
          gives its requests back; a bitfield is queued before any `Have`
          after it; a peer that disowns too many pieces (`NotHave`) is
          struck, as one that strikes out by stalls is cut off;

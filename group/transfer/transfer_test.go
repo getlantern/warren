@@ -10,6 +10,7 @@ import (
 	"net"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -227,40 +228,33 @@ func TestWithholdingCancelled(t *testing.T) {
 	seedStore, s := sealed(t, d)
 	b := blobOf(s)
 	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 200 * time.Millisecond}})
-	cancels := make(chan uint32, 64)
-	requested := make(chan uint32, 64)
+	frames := make(chan [2]uint32, 128) // kind, req: in wire order
 	rawPeer(ctx, t, me, peer(9), peer(8), b, func(r *raw, kind byte, body []byte) {
 		switch kind {
 		case kindRequest:
 			req, _, _, _ := decodeRequest(body)
-			requested <- req
+			frames <- [2]uint32{uint32(kind), req}
 		case kindCancel:
 			req, _ := decodeReq(body)
-			cancels <- req
+			frames <- [2]uint32{uint32(kind), req}
 		}
 	})
 	fetched := make(chan error, 1)
 	go func() { fetched <- me.Fetch(ctx, b) }()
 	asked := map[uint32]bool{}
-	select {
-	case req := <-requested:
-		asked[req] = true
-	case <-ctx.Done():
-		t.Fatal("nothing was requested")
-	}
-	for {
+	for cancelled := false; !cancelled; {
 		select {
-		case req := <-requested:
-			asked[req] = true
-			continue
-		case req := <-cancels:
-			if !asked[req] {
-				t.Fatalf("cancelled request %d, never asked", req)
+		case f := <-frames:
+			if byte(f[0]) == kindRequest {
+				asked[f[1]] = true
+			} else if !asked[f[1]] {
+				t.Fatalf("cancelled request %d, never asked", f[1])
+			} else {
+				cancelled = true
 			}
 		case <-ctx.Done():
 			t.Fatal("a withheld request was never cancelled")
 		}
-		break
 	}
 	seed := hub(seedStore, Config{})
 	link(ctx, seed, peer(1), me, peer(9))
@@ -409,19 +403,51 @@ func FuzzDecode(f *testing.F) {
 
 // TestRelayWhileFetching: a peer linked only to one that's itself still
 // fetching gets the blob through it: the inventory sent with its first
-// piece, then a Have for each after.
+// piece, a bitfield of what it holds by then, and a Have for each after.
+// The seed holds its later pieces back until the downstream peer has
+// subscribed at the relay, so those can only reach it by Have.
 func TestRelayWhileFetching(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	d := data(t, 6*content.MinPieceSize)
 	seedStore, s := sealed(t, d)
 	b := blobOf(s)
-	seed, mid, end := hub(seedStore, Config{}), hub(content.NewMemStore(), Config{}), hub(content.NewMemStore(), Config{})
+	seed := hub(seedStore, Config{})
+	mid, end := hub(content.NewMemStore(), Config{}), hub(content.NewMemStore(), Config{})
 	link(ctx, mid, peer(2), end, peer(3))
 	endDone := make(chan error, 1)
 	go func() { endDone <- end.Fetch(ctx, b) }()
-	time.Sleep(50 * time.Millisecond) // end is interested before mid holds anything
-	link(ctx, seed, peer(1), mid, peer(2))
+	subscribed := make(chan struct{})
+	go func() { // end has subscribed at mid: mid queued it a partial bitfield
+		for ctx.Err() == nil {
+			mid.mu.Lock()
+			sess := mid.peers[peer(3)]
+			ok := sess != nil && sess.interested[b.ID]
+			mid.mu.Unlock()
+			if ok {
+				close(subscribed)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	first := true
+	rawPeer(ctx, t, mid, peer(2), peer(1), b, func(r *raw, kind byte, body []byte) {
+		if kind != kindRequest {
+			return
+		}
+		req, id, i, _ := decodeRequest(body)
+		if !first {
+			select {
+			case <-subscribed:
+			case <-ctx.Done():
+				return
+			}
+		}
+		first = false
+		p, proof, _ := seed.servable(id, i)
+		r.send(kindPiece, encodePiece(req, id, i, proof, p))
+	})
 	if err := mid.Fetch(ctx, b); err != nil {
 		t.Fatal(err)
 	}
@@ -581,10 +607,24 @@ func TestBacklogBounded(t *testing.T) {
 			}
 		}
 	}()
-	time.Sleep(500 * time.Millisecond) // it reads nothing
-	h.mu.Lock()
-	sess := h.peers[peer(5)]
-	h.mu.Unlock()
+	// It reads nothing: wait until a backlog of pieces has built up, then
+	// a little longer, and measure it.
+	var sess *session
+	for held := 0; held < pieceBudget/2; {
+		if ctx.Err() != nil {
+			t.Fatal("no backlog ever built up")
+		}
+		h.mu.Lock()
+		sess = h.peers[peer(5)]
+		h.mu.Unlock()
+		if sess != nil {
+			sess.wmu.Lock()
+			held = sess.bytes
+			sess.wmu.Unlock()
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
 	sess.wmu.Lock()
 	held := sess.bytes
 	sess.wmu.Unlock()
@@ -1040,5 +1080,119 @@ func TestWriteErrorReported(t *testing.T) {
 	err := h.Serve(ctx, peer(5), &failWrites{closed: make(chan struct{})})
 	if err == nil || err.Error() != "write failed" {
 		t.Fatalf("a session ended by a failed write: %v", err)
+	}
+}
+
+// TestControlAheadOfPieces: a control frame queued behind a backlog of
+// pieces goes out first.
+func TestControlAheadOfPieces(t *testing.T) {
+	s := &session{conn: nopConn{}}
+	s.wcond = sync.NewCond(&s.wmu)
+	s.wmu.Lock()
+	s.enqueue(frame(kindPiece, make([]byte, 100)), true)
+	s.enqueue(frame(kindPiece, make([]byte, 100)), true)
+	s.enqueue(frame(kindRequest, encodeRequest(1, content.ID{}, 0)), false)
+	s.wmu.Unlock()
+	var w recordConn
+	s.conn = &w
+	s.wmu.Lock()
+	s.wclosed = true
+	s.wcond.Broadcast()
+	s.wmu.Unlock()
+	s.write()
+	if len(w.kinds) != 3 || w.kinds[0] != kindRequest {
+		t.Fatalf("frames went out as %v, the request not first", w.kinds)
+	}
+}
+
+type nopConn struct{}
+
+func (nopConn) Read([]byte) (int, error)    { return 0, io.EOF }
+func (nopConn) Write(b []byte) (int, error) { return len(b), nil }
+func (nopConn) Close() error                { return nil }
+
+type recordConn struct{ kinds []byte }
+
+func (r *recordConn) Read([]byte) (int, error) { return 0, io.EOF }
+func (r *recordConn) Write(b []byte) (int, error) {
+	r.kinds = append(r.kinds, b[4])
+	return len(b), nil
+}
+func (r *recordConn) Close() error { return nil }
+
+// failingPut is a store whose Put fails.
+type failingPut struct{ *content.MemStore }
+
+func (failingPut) Put(content.Blob, uint32, []byte, []content.Hash) error {
+	return errors.New("disk full")
+}
+
+// TestStoreFailureFailsFetch: our store failing fails the fetch, with its
+// error, and doesn't end the healthy session it came over.
+func TestStoreFailureFailsFetch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	seed, me := hub(seedStore, Config{}), hub(failingPut{content.NewMemStore()}, Config{})
+	ea, eb := link(ctx, seed, peer(1), me, peer(2))
+	if err := me.Fetch(ctx, blobOf(s)); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("a fetch whose store fails: %v", err)
+	}
+	select {
+	case err := <-ea:
+		t.Fatalf("the session ended: %v", err)
+	case err := <-eb:
+		t.Fatalf("the session ended: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestAdvertise: a blob sealed after a session began reaches the peer by
+// Advertise, and the peer can fetch it.
+func TestAdvertise(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store := content.NewMemStore()
+	seed, me := hub(store, Config{}), hub(content.NewMemStore(), Config{})
+	link(ctx, seed, peer(1), me, peer(2))
+	time.Sleep(20 * time.Millisecond) // the (empty) inventories are exchanged
+	d := data(t, 3*content.MinPieceSize)
+	s, err := content.SealTo(store, bytes.NewReader(d), content.MinPieceSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed.Advertise(blobOf(s))
+	if err := me.Fetch(ctx, blobOf(s)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readBack(t, me.cfg.Store, s), d) {
+		t.Fatal("fetched blob differs")
+	}
+}
+
+// deletingStore deletes the blob after its first Put.
+type deletingStore struct {
+	*content.MemStore
+	once sync.Once
+}
+
+func (d *deletingStore) Put(b content.Blob, i uint32, p []byte, proof []content.Hash) error {
+	err := d.MemStore.Put(b, i, p, proof)
+	if i == 0 {
+		d.once.Do(func() { _ = d.Delete(b.ID) })
+	}
+	return err
+}
+
+// TestDeletedDuringFetch: pieces deleted from the store mid-fetch make the
+// fetch fail rather than report a whole blob.
+func TestDeletedDuringFetch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 3*content.MinPieceSize))
+	seed, me := hub(seedStore, Config{}), hub(&deletingStore{MemStore: content.NewMemStore()}, Config{Swarm: swarm.Config{MinDepth: 1, MaxDepth: 1}})
+	link(ctx, seed, peer(1), me, peer(2))
+	if err := me.Fetch(ctx, blobOf(s)); !errors.Is(err, ErrDeleted) {
+		t.Fatalf("a fetch whose pieces were deleted: %v", err)
 	}
 }

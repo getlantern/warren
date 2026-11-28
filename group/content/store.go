@@ -124,7 +124,9 @@ func (s *MemStore) Blobs() []Blob {
 	defer s.mu.Unlock()
 	out := make([]Blob, 0, len(s.blobs))
 	for _, mb := range s.blobs {
-		out = append(out, mb.info)
+		if len(mb.pieces) > 0 { // a commit with no pieces holds nothing
+			out = append(out, mb.info)
+		}
 	}
 	return out
 }

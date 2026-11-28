@@ -228,12 +228,15 @@ func TestMemStorePut(t *testing.T) {
 		t.Fatal(err)
 	}
 	blobs := store.Blobs()
-	if len(blobs) != 2 {
-		t.Fatalf("listed %v", blobs)
+	want := map[Blob]bool{b: true, {ID: s.ID, Size: s.Size, PieceSize: s.PieceSize}: true}
+	if len(blobs) != 2 || !want[blobs[0]] || !want[blobs[1]] || blobs[0] == blobs[1] {
+		t.Fatalf("listed %v, want %v", blobs, want)
 	}
-	for _, l := range blobs {
-		if l.ID == s.ID && (l.Size != s.Size || l.PieceSize != s.PieceSize) {
-			t.Fatalf("sealed blob listed as %+v", l)
-		}
+	w, _ := store.Create()
+	if err := w.Commit(Blob{ID: ID{8}, Size: 1, PieceSize: MinPieceSize}); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.Blobs()) != 2 {
+		t.Fatal("a commit with no pieces is listed")
 	}
 }

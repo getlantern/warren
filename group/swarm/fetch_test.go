@@ -1015,23 +1015,24 @@ func TestNotHave(t *testing.T) {
 	f.NotHave("x", 0) // unknown peer: ignored
 }
 
-// TestDisownsStrike: past freeDisowns, each NotHave is a strike.
+// TestDisownsStrike: the first freeDisowns NotHave answers are free; each
+// after is a strike.
 func TestDisownsStrike(t *testing.T) {
 	c := &clock{t: time.Unix(0, 0)}
 	f := newFetch(t, 64, c, Config{MinDepth: 1, MaxDepth: 1, MaxStrikes: 2})
 	setPeer(t, f, "p", full(64))
-	for k := range freeDisowns + 2 {
+	for k := 1; k <= freeDisowns+2; k++ {
 		got := f.Next("p")
-		if len(got) == 0 {
-			if f.StruckOut("p") {
-				break
-			}
-			t.Fatalf("round %d: asked for nothing", k)
+		if len(got) != 1 {
+			t.Fatalf("disown %d: asked for %v", k, got)
 		}
 		f.NotHave("p", got[0])
+		if want := max(0, k-freeDisowns); f.Strikes("p") != want {
+			t.Fatalf("after disown %d: %d strikes, want %d", k, f.Strikes("p"), want)
+		}
 	}
-	if !f.StruckOut("p") || f.Strikes("p") != 2 {
-		t.Fatalf("after %d disowns: %d strikes", freeDisowns+2, f.Strikes("p"))
+	if !f.StruckOut("p") {
+		t.Fatal("not struck out")
 	}
 }
 

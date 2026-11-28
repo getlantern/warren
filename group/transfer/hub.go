@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -35,6 +36,9 @@ var (
 	// ErrFlood means a session ended because its peer had more than
 	// MaxQueued requests waiting.
 	ErrFlood = errors.New("transfer: peer flooding requests")
+	// ErrDeleted means a fetch's pieces were deleted from the store while
+	// it ran, so the blob isn't whole after all.
+	ErrDeleted = errors.New("transfer: fetched pieces deleted")
 )
 
 const (
@@ -102,6 +106,17 @@ type fetch struct {
 	f       *swarm.Fetch[Peer]
 	waiters int
 	done    chan struct{}
+	err     error // why it failed, if done without the blob whole
+}
+
+// finish ends ft, with err if it failed. mu held.
+func (ft *fetch) finish(err error) {
+	select {
+	case <-ft.done:
+	default:
+		ft.err = err
+		close(ft.done)
+	}
 }
 
 // session is one peer's stream; mu (the Hub's) held for the maps and
@@ -114,10 +129,13 @@ type session struct {
 
 	// Frames to write, by the writer goroutine, so a reader never blocks
 	// on a write (both sides' readers writing at once would deadlock).
+	// Control frames go ahead of pieces, so a request isn't timed out for
+	// waiting behind megabytes of pieces we're sending the peer.
 	wmu        sync.Mutex
 	wcond      *sync.Cond
-	pending    [][]byte
-	bytes      int // pending's
+	control    [][]byte
+	pending    [][]byte // pieces
+	bytes      int      // both queues
 	wclosed    bool
 	backlogged bool  // the peer stopped reading
 	werr       error // the write that failed, if one did
@@ -166,7 +184,7 @@ func (s *session) send(kind byte, body []byte) {
 	f := frame(kind, body)
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	s.enqueue(f)
+	s.enqueue(f, false)
 }
 
 // sendPiece queues a piece frame, first waiting while pieceBudget's worth
@@ -178,11 +196,11 @@ func (s *session) sendPiece(body []byte) {
 	for s.bytes > pieceBudget && !s.wclosed {
 		s.wcond.Wait()
 	}
-	s.enqueue(f)
+	s.enqueue(f, true)
 }
 
-// enqueue queues f. wmu held.
-func (s *session) enqueue(f []byte) {
+// enqueue queues f, a piece or a control frame. wmu held.
+func (s *session) enqueue(f []byte, piece bool) {
 	if s.wclosed {
 		return
 	}
@@ -192,7 +210,11 @@ func (s *session) enqueue(f []byte) {
 		s.wcond.Broadcast()
 		return
 	}
-	s.pending = append(s.pending, f)
+	if piece {
+		s.pending = append(s.pending, f)
+	} else {
+		s.control = append(s.control, f)
+	}
 	s.bytes += len(f)
 	s.wcond.Broadcast()
 }
@@ -209,16 +231,23 @@ func frame(kind byte, body []byte) []byte {
 func (s *session) write() {
 	for {
 		s.wmu.Lock()
-		for len(s.pending) == 0 && !s.wclosed {
+		for len(s.control) == 0 && len(s.pending) == 0 && !s.wclosed {
 			s.wcond.Wait()
 		}
-		if len(s.pending) == 0 {
+		var f []byte
+		switch {
+		case len(s.control) > 0:
+			f = s.control[0]
+			s.control[0] = nil
+			s.control = s.control[1:]
+		case len(s.pending) > 0:
+			f = s.pending[0]
+			s.pending[0] = nil
+			s.pending = s.pending[1:]
+		default:
 			s.wmu.Unlock()
 			return
 		}
-		f := s.pending[0]
-		s.pending[0] = nil
-		s.pending = s.pending[1:]
 		s.wmu.Unlock()
 		_, err := s.conn.Write(f)
 		s.wmu.Lock()
@@ -239,7 +268,7 @@ func (s *session) write() {
 func (s *session) closeWrites() {
 	s.wmu.Lock()
 	s.wclosed = true
-	s.pending, s.bytes = nil, 0
+	s.control, s.pending, s.bytes = nil, nil, 0
 	s.wcond.Broadcast()
 	s.wmu.Unlock()
 }
@@ -521,8 +550,15 @@ func (s *session) piece(p piece) error {
 		if !h.cfg.Store.Has(b.ID, p.i) {
 			_, held := h.blob(b.ID)
 			if err := h.cfg.Store.Put(b, p.i, p.data, p.proof); err != nil {
+				// Our store failing isn't the peer's doing: the fetch
+				// fails with it, the session goes on.
 				h.put.Unlock()
-				return err
+				h.mu.Lock()
+				if cur := h.fetch[p.id]; cur != nil {
+					cur.finish(fmt.Errorf("transfer: storing piece %d: %w", p.i, err))
+				}
+				h.mu.Unlock()
+				return nil
 			}
 			stored = true
 			if !held { // its first piece: peers learn of it by inventory
@@ -557,11 +593,7 @@ func (s *session) piece(p piece) error {
 	}
 	struck := cur.f.StruckOut(s.peer)
 	if cur.f.Done() {
-		select {
-		case <-cur.done:
-		default:
-			close(cur.done)
-		}
+		cur.finish(nil)
 	}
 	msgs = append(msgs, h.pump(cur)...)
 	if struck {
@@ -585,6 +617,11 @@ func (h *Hub) haves(id content.ID, i uint32) []out {
 	}
 	return msgs
 }
+
+// Advertise tells every peer the store now holds blob b (sealed here, say,
+// rather than fetched), so a peer's fetch of it can ask us. Sessions begun
+// later list it in their inventory anyway.
+func (h *Hub) Advertise(b content.Blob) { h.announce(b) }
 
 // announce sends every peer an inventory naming b, after its first piece
 // arrives.
@@ -783,7 +820,7 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 		}
 		ft = &fetch{blob: b, f: f, done: make(chan struct{})}
 		if f.Done() {
-			close(ft.done)
+			ft.finish(nil)
 		}
 		h.fetch[b.ID] = ft
 	}
@@ -804,6 +841,16 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 	for {
 		select {
 		case <-ft.done:
+			if ft.err != nil {
+				return ft.err
+			}
+			// Pieces counted may have been deleted since (Store.Delete):
+			// the blob is whole only if the store still says so.
+			for i := range n {
+				if !h.cfg.Store.Has(b.ID, i) {
+					return fmt.Errorf("%w: piece %d", ErrDeleted, i)
+				}
+			}
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
