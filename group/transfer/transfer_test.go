@@ -302,13 +302,17 @@ func TestFloodEnds(t *testing.T) {
 	defer cancel()
 	mem, s := sealed(t, data(t, 2*content.MinPieceSize))
 	store := &stuckStore{MemStore: mem, release: make(chan struct{})}
-	// Serving stalls while the requests pile up; released after, so the
-	// session's teardown (which waits for serving) can finish.
-	time.AfterFunc(300*time.Millisecond, func() { close(store.release) })
 	h := hub(store, Config{MaxQueued: 2})
 	ca, cb := net.Pipe()
 	done := make(chan error, 1)
 	go func() { done <- h.Serve(ctx, peer(5), ca) }()
+	// Serving stalls (Get waits) while the requests pile up, until the
+	// session closes our end, so teardown (which waits for serving) can
+	// finish. Nothing but the inventory reaches us meanwhile.
+	go func() {
+		_, _ = io.Copy(io.Discard, cb)
+		close(store.release)
+	}()
 	go func() {
 		for k := range uint32(50) {
 			if writeFrame(cb, kindRequest, encodeRequest(k, s.ID, k%2)) != nil {
@@ -721,10 +725,19 @@ func TestReplayNoHave(t *testing.T) {
 	if err := me.Fetch(ctx, b); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	// Frames arrive in order, so once every other piece's Have is in, any
+	// Haves the replays caused are in too.
+	n, _ := content.Pieces(b.Size, b.PieceSize)
 	count := map[uint32]int{}
-	for len(haves) > 0 {
-		count[<-haves]++
+	for others := 0; others < int(n)-1; {
+		select {
+		case i := <-haves:
+			if count[i]++; i != firstI && count[i] == 1 {
+				others++
+			}
+		case <-ctx.Done():
+			t.Fatalf("the watcher got Haves for %d of %d other pieces", others, n-1)
+		}
 	}
 	// Once, perhaps, for its first arrival, if the watcher subscribed
 	// before that Have was queued; never for the replays.
