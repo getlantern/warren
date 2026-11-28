@@ -46,6 +46,10 @@ const (
 	maxBacklog = 32 << 20
 	// maxInventory bounds the blobs a session remembers a peer holding.
 	maxInventory = 1 << 16
+	// sessionRequests bounds the requests outstanding to a peer across
+	// all fetches: half the default MaxQueued, so peers on the defaults
+	// never flood each other, however many blobs they fetch.
+	sessionRequests = 512
 )
 
 // Config configures a Hub; zero fields take the defaults below.
@@ -115,7 +119,8 @@ type session struct {
 	pending    [][]byte
 	bytes      int // pending's
 	wclosed    bool
-	backlogged bool // the peer stopped reading
+	backlogged bool  // the peer stopped reading
+	werr       error // the write that failed, if one did
 
 	inventory  map[content.ID]content.Blob // what the peer holds
 	interested map[content.ID]bool         // blobs it asked us for (Have goes to it)
@@ -218,6 +223,9 @@ func (s *session) write() {
 		_, err := s.conn.Write(f)
 		s.wmu.Lock()
 		s.bytes -= len(f)
+		if err != nil && !s.wclosed {
+			s.werr = err
+		}
 		s.wcond.Broadcast()
 		s.wmu.Unlock()
 		if err != nil {
@@ -260,11 +268,8 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	h.mu.Unlock()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	served, written := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(served)
-		s.serve()
-	}()
+	written := make(chan struct{})
+	go s.serve()
 	go func() {
 		defer close(written)
 		s.write()
@@ -280,8 +285,9 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	s.ccond.Broadcast()
 	s.cmu.Unlock()
 	s.closeWrites() // releases a server waiting on the piece budget
-	<-served
 	<-written
+	// The server isn't waited for: it may be in a store call, and once
+	// that returns it finds the session closed and sends nothing.
 	h.mu.Lock()
 	struck := s.struck
 	var msgs []out
@@ -295,7 +301,7 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	h.send(msgs) // under mu: frames go in the order of the changes they carry
 	h.mu.Unlock()
 	s.wmu.Lock()
-	backlogged := s.backlogged
+	backlogged, werr := s.backlogged, s.werr
 	s.wmu.Unlock()
 	switch {
 	case struck || errors.Is(err, ErrStruckOut):
@@ -304,7 +310,11 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 		return ErrBacklog
 	case errors.Is(err, ErrFrame), errors.Is(err, ErrFlood):
 		return err
-	case errors.Is(err, io.EOF) || ctx.Err() != nil:
+	case ctx.Err() != nil:
+		return nil
+	case werr != nil: // a failed write closed the stream: that's why it ended
+		return werr
+	case errors.Is(err, io.EOF):
 		return nil
 	default:
 		return err
@@ -371,14 +381,18 @@ func (s *session) handle(kind byte, body []byte) error {
 		if !ok {
 			return nil // not held: no bitfield
 		}
-		// Subscribe, snapshot and queue the bitfield under mu, so no Have
-		// (queued under mu after its piece is stored) can overtake it.
+		// Snapshot under the put lock, so no piece is stored (and its Have
+		// queued) between the snapshot and queueing the bitfield, without
+		// holding mu over the store scan.
+		h.put.Lock()
+		bf := h.bitfield(b)
 		h.mu.Lock()
 		if s.live() {
 			s.interested[id] = true
-			s.send(kindBitfield, append(id[:], h.bitfield(b).Encode()...))
+			s.send(kindBitfield, append(id[:], bf.Encode()...))
 		}
 		h.mu.Unlock()
+		h.put.Unlock()
 	case kindBitfield:
 		id, rest, err := decodeID(body)
 		if err != nil {
@@ -600,7 +614,7 @@ func (h *Hub) pump(ft *fetch) []out {
 		}
 	}
 	for _, s := range h.peers {
-		picks := ft.f.Next(s.peer)
+		picks := ft.f.NextUpTo(s.peer, sessionRequests-len(s.reqs))
 		cancel(s) // what expiry took back, before a retry takes its place
 		for _, i := range picks {
 			k := reqKey{ft.blob.ID, i}
@@ -656,16 +670,23 @@ func (s *session) serve() {
 
 // servable returns piece i of blob id with its proof, if it's held: the
 // proof stored with it, or the blob's tree's once the whole blob is held.
+// The pair is verified before it's returned, so a piece changed in the
+// store (or replaced between reading it and its proof) is refused rather
+// than sent, which would make this peer look corrupt; a cached tree it
+// fails against is dropped.
 func (h *Hub) servable(id content.ID, i uint32) ([]byte, []content.Hash, bool) {
+	b, ok := h.blob(id)
+	if !ok {
+		return nil, nil, false
+	}
 	data, err := h.cfg.Store.Get(id, i)
 	if err != nil {
 		return nil, nil, false
 	}
 	if proof, ok := h.cfg.Store.Proof(id, i); ok {
-		return data, proof, true
-	}
-	b, ok := h.blob(id)
-	if !ok {
+		if content.Verify(b.ID, b.Size, b.PieceSize, i, data, proof) == nil {
+			return data, proof, true
+		}
 		return nil, nil, false
 	}
 	t := h.tree(b)
@@ -673,7 +694,8 @@ func (h *Hub) servable(id content.ID, i uint32) ([]byte, []content.Hash, bool) {
 		return nil, nil, false
 	}
 	proof, err := t.Proof(i)
-	if err != nil {
+	if err != nil || content.Verify(b.ID, b.Size, b.PieceSize, i, data, proof) != nil {
+		h.trees.drop(b.ID)
 		return nil, nil, false
 	}
 	return data, proof, true
@@ -696,7 +718,7 @@ func (h *Hub) tree(b content.Blob) *content.Tree {
 	if err != nil {
 		return nil
 	}
-	leaves := make([]content.Hash, 0, n)
+	var leaves []content.Hash // grows with what's stored: a sparse blob is cheap to refuse
 	for i := range n {
 		p, err := h.cfg.Store.Get(b.ID, i)
 		if err != nil {
@@ -768,7 +790,9 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 	ft.waiters++
 	var msgs []out
 	for _, s := range h.peers {
-		if ib, ok := s.inventory[b.ID]; ok && ib == b {
+		// A peer whose inventory filled the cap may hold blobs we didn't
+		// keep: ask it anyway; it answers only if it holds this one.
+		if ib, ok := s.inventory[b.ID]; ok && ib == b || !ok && len(s.inventory) >= maxInventory {
 			msgs = append(msgs, out{s, kindInterest, b.ID[:]})
 		}
 	}
@@ -865,6 +889,22 @@ func (c *treeCache) put(id content.ID, t *content.Tree) {
 	}
 	c.trees[id] = t
 	c.touch(id)
+}
+
+// drop forgets id's tree, so the next use rebuilds it.
+func (c *treeCache) drop(id content.ID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.trees[id]; !ok {
+		return
+	}
+	delete(c.trees, id)
+	for k, o := range c.order {
+		if o == id {
+			c.order = append(c.order[:k], c.order[k+1:]...)
+			break
+		}
+	}
 }
 
 func (c *treeCache) touch(id content.ID) {

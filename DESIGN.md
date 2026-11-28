@@ -1056,12 +1056,15 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          strikes out. Serving answers from `content.Store`, which now takes
          pieces in any order with their proofs (`Put`, `Has`, `Proof`,
          `Blobs`), so a peer holding part of a blob serves what it holds;
-         a whole blob's proofs come from its tree, rebuilt from its pieces,
-         checked against its ID, and cached (one rebuild at a time, a
+         a whole blob's proofs come from its tree, rebuilt from its pieces
+         (leaves growing with what's stored), checked against its ID, and
+         cached; every piece is verified with its proof before it's sent (one rebuild at a time, a
          mismatch remembered). Inventories go in pages a peer adds up.
          Frames are length-prefixed and capped, and queued in the order
          of the changes they carry. A reader never waits: a peer with more
-         than 1024 requests waiting is flooding and is cut off; serving
+         than 1024 requests waiting is flooding and is cut off, and a hub
+         keeps at most 512 requests outstanding to a peer across all its
+         fetches, so peers on the defaults never flood each other; serving
          waits while 8 MiB is unread by the peer, and a peer leaving
          32 MiB unread is cut off. Only a newly stored piece goes out as a
          `Have`, and a piece stored counts for the running fetch whichever

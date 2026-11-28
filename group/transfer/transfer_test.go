@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -482,7 +483,17 @@ func TestExpiryCancelsTheOld(t *testing.T) {
 			if len(asked) == 0 || f[1] != asked[0] {
 				t.Fatalf("the first cancel names %d; requests so far %v", f[1], asked)
 			}
-			return
+			// And the piece is asked again, under a new request.
+			for {
+				select {
+				case f := <-frames:
+					if byte(f[0]) == kindRequest && f[1] != asked[0] {
+						return
+					}
+				case <-ctx.Done():
+					t.Fatal("no retry after the cancel")
+				}
+			}
 		case <-ctx.Done():
 			t.Fatal("no cancel")
 		}
@@ -787,12 +798,27 @@ func TestStoredDuringReplacement(t *testing.T) {
 	link(ctx, seed, peer(1), me, peer(2))
 	fetched := make(chan error, 1)
 	go func() { fetched <- me.Fetch(ctx, b) }()
-	<-st.paused // the one piece is being stored
+	select {
+	case <-st.paused: // the one piece is being stored
+	case err := <-fetched:
+		t.Fatalf("the fetch ended before storing: %v", err)
+	case <-ctx.Done():
+		t.Fatal("nothing was stored")
+	}
 	// The peer reconnects meanwhile, with a session that never answers.
 	ca, cb := net.Pipe()
 	go func() { _ = me.Serve(ctx, peer(1), ca) }()
 	go func() { _, _ = io.Copy(io.Discard, cb) }()
-	time.Sleep(50 * time.Millisecond)
+	for replaced := false; !replaced; { // until the new session is in place
+		me.mu.Lock()
+		cur := me.peers[peer(1)]
+		replaced = cur != nil && cur.conn == ca
+		me.mu.Unlock()
+		if ctx.Err() != nil {
+			t.Fatal("the session was never replaced")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	close(st.release)
 	select {
 	case err := <-fetched:
@@ -801,5 +827,218 @@ func TestStoredDuringReplacement(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a piece stored during the replacement didn't complete the fetch")
+	}
+}
+
+// slowHas is a store whose Has waits, once armed, until released.
+type slowHas struct {
+	*content.MemStore
+	armed    chan struct{}
+	blocked  chan struct{}
+	release  chan struct{}
+	blockOne sync.Once
+}
+
+func (s *slowHas) Has(id content.ID, i uint32) bool {
+	select {
+	case <-s.armed:
+		s.blockOne.Do(func() {
+			close(s.blocked)
+			<-s.release
+		})
+	default:
+	}
+	return s.MemStore.Has(id, i)
+}
+
+// TestSnapshotNotUnderHubLock: while a store scan for one peer's bitfield
+// is slow, the hub's lock is free for everything else.
+func TestSnapshotNotUnderHubLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	mem, s := sealed(t, data(t, 4*content.MinPieceSize))
+	st := &slowHas{MemStore: mem, armed: make(chan struct{}), blocked: make(chan struct{}), release: make(chan struct{})}
+	h := hub(st, Config{})
+	ca, cb := net.Pipe()
+	go func() { _ = h.Serve(ctx, peer(5), ca) }()
+	go func() { _, _ = io.Copy(io.Discard, cb) }()
+	close(st.armed)
+	if err := writeFrame(cb, kindInterest, s.ID[:]); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-st.blocked: // the snapshot is scanning, and stuck
+	case <-ctx.Done():
+		t.Fatal("the snapshot never scanned")
+	}
+	free := h.mu.TryLock()
+	if free {
+		h.mu.Unlock()
+	}
+	close(st.release)
+	if !free {
+		t.Fatal("the hub lock was held over the store scan")
+	}
+}
+
+// TestInterestPastTheCap: a peer whose inventory filled the cap is asked
+// about a blob it didn't list.
+func TestInterestPastTheCap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, s := sealed(t, data(t, 100))
+	b := blobOf(s)
+	me := hub(content.NewMemStore(), Config{})
+	ca, cb := net.Pipe()
+	go func() { _ = me.Serve(ctx, peer(5), ca) }()
+	interest := make(chan struct{}, 1)
+	go func() {
+		for {
+			kind, body, err := readFrame(cb)
+			if err != nil {
+				return
+			}
+			if kind == kindInterest {
+				if id, _, _ := decodeID(body); id == b.ID {
+					interest <- struct{}{}
+				}
+			}
+		}
+	}()
+	for ready := false; !ready; {
+		me.mu.Lock()
+		sess := me.peers[peer(5)]
+		if sess != nil {
+			for k := range maxInventory { // as if it had listed the cap's worth
+				var id content.ID
+				binary.BigEndian.PutUint32(id[:], uint32(k)+1)
+				sess.inventory[id] = content.Blob{}
+			}
+			ready = true
+		}
+		me.mu.Unlock()
+	}
+	go func() { _ = me.Fetch(ctx, b) }()
+	select {
+	case <-interest:
+	case <-ctx.Done():
+		t.Fatal("a peer at the inventory cap wasn't asked")
+	}
+}
+
+// TestSessionBudget: however many blobs are fetched from one peer, the
+// requests outstanding to it stay within the session's budget.
+func TestSessionBudget(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const blobs = 40
+	var inv []content.Blob
+	for k := range blobs {
+		_, s := sealed(t, data(t, 64*content.MinPieceSize))
+		inv = append(inv, blobOf(s))
+		_ = k
+	}
+	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{MinDepth: 32, MaxDepth: 32, RequestTimeout: time.Hour}})
+	ca, cb := net.Pipe()
+	go func() { _ = me.Serve(ctx, peer(8), ca) }()
+	requests := 0
+	var mu sync.Mutex
+	go func() {
+		_ = writeFrame(cb, kindInventory, encodeInventory(inv))
+		for {
+			kind, body, err := readFrame(cb)
+			if err != nil {
+				return
+			}
+			switch kind {
+			case kindInterest:
+				id, _, _ := decodeID(body)
+				for _, b := range inv {
+					if b.ID == id {
+						n, _ := content.Pieces(b.Size, b.PieceSize)
+						bf := swarm.NewBitfield(n)
+						for i := range n {
+							bf.Set(i)
+						}
+						_ = writeFrame(cb, kindBitfield, append(id[:], bf.Encode()...))
+					}
+				}
+			case kindRequest: // never answered
+				mu.Lock()
+				requests++
+				mu.Unlock()
+			}
+		}
+	}()
+	for _, b := range inv {
+		go func() { _ = me.Fetch(ctx, b) }()
+	}
+	time.Sleep(500 * time.Millisecond)
+	mu.Lock()
+	n := requests
+	mu.Unlock()
+	if n > sessionRequests || n == 0 {
+		t.Fatalf("%d requests outstanding to one peer, budget %d", n, sessionRequests)
+	}
+}
+
+// TestServeVerifies: a piece changed in the store, with the proof stored
+// for the original, isn't served.
+func TestServeVerifies(t *testing.T) {
+	full, s := sealed(t, data(t, 2*content.MinPieceSize))
+	store := content.NewMemStore()
+	proof, _ := s.Tree.Proof(0)
+	p, _ := full.Get(s.ID, 0)
+	p[3] ^= 1
+	if err := store.Put(blobOf(s), 0, p, proof); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := hub(store, Config{}).servable(s.ID, 0); ok {
+		t.Fatal("a changed piece was served with its old proof")
+	}
+}
+
+// TestSparseBlobCheap: refusing a request for a huge blob of which one
+// piece is held allocates little: leaves grow with what's stored.
+func TestSparseBlobCheap(t *testing.T) {
+	store := content.NewMemStore()
+	b := content.Blob{ID: content.ID{9}, Size: content.MaxPieces * content.DefaultPieceSize, PieceSize: content.DefaultPieceSize}
+	if err := store.Put(b, 5, []byte("x"), nil); err != nil {
+		t.Fatal(err)
+	}
+	h := hub(store, Config{})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, _, ok := h.servable(b.ID, 5); ok {
+		t.Fatal("served a piece of a sparse blob without a proof")
+	}
+	runtime.ReadMemStats(&after)
+	if d := after.TotalAlloc - before.TotalAlloc; d > 1<<20 {
+		t.Fatalf("refusing allocated %d bytes", d)
+	}
+}
+
+// failWrites is a stream whose writes fail and whose reads end (EOF) once
+// it's closed.
+type failWrites struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (f *failWrites) Read([]byte) (int, error) { <-f.closed; return 0, io.EOF }
+func (f *failWrites) Write([]byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+func (f *failWrites) Close() error { f.once.Do(func() { close(f.closed) }); return nil }
+
+// TestWriteErrorReported: a session ended by a failed write reports it,
+// not a clean end.
+func TestWriteErrorReported(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h := hub(content.NewMemStore(), Config{})
+	err := h.Serve(ctx, peer(5), &failWrites{closed: make(chan struct{})})
+	if err == nil || err.Error() != "write failed" {
+		t.Fatalf("a session ended by a failed write: %v", err)
 	}
 }

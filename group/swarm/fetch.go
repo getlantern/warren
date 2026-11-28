@@ -289,13 +289,17 @@ func (f *Fetch[P]) wanted(pr *peer, i uint32) bool {
 // (the endgame; pieces nobody holds don't hold it off), it steals:
 // duplicates of the longest outstanding requests to others. First, every
 // peer's requests past RequestTimeout go back to the rest.
-func (f *Fetch[P]) Next(p P) []uint32 {
+func (f *Fetch[P]) Next(p P) []uint32 { return f.NextUpTo(p, math.MaxInt) }
+
+// NextUpTo is Next asking for at most limit pieces, for a caller with a
+// budget across several fetches.
+func (f *Fetch[P]) NextUpTo(p P, limit int) []uint32 {
 	f.expire() // first: it may strike p out
 	pr := f.peers[p]
 	if pr == nil {
 		return nil
 	}
-	slots := f.depth(pr) - len(pr.out)
+	slots := min(f.depth(pr)-len(pr.out), limit)
 	if slots <= 0 {
 		return nil
 	}

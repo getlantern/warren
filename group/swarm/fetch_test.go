@@ -1034,3 +1034,20 @@ func TestDisownsStrike(t *testing.T) {
 		t.Fatalf("after %d disowns: %d strikes", freeDisowns+2, f.Strikes("p"))
 	}
 }
+
+// TestNextUpTo: a caller's budget caps the pieces asked, below the
+// pipeline.
+func TestNextUpTo(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 16, c, Config{MinDepth: 8, MaxDepth: 8})
+	setPeer(t, f, "p", full(16))
+	if got := f.NextUpTo("p", 3); len(got) != 3 {
+		t.Fatalf("with a budget of 3, asked for %d", len(got))
+	}
+	if got := f.NextUpTo("p", 0); got != nil {
+		t.Fatalf("with no budget, asked for %v", got)
+	}
+	if got := f.Next("p"); len(got) != 5 {
+		t.Fatalf("then the rest of the pipeline: %d", len(got))
+	}
+}
