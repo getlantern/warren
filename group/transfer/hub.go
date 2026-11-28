@@ -623,9 +623,10 @@ func (s *session) piece(p piece) error {
 			}
 		}
 	}
-	// A replaced session's piece also settles the retry its replacement
-	// was asked, which the scheduler (keyed by peer) just dropped.
-	if ns := h.peers[s.peer]; ok && ns != nil && ns != s {
+	// It also settles a retry this peer was asked while the piece was being
+	// stored, on this session or (if it was replaced) its replacement: the
+	// scheduler, keyed by peer, just dropped it.
+	if ns := h.peers[s.peer]; ok && ns != nil {
 		if req, has := ns.byPiece[k]; has {
 			ns.forget(req, k)
 			msgs = append(msgs, out{ns, kindCancel, encodeReq(req)})
@@ -794,6 +795,7 @@ func (h *Hub) tree(b content.Blob) *content.Tree {
 	if t, known := h.trees.get(b.ID); known {
 		return t
 	}
+	gen := h.trees.generation() // a drop while we read means our result is stale
 	n, err := content.Pieces(b.Size, b.PieceSize)
 	if err != nil {
 		return nil
@@ -808,10 +810,10 @@ func (h *Hub) tree(b content.Blob) *content.Tree {
 	}
 	t := content.NewTree(leaves)
 	if content.BlobID(t.Root(), b.Size, b.PieceSize) != b.ID {
-		h.trees.put(b.ID, nil)
+		h.trees.put(b.ID, nil, gen)
 		return nil
 	}
-	h.trees.put(b.ID, t)
+	h.trees.put(b.ID, t, gen)
 	return t
 }
 
@@ -855,32 +857,31 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 	}
 	h.mu.Lock()
 	ft := h.fetch[b.ID]
-	if ft != nil && ft.blob != b {
-		h.mu.Unlock()
-		return fmt.Errorf("%w: %x", ErrConflict, b.ID[:8])
-	}
 	if ft == nil {
 		// Resume from the pieces held, each checked against its stored
 		// proof: a bad one is fetched again (and replaced). A piece with no
-		// proof was sealed here, and is taken as it is.
+		// proof was sealed here, and is taken as it is. The store is read
+		// outside mu; with no fetch running nothing is stored meanwhile but
+		// a reply to a just-released fetch, which at worst is asked again.
+		h.mu.Unlock()
 		have := swarm.NewBitfield(n)
 		for i := range n {
 			if h.intact(b, i) {
 				have.Set(i)
 			}
 		}
-		cfg := h.cfg.Swarm
-		cfg.PieceSize = b.PieceSize
-		f, err := swarm.NewFetch[Peer](n, have, cfg)
-		if err != nil {
-			h.mu.Unlock()
-			return err
+		h.mu.Lock()
+		ft = h.fetch[b.ID] // another Fetch may have begun it meanwhile
+		if ft == nil {
+			if ft, err = h.newFetch(b, n, have); err != nil {
+				h.mu.Unlock()
+				return err
+			}
 		}
-		ft = &fetch{blob: b, f: f, done: make(chan struct{})}
-		if f.Done() {
-			ft.finish(nil)
-		}
-		h.fetch[b.ID] = ft
+	}
+	if ft.blob != b {
+		h.mu.Unlock()
+		return fmt.Errorf("%w: %x", ErrConflict, b.ID[:8])
 	}
 	ft.waiters++
 	var msgs []out
@@ -919,6 +920,22 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 			h.mu.Unlock()
 		}
 	}
+}
+
+// newFetch begins fetching b, holding the pieces in have. mu held.
+func (h *Hub) newFetch(b content.Blob, n uint32, have *swarm.Bitfield) (*fetch, error) {
+	cfg := h.cfg.Swarm
+	cfg.PieceSize = b.PieceSize
+	f, err := swarm.NewFetch[Peer](n, have, cfg)
+	if err != nil {
+		return nil, err
+	}
+	ft := &fetch{blob: b, f: f, done: make(chan struct{})}
+	if f.Done() {
+		ft.finish(nil)
+	}
+	h.fetch[b.ID] = ft
+	return ft, nil
 }
 
 // release ends a waiter on ft; the last withdraws the fetch, cancelling
@@ -961,6 +978,14 @@ type treeCache struct {
 	trees map[content.ID]*content.Tree
 	bad   map[content.ID]bool
 	order []content.ID // least recently used first
+	gen   uint64       // drops so far: a rebuild begun before one isn't cached
+}
+
+// generation is the count of drops so far, for put.
+func (c *treeCache) generation() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen
 }
 
 // get returns id's tree, and whether it's known (nil if known bad).
@@ -977,10 +1002,14 @@ func (c *treeCache) get(id content.ID) (*content.Tree, bool) {
 	return t, t != nil
 }
 
-// put caches id's tree, or remembers it bad for nil.
-func (c *treeCache) put(id content.ID, t *content.Tree) {
+// put caches id's tree, or remembers it bad for nil, unless a drop came
+// after generation gen: the pieces it was built from may have changed.
+func (c *treeCache) put(id content.ID, t *content.Tree, gen uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen != gen {
+		return
+	}
 	if t == nil {
 		if len(c.bad) >= c.max {
 			clear(c.bad)
@@ -1000,6 +1029,7 @@ func (c *treeCache) put(id content.ID, t *content.Tree) {
 func (c *treeCache) drop(id content.ID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	delete(c.bad, id)
 	if _, ok := c.trees[id]; !ok {
 		return

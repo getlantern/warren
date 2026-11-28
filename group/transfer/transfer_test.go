@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1418,5 +1419,161 @@ func TestReplacementRetryCancelled(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the replacement's retry wasn't cancelled")
+	}
+}
+
+// blockingHas is a store whose Has waits, once armed, until released.
+type blockingHas struct {
+	*content.MemStore
+	blocked  chan struct{}
+	release  chan struct{}
+	blockOne sync.Once
+}
+
+func (s *blockingHas) Has(id content.ID, i uint32) bool {
+	s.blockOne.Do(func() {
+		close(s.blocked)
+		<-s.release
+	})
+	return s.MemStore.Has(id, i)
+}
+
+// TestResumeNotUnderHubLock: while a resumed fetch checks the pieces held,
+// the hub's lock is free for everything else.
+func TestResumeNotUnderHubLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, s := sealed(t, data(t, 2*content.MinPieceSize))
+	st := &blockingHas{MemStore: content.NewMemStore(), blocked: make(chan struct{}), release: make(chan struct{})}
+	h := hub(st, Config{})
+	go func() { _ = h.Fetch(ctx, blobOf(s)) }()
+	select {
+	case <-st.blocked: // the resume is checking, and stuck
+	case <-ctx.Done():
+		t.Fatal("the resume never checked the store")
+	}
+	free := h.mu.TryLock()
+	if free {
+		h.mu.Unlock()
+	}
+	close(st.release)
+	if !free {
+		t.Fatal("the hub lock was held over the resume's store reads")
+	}
+}
+
+// TestSameSessionRetryCancelled: a retry the peer is asked, on the same
+// session, while its first answer is being stored is settled by that answer
+// rather than left outstanding.
+func TestSameSessionRetryCancelled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// Two pieces: the second is withheld, so the fetch stays open.
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{})
+	st := &pausingStore{MemStore: content.NewMemStore(), pause: make(chan struct{}), paused: make(chan struct{}), release: make(chan struct{})}
+	close(st.pause)
+	me := hub(st, Config{Swarm: swarm.Config{RequestTimeout: 100 * time.Millisecond, MaxStrikes: 1000, MinDepth: 2, MaxDepth: 2}})
+	var mu sync.Mutex
+	first := true
+	asked := make(chan uint32, 64)
+	rawPeer(ctx, t, me, peer(9), peer(8), b, func(r *raw, kind byte, body []byte) {
+		if kind != kindRequest {
+			return
+		}
+		req, id, i, _ := decodeRequest(body)
+		mu.Lock()
+		answer := first
+		first = false
+		mu.Unlock()
+		if answer { // only the very first request is answered
+			d, proof, _ := seed.servable(id, i)
+			r.send(kindPiece, encodePiece(req, id, i, proof, d))
+			return
+		}
+		asked <- i
+	})
+	go func() { _ = me.Fetch(ctx, b) }()
+	select {
+	case <-st.paused: // the answer is being stored
+	case <-ctx.Done():
+		t.Fatal("nothing was stored")
+	}
+	for retried := false; !retried; { // until the piece is asked again
+		select {
+		case i := <-asked:
+			retried = i == st.at
+		case <-ctx.Done():
+			t.Fatal("the piece being stored was never asked again")
+		}
+	}
+	close(st.release)
+	k := reqKey{b.ID, st.at}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		me.mu.Lock()
+		ss := me.peers[peer(8)]
+		_, outstanding := ss.byPiece[k]
+		me.mu.Unlock()
+		if !outstanding && st.Has(b.ID, st.at) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the retry asked during the store is still outstanding")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// pausingGet is a store whose Get of one piece waits, once armed, until
+// released.
+type pausingGet struct {
+	*content.MemStore
+	at       uint32
+	armed    atomic.Bool
+	blocked  chan struct{}
+	release  chan struct{}
+	blockOne sync.Once
+}
+
+func (s *pausingGet) Get(id content.ID, i uint32) ([]byte, error) {
+	p, err := s.MemStore.Get(id, i)
+	if i == s.at && s.armed.Load() {
+		s.blockOne.Do(func() {
+			close(s.blocked)
+			<-s.release
+		})
+	}
+	return p, err
+}
+
+// TestAdvertiseDuringRebuild: a rebuild that read a corrupt piece before
+// the store was repaired and advertised doesn't leave the blob remembered
+// as bad.
+func TestAdvertiseDuringRebuild(t *testing.T) {
+	mem, s := sealed(t, data(t, 3*content.MinPieceSize))
+	st := &pausingGet{MemStore: mem, at: 2, blocked: make(chan struct{}), release: make(chan struct{})}
+	h := hub(st, Config{})
+	good, _ := mem.Get(s.ID, 0)
+	bad := append([]byte(nil), good...)
+	bad[0] ^= 1
+	_ = mem.Put(blobOf(s), 0, bad, nil)
+	st.armed.Store(true)
+	served := make(chan bool, 1)
+	go func() { _, _, ok := h.servable(s.ID, 1); served <- ok }()
+	select {
+	case <-st.blocked: // the rebuild has read the corrupt piece
+	case <-time.After(5 * time.Second):
+		t.Fatal("the rebuild never read the last piece")
+	}
+	_ = mem.Put(blobOf(s), 0, good, nil) // repaired
+	h.Advertise(blobOf(s))
+	close(st.release)
+	if <-served {
+		t.Fatal("the rebuild from a corrupt piece served (the test needs it not to)")
+	}
+	if _, _, ok := h.servable(s.ID, 1); !ok {
+		t.Fatal("a rebuild begun before Advertise left the repaired blob unservable")
 	}
 }
