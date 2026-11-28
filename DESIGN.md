@@ -1051,8 +1051,11 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          bitfield), or a local one is advertised (`Hub.Advertise`); a peer
          interested in a blob gets its bitfield, then a `Have` per new
          piece. A held piece found not to verify (refused, or seen on
-         resume) is left out of bitfields until repaired, and a refusal is
-         queued in order with stores, so it never follows a repair. Requests carry IDs, so a reply is paired with its request
+         resume) is left out of bitfields until repaired or advertised
+         again (at most 65536 are remembered), and refused again without
+         being read. A refusal is checked outside the put lock and queued
+         under it only if the piece wasn't stored meanwhile, so it never
+         follows a repair onto the wire. Requests carry IDs, so a reply is paired with its request
          and a late one with an expired request isn't taken for its
          retry's (a verified late piece is still kept). A fetch drives a
          `swarm.Fetch` across every session, verifies each piece against

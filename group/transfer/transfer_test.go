@@ -1872,11 +1872,145 @@ func TestRefusalNotAfterRepair(t *testing.T) {
 		t.Fatal("the request was never served")
 	}
 	time.Sleep(50 * time.Millisecond)
-	if err := st.Put(b, 0, good, goodProof); err != nil { // repaired
+	if err := st.Put(b, 0, good, goodProof); err != nil { // repaired, as piece does it
 		t.Fatal(err)
 	}
+	me.setBad(b.ID, 0, false)
+	me.shard(b.ID, 0).Add(1)
 	me.put.Unlock()
 	if kind, _ := d.next(t, kindPiece, kindNotHave); kind != kindPiece {
 		t.Fatal("refused a piece repaired before the refusal was sent")
+	}
+}
+
+// countGets counts Gets of piece at.
+type countGets struct {
+	*content.MemStore
+	at   uint32
+	gets atomic.Int32
+}
+
+func (s *countGets) Get(id content.ID, i uint32) ([]byte, error) {
+	if i == s.at {
+		s.gets.Add(1)
+	}
+	return s.MemStore.Get(id, i)
+}
+
+// TestKnownBadRefusedCheaply: requests for a piece already refused as bad
+// are refused without reading (and hashing) it again.
+func TestKnownBadRefusedCheaply(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	good, _, _ := hub(seedStore, Config{}).servable(s.ID, 0)
+	st := &countGets{MemStore: content.NewMemStore()}
+	if err := st.Put(b, 0, good, []content.Hash{{9}}); err != nil {
+		t.Fatal(err)
+	}
+	me := hub(st, Config{})
+	d := newDownstream(ctx, t, me, peer(7))
+	if err := writeFrame(d.conn, kindRequest, encodeRequest(1, b.ID, 0)); err != nil {
+		t.Fatal(err)
+	}
+	d.next(t, kindNotHave)
+	first := st.gets.Load()
+	for req := uint32(2); req < 12; req++ {
+		if err := writeFrame(d.conn, kindRequest, encodeRequest(req, b.ID, 0)); err != nil {
+			t.Fatal(err)
+		}
+		d.next(t, kindNotHave)
+	}
+	if got := st.gets.Load(); got != first {
+		t.Fatalf("10 more requests for a known-bad piece read it %d more times", got-first)
+	}
+}
+
+// pausingProof is a store whose first Proof of piece at waits until
+// released.
+type pausingProof struct {
+	*content.MemStore
+	at              uint32
+	paused, release chan struct{}
+	used            atomic.Bool
+}
+
+func (s *pausingProof) Proof(id content.ID, i uint32) ([]content.Hash, bool) {
+	if i == s.at && s.used.CompareAndSwap(false, true) { // later callers don't wait
+		close(s.paused)
+		<-s.release
+	}
+	return s.MemStore.Proof(id, i)
+}
+
+// TestRefusalRacingFetchRepair: a fetch that repairs a piece while a
+// request for it is being checked has the piece served, not refused after
+// the repair's announcement.
+func TestRefusalRacingFetchRepair(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{})
+	good, proof, _ := seed.servable(s.ID, 0)
+	bad := append([]byte(nil), good...)
+	bad[0] ^= 1
+	st := &pausingProof{MemStore: content.NewMemStore(), paused: make(chan struct{}), release: make(chan struct{})}
+	if err := st.Put(b, 0, bad, proof); err != nil { // bytes wrong, proof right
+		t.Fatal(err)
+	}
+	me := hub(st, Config{})
+	d := newDownstream(ctx, t, me, peer(7))
+	if err := writeFrame(d.conn, kindRequest, encodeRequest(1, b.ID, 0)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-st.paused: // the request read the bad bytes, and is checking them
+	case <-ctx.Done():
+		t.Fatal("the request was never served")
+	}
+	link(ctx, seed, peer(1), me, peer(2))
+	if err := me.Fetch(ctx, b); err != nil { // repairs piece 0
+		t.Fatal(err)
+	}
+	close(st.release)
+	if kind, _ := d.next(t, kindPiece, kindNotHave); kind != kindPiece {
+		t.Fatal("refused a piece repaired while its request was checked")
+	}
+}
+
+// TestRefusalRacingAdvertise: a piece repaired locally and advertised
+// while a request for it is being checked is served, not refused after
+// the advertisement.
+func TestRefusalRacingAdvertise(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	good, proof, _ := hub(seedStore, Config{}).servable(s.ID, 0)
+	bad := append([]byte(nil), good...)
+	bad[0] ^= 1
+	st := &pausingProof{MemStore: content.NewMemStore(), paused: make(chan struct{}), release: make(chan struct{})}
+	if err := st.Put(b, 0, bad, proof); err != nil { // bytes wrong, proof right
+		t.Fatal(err)
+	}
+	me := hub(st, Config{})
+	d := newDownstream(ctx, t, me, peer(7))
+	if err := writeFrame(d.conn, kindRequest, encodeRequest(1, b.ID, 0)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-st.paused: // the request read the bad bytes, and is checking them
+	case <-ctx.Done():
+		t.Fatal("the request was never served")
+	}
+	if err := st.Put(b, 0, good, proof); err != nil { // repaired locally
+		t.Fatal(err)
+	}
+	me.Advertise(b)
+	close(st.release)
+	if kind, _ := d.next(t, kindPiece, kindNotHave); kind != kindPiece {
+		t.Fatal("refused a piece repaired and advertised while its request was checked")
 	}
 }

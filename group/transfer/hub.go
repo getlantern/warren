@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/warren/group/content"
@@ -88,9 +89,25 @@ type Hub struct {
 	build sync.Mutex // one tree rebuild at a time
 	put   sync.Mutex // a fetched piece's check-and-store, so one handler stores it
 	// bad is the held pieces known not to verify, left out of bitfields
-	// until repaired, so a peer is refused each at most once. put held.
-	bad  map[content.ID]map[uint32]bool
-	nbad int
+	// until repaired, so a peer is refused each at most once, and refused
+	// again without reading it. badMu, a leaf lock, guards it.
+	badMu sync.Mutex
+	bad   map[content.ID]map[uint32]bool
+	nbad  int
+	// stores counts stores of pieces, in shards by piece, each bumped
+	// under put: a refusal checked outside put is queued only if its
+	// shard didn't move meanwhile.
+	stores [storeShards]atomic.Uint64
+	// adverts counts Advertise calls, bumped under put: they clear what's
+	// known bad, so a refusal decided before one is decided again.
+	adverts atomic.Uint64
+}
+
+const storeShards = 1024
+
+// shard is piece i of id's counter in stores.
+func (h *Hub) shard(id content.ID, i uint32) *atomic.Uint64 {
+	return &h.stores[(binary.BigEndian.Uint32(id[:4])^i*2654435761)%storeShards]
 }
 
 // maxBad caps the pieces remembered bad; past it a bad piece is
@@ -590,6 +607,7 @@ func (s *session) piece(p piece) error {
 			}
 			stored = true
 			h.setBad(b.ID, p.i, false)
+			h.shard(b.ID, p.i).Add(1)
 			// Its first piece: peers learn of it by inventory. A repaired one
 			// too: a peer we refused it to disowned it, and ignores our Have
 			// until an inventory has it ask for a fresh bitfield.
@@ -677,10 +695,13 @@ func (h *Hub) haves(id content.ID, i uint32) []out {
 // later list it in their inventory anyway.
 func (h *Hub) Advertise(b content.Blob) {
 	h.put.Lock()
+	h.badMu.Lock()
 	h.nbad -= len(h.bad[b.ID]) // its pieces may have changed: check them again
 	delete(h.bad, b.ID)
-	h.put.Unlock()
+	h.badMu.Unlock()
 	h.trees.drop(b.ID) // and rebuild, don't recall
+	h.adverts.Add(1)   // last: a refusal that sees it sees the rest
+	h.put.Unlock()
 	h.announce(b)
 }
 
@@ -757,25 +778,52 @@ func (s *session) serve() {
 		if cancelled {
 			continue
 		}
-		h := s.h
-		data, proof, ok := h.servable(r.id, r.i)
-		if !ok {
-			// A refusal is decided again, and queued, under the put lock, so
-			// it can't follow a store of the piece (its Have, or a repair's
-			// inventory and the bitfield after it) onto the wire.
+		if data, proof, ok := s.h.answer(s, r); ok {
+			s.sendPiece(encodePiece(r.req, r.id, r.i, proof, data))
+		}
+	}
+}
+
+// answer is the piece r asks for, if it's servable; if not, it queues
+// the refusal. The refusal is queued under the put lock, and only if no
+// store of the piece (or Advertise) came after it was decided, so it can't follow the
+// piece's Have, or a repair's inventory and the bitfield after it, onto
+// the wire. Checking a piece is done outside the lock (unless stores keep
+// moving its shard, when after a few tries it's done under it), and a
+// piece known bad isn't checked at all: requests can't make us hash under
+// it.
+func (h *Hub) answer(s *session, r serveReq) ([]byte, []content.Hash, bool) {
+	sh := h.shard(r.id, r.i)
+	for try := 0; ; try++ {
+		locked := try >= 4 // stores keep coming: decide under the lock
+		if locked {
 			h.put.Lock()
-			if data, proof, ok = h.servable(r.id, r.i); !ok {
-				if b, held := h.blob(r.id); held && h.badCopy(b, r.i) {
-					h.setBad(r.id, r.i, true)
+		}
+		gen, adv := sh.Load(), h.adverts.Load()
+		bad := h.isBad(r.id, r.i)
+		if !bad {
+			if data, proof, ok := h.servable(r.id, r.i); ok {
+				if locked {
+					h.put.Unlock()
 				}
-				s.send(kindNotHave, encodeReq(r.req))
+				return data, proof, true
 			}
-			h.put.Unlock()
-			if !ok {
-				continue
+			b, held := h.blob(r.id)
+			bad = held && h.badCopy(b, r.i)
+		}
+		if !locked {
+			h.put.Lock()
+			if sh.Load() != gen || h.adverts.Load() != adv {
+				h.put.Unlock()
+				continue // stored meanwhile: decide again
 			}
 		}
-		s.sendPiece(encodePiece(r.req, r.id, r.i, proof, data))
+		if bad {
+			h.setBad(r.id, r.i, true)
+		}
+		s.send(kindNotHave, encodeReq(r.req))
+		h.put.Unlock()
+		return nil, nil, false
 	}
 }
 
@@ -870,8 +918,17 @@ func (h *Hub) badCopy(b content.Blob, i uint32) bool {
 	return h.cfg.Store.Has(b.ID, i) && !h.intact(b, i)
 }
 
-// setBad records whether piece i of id is known bad. put held.
+// isBad reports whether piece i of id is known bad.
+func (h *Hub) isBad(id content.ID, i uint32) bool {
+	h.badMu.Lock()
+	defer h.badMu.Unlock()
+	return h.bad[id][i]
+}
+
+// setBad records whether piece i of id is known bad.
 func (h *Hub) setBad(id content.ID, i uint32, bad bool) {
+	h.badMu.Lock()
+	defer h.badMu.Unlock()
 	m := h.bad[id]
 	switch {
 	case bad && !m[i] && h.nbad < maxBad:
@@ -895,12 +952,18 @@ func (h *Hub) setBad(id content.ID, i uint32, bad bool) {
 func (h *Hub) bitfield(b content.Blob) *swarm.Bitfield {
 	n, _ := content.Pieces(b.Size, b.PieceSize)
 	bf := swarm.NewBitfield(n)
-	bad := h.bad[b.ID]
 	for _, i := range h.cfg.Store.Pieces(b.ID) {
-		if i < n && !bad[i] {
+		if i < n {
 			bf.Set(i)
 		}
 	}
+	h.badMu.Lock()
+	for i := range h.bad[b.ID] {
+		if i < n {
+			bf.Clear(i)
+		}
+	}
+	h.badMu.Unlock()
 	return bf
 }
 
