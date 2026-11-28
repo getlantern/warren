@@ -300,7 +300,11 @@ func TestBadFrames(t *testing.T) {
 func TestFloodEnds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	store, s := sealed(t, data(t, 2*content.MinPieceSize))
+	mem, s := sealed(t, data(t, 2*content.MinPieceSize))
+	store := &stuckStore{MemStore: mem, release: make(chan struct{})}
+	// Serving stalls while the requests pile up; released after, so the
+	// session's teardown (which waits for serving) can finish.
+	time.AfterFunc(300*time.Millisecond, func() { close(store.release) })
 	h := hub(store, Config{MaxQueued: 2})
 	ca, cb := net.Pipe()
 	done := make(chan error, 1)
@@ -317,9 +321,22 @@ func TestFloodEnds(t *testing.T) {
 	}
 }
 
-// TestServeEachOther: two hubs fetching from each other at once, enough
-// to fill both sides' queues, both finish: a reader never waits on its
-// queue.
+// stuckStore's Get waits until released, so serving stalls and requests
+// pile up.
+type stuckStore struct {
+	*content.MemStore
+	release chan struct{}
+}
+
+func (s *stuckStore) Get(id content.ID, i uint32) ([]byte, error) {
+	<-s.release
+	return s.MemStore.Get(id, i)
+}
+
+// TestServeEachOther: two hubs fetching from each other at once both
+// finish. (Honest pipelines stay under MaxQueued, so this can't fill both
+// queues; the reader not waiting on its queue is what rules the deadlock
+// out.)
 func TestServeEachOther(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -709,7 +726,9 @@ func TestReplayNoHave(t *testing.T) {
 	for len(haves) > 0 {
 		count[<-haves]++
 	}
-	if count[firstI] > 0 {
+	// Once, perhaps, for its first arrival, if the watcher subscribed
+	// before that Have was queued; never for the replays.
+	if count[firstI] > 1 {
 		t.Fatalf("a replayed piece went out as a Have %d times", count[firstI])
 	}
 }

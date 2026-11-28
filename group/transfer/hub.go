@@ -311,7 +311,9 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	}
 }
 
-// out is a frame to send to a session, gathered under mu and sent after.
+// out is a frame for a session, gathered under mu and queued (h.send)
+// before mu is released, so frames go in the order of the changes they
+// carry.
 type out struct {
 	s    *session
 	kind byte
@@ -585,7 +587,7 @@ func (h *Hub) announce(b content.Blob) {
 
 // pump runs ft's scheduler for every peer: the requests to send, and the
 // cancellations of what it took back; a peer that struck out meanwhile is
-// cut off. mu held; the frames are sent after.
+// cut off. mu held; the caller queues the frames before releasing it.
 func (h *Hub) pump(ft *fetch) []out {
 	var msgs []out
 	cancel := func(s *session) {
