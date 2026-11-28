@@ -1072,7 +1072,8 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          Frames are length-prefixed and capped, and queued in the order
          of the changes they carry, control frames ahead of pieces (so a
          request isn't timed out waiting behind pieces we're sending). A
-         reader never waits: a peer with more
+         reader never waits for an outbound write or for room in the serve
+         queue (it may wait on the store, for a bitfield): a peer with more
          than 1024 requests waiting is flooding and is cut off, and a hub
          keeps at most 512 requests outstanding to a peer across all its
          fetches, so peers on the defaults never flood each other; serving

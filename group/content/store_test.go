@@ -256,8 +256,13 @@ func TestInfo(t *testing.T) {
 	if got, ok := store.Info(b.ID); !ok || got != b {
 		t.Fatalf("described as %+v %v", got, ok)
 	}
-	w, _ := store.Create()
-	_ = w.Commit(Blob{ID: ID{4}})
+	w, err := store.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Commit(Blob{ID: ID{4}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := store.Info(ID{4}); ok {
 		t.Fatal("a pieceless blob described")
 	}

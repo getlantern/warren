@@ -599,7 +599,7 @@ func (s *session) piece(p piece) error {
 				// fails with it, the session goes on.
 				h.put.Unlock()
 				h.mu.Lock()
-				if cur := h.fetch[p.id]; cur != nil {
+				if cur := h.fetch[p.id]; cur == ft { // not a fetch begun since, which may store it yet
 					cur.finish(fmt.Errorf("transfer: storing piece %d: %w", p.i, err))
 				}
 				h.mu.Unlock()
@@ -607,6 +607,9 @@ func (s *session) piece(p piece) error {
 			}
 			stored = true
 			h.setBad(b.ID, p.i, false)
+			if replaced { // a cached tree may have been built from the bad copy
+				h.trees.drop(b.ID)
+			}
 			h.shard(b.ID, p.i).Add(1)
 			// Its first piece: peers learn of it by inventory. A repaired one
 			// too: a peer we refused it to disowned it, and ignores our Have
@@ -633,6 +636,8 @@ func (s *session) piece(p piece) error {
 		h.mu.Unlock()
 		return nil
 	}
+	// Replaced since: the session's request is no longer the scheduler's.
+	current = current && h.peers[s.peer] == s
 	if !ok && !current { // a late bad reply: strike, but the retry stands
 		cur.f.Failed(s.peer)
 		struck := cur.f.StruckOut(s.peer)
@@ -986,6 +991,12 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 		// before the scan (and seen) or after (and counted by this fetch).
 		h.mu.Unlock()
 		h.put.Lock()
+		// A description the store holds otherwise is refused before the
+		// scan, which would otherwise mark valid pieces bad.
+		if sb, held := h.blob(b.ID); held && sb != b {
+			h.put.Unlock()
+			return fmt.Errorf("%w: %x", ErrConflict, b.ID[:8])
+		}
 		have := swarm.NewBitfield(n)
 		for i := range n {
 			if h.intact(b, i) {

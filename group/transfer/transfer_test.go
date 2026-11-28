@@ -1022,11 +1022,19 @@ func TestSessionBudget(t *testing.T) {
 	for _, b := range inv {
 		go func() { _ = me.Fetch(ctx, b) }()
 	}
-	time.Sleep(500 * time.Millisecond)
-	mu.Lock()
-	n := requests
-	mu.Unlock()
-	if n > sessionRequests || n == 0 {
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return requests
+	}
+	for count() < sessionRequests { // demand (40 × 32) fills the budget
+		if ctx.Err() != nil {
+			t.Fatalf("only %d requests ever sent, budget %d", count(), sessionRequests)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // several ticks: none past it
+	if n := count(); n > sessionRequests {
 		t.Fatalf("%d requests outstanding to one peer, budget %d", n, sessionRequests)
 	}
 }
@@ -2012,5 +2020,56 @@ func TestRefusalRacingAdvertise(t *testing.T) {
 	close(st.release)
 	if kind, _ := d.next(t, kindPiece, kindNotHave); kind != kindPiece {
 		t.Fatal("refused a piece repaired and advertised while its request was checked")
+	}
+}
+
+// TestConflictingResumeMarksNothing: a fetch whose description conflicts
+// with the store's is refused before its scan could mark valid pieces bad.
+func TestConflictingResumeMarksNothing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store, s := sealed(t, data(t, 3*content.MinPieceSize))
+	h := hub(store, Config{})
+	other := blobOf(s)
+	other.Size--
+	if err := h.Fetch(ctx, other); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a fetch conflicting with the store's description: %v", err)
+	}
+	for i := range uint32(3) {
+		if h.isBad(s.ID, i) {
+			t.Fatalf("piece %d marked bad by a conflicting fetch", i)
+		}
+	}
+}
+
+// TestRepairDropsTree: repairing a piece drops a tree cached as bad from
+// the old copy, so a proofless piece of the blob is served again.
+func TestRepairDropsTree(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{})
+	good0, proof0, _ := seed.servable(s.ID, 0)
+	good1, _, _ := seed.servable(s.ID, 1)
+	bad0 := append([]byte(nil), good0...)
+	bad0[0] ^= 1
+	mine := content.NewMemStore()
+	if err := mine.Put(b, 0, bad0, proof0); err != nil { // bytes wrong, proof right
+		t.Fatal(err)
+	}
+	if err := mine.Put(b, 1, good1, nil); err != nil { // proofless: served from the tree
+		t.Fatal(err)
+	}
+	me := hub(mine, Config{})
+	if _, _, ok := me.servable(s.ID, 1); ok {
+		t.Fatal("served from a tree with a bad piece (the test needs a cached mismatch)")
+	}
+	link(ctx, seed, peer(1), me, peer(2))
+	if err := me.Fetch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := me.servable(s.ID, 1); !ok {
+		t.Fatal("after the repair, the proofless piece still isn't served")
 	}
 }
