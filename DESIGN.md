@@ -1040,13 +1040,29 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       bit a piece for each peer's holdings (at most `swarm.MaxPieces`
       pieces), and expects its caller to serialize calls, with peers
       authenticated members;
-   2. the wire protocol: content on its own stream beside the sync
-      session (inventories, bitfields, have, request, piece with its
-      proof, cancel), the serving side caching each blob's tree. A
-      request the scheduler expires must be cancelled at its peer (the
-      scheduler reporting which), and responses paired with the request
-      they answer, so a late reply to an expired request isn't taken for
-      its retry's;
+   2. the wire protocol, in two parts:
+      1. `group/transfer` (built): sessions over any stream with a peer
+         the caller authenticated. A side sends its inventory (blob ID,
+         size, piece size, readable without epoch keys; at most 4096) at
+         the start and again when a blob's first piece arrives; a peer
+         interested in a blob gets its bitfield, then a `Have` per new
+         piece. Requests carry IDs, so a reply is paired with its request
+         and a late one with an expired request isn't taken for its
+         retry's (a verified late piece is still kept). A fetch drives a
+         `swarm.Fetch` across every session, verifies each piece against
+         the blob's ID before storing it, cancels at its peer each request
+         the scheduler takes back (`Fetch.Cancels`), treats `NotHave` as a
+         stale bitfield (`Fetch.NotHave`), and ends a session whose peer
+         strikes out. Serving answers from `content.Store`, which now takes
+         pieces in any order with their proofs (`Put`, `Has`, `Proof`,
+         `Blobs`), so a peer holding part of a blob serves what it holds;
+         a whole blob's proofs come from its tree, rebuilt from its pieces,
+         checked against its ID, and cached. Frames are length-prefixed
+         and capped; a peer has at most 64 requests waiting, past which
+         they're refused, and one that stops reading is cut off after 4096
+         pending frames;
+      2. the node: the protocol on its own stream (`warren-content:1`) on
+         the member connection, outside the group lock;
    3. the node: `Node.Fetch` and a streaming reader moving the playhead,
       serving on or off with a rate cap, the storage budget (least
       recently used evicted), and resuming from what's stored.

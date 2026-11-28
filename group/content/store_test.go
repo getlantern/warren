@@ -37,13 +37,13 @@ func TestReadChecksFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := s.Announce(nil)
-	store.blobs[s.ID][2][5] ^= 1
+	store.blobs[s.ID].pieces[2][5] ^= 1
 	var got bytes.Buffer
 	if err := Read(store, a, &got); !errors.Is(err, ErrPiece) || got.Len() != 0 {
 		t.Fatalf("a changed last piece: %v, %d bytes written", err, got.Len())
 	}
-	store.blobs[s.ID][2][5] ^= 1
-	store.blobs[s.ID] = store.blobs[s.ID][:2]
+	store.blobs[s.ID].pieces[2][5] ^= 1
+	delete(store.blobs[s.ID].pieces, 2)
 	if err := Read(store, a, &got); !errors.Is(err, ErrNotStored) || got.Len() != 0 {
 		t.Fatalf("a missing piece: %v, %d bytes written", err, got.Len())
 	}
@@ -82,10 +82,10 @@ func TestMemWriter(t *testing.T) {
 	if err := w.Put(0, []byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Commit(ID{1}); err != nil {
+	if err := w.Commit(Blob{ID: ID{1}, Size: 1, PieceSize: MinPieceSize}); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Commit(ID{2}); err == nil {
+	if err := w.Commit(Blob{ID: ID{2}}); err == nil {
 		t.Fatal("a second commit")
 	}
 	if _, err := store.Get(ID{1}, 1); !errors.Is(err, ErrNotStored) {
@@ -109,7 +109,11 @@ func TestReadMisshapen(t *testing.T) {
 	p1 := sealPiece(t, key, 1, random(t, MinPieceSize))
 	size := uint64(2 * MinPieceSize)
 	id := BlobID(NewTree([]Hash{LeafHash(p0), LeafHash(p1)}).Root(), size, MinPieceSize)
-	store.blobs[id] = [][]byte{p0, p1}
+	for i, p := range [][]byte{p0, p1} {
+		if err := store.Put(Blob{ID: id, Size: size, PieceSize: MinPieceSize}, uint32(i), p, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var got bytes.Buffer
 	if err := Read(store, &Announcement{ID: id, Size: size, PieceSize: MinPieceSize, Key: key}, &got); !errors.Is(err, ErrPiece) || got.Len() != 0 {
 		t.Fatalf("a misshapen blob: %v, %d bytes written", err, got.Len())
@@ -193,5 +197,37 @@ func TestSealToAbortError(t *testing.T) {
 	_, err := SealTo(abortFails{NewMemStore()}, errReader{boom}, MinPieceSize)
 	if !errors.Is(err, boom) || err == nil || !strings.Contains(err.Error(), "abort failed") {
 		t.Fatalf("an abort failure: %v", err)
+	}
+}
+
+// TestMemStorePut: pieces put out of order, with proofs, are held, listed
+// and proven; a sealed blob is listed with its description.
+func TestMemStorePut(t *testing.T) {
+	store := NewMemStore()
+	b := Blob{ID: ID{7}, Size: 3 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := store.Put(b, 2, []byte("two"), []Hash{{1}}); err != nil {
+		t.Fatal(err)
+	}
+	if !store.Has(b.ID, 2) || store.Has(b.ID, 0) {
+		t.Fatal("holdings")
+	}
+	if p, ok := store.Proof(b.ID, 2); !ok || len(p) != 1 || p[0] != (Hash{1}) {
+		t.Fatalf("proof %v %v", p, ok)
+	}
+	if _, ok := store.Proof(b.ID, 0); ok {
+		t.Fatal("a proof for a piece not stored")
+	}
+	s, err := SealTo(store, bytes.NewReader(random(t, 10)), MinPieceSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs := store.Blobs()
+	if len(blobs) != 2 {
+		t.Fatalf("listed %v", blobs)
+	}
+	for _, l := range blobs {
+		if l.ID == s.ID && (l.Size != s.Size || l.PieceSize != s.PieceSize) {
+			t.Fatalf("sealed blob listed as %+v", l)
+		}
 	}
 }

@@ -767,7 +767,7 @@ func TestWithholdingPeer(t *testing.T) {
 	if !f.Have().Has(0) || !f.Have().Has(1) {
 		t.Fatalf("the honest peer's pieces never came: have %x, w has %d strikes", f.Have().Encode(), f.Strikes("w"))
 	}
-	if err := f.SetPeer("w", full(n)); !errors.Is(err, ErrStruckOut) {
+	if err := f.SetPeer("w", full(n)); !errors.Is(err, ErrStruckOut) || !f.StruckOut("w") || f.StruckOut("honest") {
 		t.Fatalf("w, struck out for timeouts, back: %v", err)
 	}
 	// Reconnecting before anything noticed its overdue requests doesn't
@@ -957,4 +957,56 @@ func TestOneStallPolledOften(t *testing.T) {
 	if f.Strikes("p") != 2 {
 		t.Fatalf("a later request timing out: %d strikes, want 2", f.Strikes("p"))
 	}
+}
+
+// TestCancels: requests expiry takes back are reported once, for the
+// caller to cancel at their peer; a peer gone has none.
+func TestCancels(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 4, c, Config{MinDepth: 2, MaxDepth: 2})
+	setPeer(t, f, "p", full(4))
+	setPeer(t, f, "q", full(4))
+	asked := f.Next("p")
+	c.t = c.t.Add(16 * time.Second)
+	f.Next("q") // expiry
+	got := f.Cancels("p")
+	slices.Sort(got)
+	slices.Sort(asked)
+	if !slices.Equal(got, asked) {
+		t.Fatalf("cancels %v, asked %v", got, asked)
+	}
+	if again := f.Cancels("p"); again != nil {
+		t.Fatalf("reported twice: %v", again)
+	}
+	f.Next("p")
+	c.t = c.t.Add(16 * time.Second)
+	f.Next("q")
+	f.RemovePeer("p")
+	if gone := f.Cancels("p"); gone != nil {
+		t.Fatalf("cancels for a peer gone: %v", gone)
+	}
+}
+
+// TestNotHave: a peer saying it doesn't hold a piece gives the request
+// back, isn't asked for it again until it says it has it, and isn't struck.
+func TestNotHave(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 1, c, Config{})
+	setPeer(t, f, "p", full(1))
+	if got := f.Next("p"); !slices.Equal(got, []uint32{0}) {
+		t.Fatalf("asked for %v", got)
+	}
+	f.NotHave("p", 0)
+	if f.Outstanding("p") != 0 || f.avail[0] != 0 || f.Strikes("p") != 0 {
+		t.Fatalf("after NotHave: %d outstanding, availability %d, %d strikes", f.Outstanding("p"), f.avail[0], f.Strikes("p"))
+	}
+	if got := f.Next("p"); got != nil {
+		t.Fatalf("asked again for %v", got)
+	}
+	f.PeerHas("p", 0)
+	if got := f.Next("p"); !slices.Equal(got, []uint32{0}) {
+		t.Fatalf("after it says it has it, asked for %v", got)
+	}
+	f.NotHave("p", 9) // out of range: ignored
+	f.NotHave("x", 0) // unknown peer: ignored
 }

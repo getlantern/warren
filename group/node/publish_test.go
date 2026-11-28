@@ -62,11 +62,11 @@ func (w *recordingWriter) Put(i uint32, piece []byte) error {
 	return w.BlobWriter.Put(i, piece)
 }
 
-func (w *recordingWriter) Commit(id content.ID) error {
+func (w *recordingWriter) Commit(b content.Blob) error {
 	w.s.mu.Lock()
-	w.s.committed[id] = true
+	w.s.committed[b.ID] = true
 	w.s.mu.Unlock()
-	return w.BlobWriter.Commit(id)
+	return w.BlobWriter.Commit(b)
 }
 
 // entries opens id's visible log entries on n: their kinds and bodies.
