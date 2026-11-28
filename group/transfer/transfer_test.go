@@ -238,15 +238,26 @@ func TestWithholdingCancelled(t *testing.T) {
 	})
 	fetched := make(chan error, 1)
 	go func() { fetched <- me.Fetch(ctx, b) }()
-	first := <-requested
+	asked := map[uint32]bool{}
 	select {
-	case req := <-cancels:
-		if req != first {
-			// any of its requests: they all time out together
-			t.Logf("cancelled %d, first asked %d", req, first)
-		}
+	case req := <-requested:
+		asked[req] = true
 	case <-ctx.Done():
-		t.Fatal("a withheld request was never cancelled")
+		t.Fatal("nothing was requested")
+	}
+	for {
+		select {
+		case req := <-requested:
+			asked[req] = true
+			continue
+		case req := <-cancels:
+			if !asked[req] {
+				t.Fatalf("cancelled request %d, never asked", req)
+			}
+		case <-ctx.Done():
+			t.Fatal("a withheld request was never cancelled")
+		}
+		break
 	}
 	seed := hub(seedStore, Config{})
 	link(ctx, seed, peer(1), me, peer(9))
@@ -284,39 +295,46 @@ func TestBadFrames(t *testing.T) {
 	}
 }
 
-// TestServeQueueBounded: requests past MaxQueued are answered NotHave, not
-// queued without bound.
-func TestServeQueueBounded(t *testing.T) {
+// TestServeBackpressure: requests past MaxQueued wait to be read rather
+// than being refused: every one is answered with its piece.
+func TestServeBackpressure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	store, s := sealed(t, data(t, 2*content.MinPieceSize))
 	h := hub(store, Config{MaxQueued: 2})
 	ca, cb := net.Pipe()
 	go func() { _ = h.Serve(ctx, peer(5), ca) }()
-	notHave := make(chan struct{}, 100)
+	const n = 50
+	got := make(chan byte, 2*n)
 	go func() {
 		for {
 			kind, _, err := readFrame(cb)
 			if err != nil {
 				return
 			}
-			if kind == kindNotHave {
-				notHave <- struct{}{}
-			}
+			got <- kind
 		}
 	}()
-	// Many requests at once, faster than the pipe drains pieces.
 	go func() {
-		for k := range uint32(50) {
+		for k := range uint32(n) {
 			if writeFrame(cb, kindRequest, encodeRequest(k, s.ID, k%2)) != nil {
 				return
 			}
 		}
 	}()
-	select {
-	case <-notHave:
-	case <-ctx.Done():
-		t.Fatal("requests past MaxQueued were never refused")
+	pieces := 0
+	for pieces < n {
+		select {
+		case k := <-got:
+			switch k {
+			case kindPiece:
+				pieces++
+			case kindNotHave:
+				t.Fatal("a request was refused, not held back")
+			}
+		case <-ctx.Done():
+			t.Fatalf("only %d of %d requests answered", pieces, n)
+		}
 	}
 }
 
@@ -401,11 +419,225 @@ func TestNoServingAWrongTree(t *testing.T) {
 	if _, _, ok := h.servable(s.ID, 1); !ok {
 		t.Fatal("an intact blob isn't servable")
 	}
-	h.trees = treeCache{max: 16, trees: map[content.ID]*content.Tree{}}
+	h.trees = treeCache{max: 16, trees: map[content.ID]*content.Tree{}, bad: map[content.ID]bool{}}
 	if err := store.Put(blobOf(s), 0, make([]byte, content.PieceLen(s.Size, s.PieceSize, 0)), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, ok := h.servable(s.ID, 1); ok {
 		t.Fatal("a blob whose pieces don't make its ID was served")
+	}
+}
+
+// TestExpiryCancelsTheOld: with one peer holding a one-piece blob, expiry
+// takes the request back and asks again; the Cancel names the old request,
+// not its retry.
+func TestExpiryCancelsTheOld(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, s := sealed(t, data(t, 100))
+	b := blobOf(s)
+	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 150 * time.Millisecond, MaxStrikes: 10}})
+	frames := make(chan [2]uint32, 64) // kind, req
+	rawPeer(ctx, t, me, peer(9), peer(8), b, func(r *raw, kind byte, body []byte) {
+		switch kind {
+		case kindRequest:
+			req, _, _, _ := decodeRequest(body)
+			frames <- [2]uint32{uint32(kind), req}
+		case kindCancel:
+			req, _ := decodeReq(body)
+			frames <- [2]uint32{uint32(kind), req}
+		}
+	})
+	go func() { _ = me.Fetch(ctx, b) }()
+	var asked []uint32
+	for {
+		select {
+		case f := <-frames:
+			if byte(f[0]) == kindRequest {
+				asked = append(asked, f[1])
+				continue
+			}
+			if len(asked) == 0 || f[1] != asked[0] {
+				t.Fatalf("the first cancel names %d; requests so far %v", f[1], asked)
+			}
+			return
+		case <-ctx.Done():
+			t.Fatal("no cancel")
+		}
+	}
+}
+
+// TestMismatchedReplies: pieces sent under the wrong request IDs still
+// settle the requests for them, so outstanding entries stay within the
+// pipeline rather than piling up one per piece.
+func TestMismatchedReplies(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 64*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{})
+	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{MinDepth: 2, MaxDepth: 4}})
+	peak := 0
+	rawPeer(ctx, t, me, peer(9), peer(8), b, func(r *raw, kind byte, body []byte) {
+		if kind == kindRequest {
+			me.mu.Lock()
+			if sess := me.peers[peer(8)]; sess != nil {
+				peak = max(peak, len(sess.reqs))
+			}
+			me.mu.Unlock()
+			req, id, i, _ := decodeRequest(body)
+			d, proof, _ := seed.servable(id, i)
+			r.send(kindPiece, encodePiece(req+1000, id, i, proof, d))
+		}
+	})
+	if err := me.Fetch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if peak > 8 {
+		t.Fatalf("%d requests outstanding at once, with a pipeline of 4", peak)
+	}
+}
+
+// TestReplacedSessionForgotten: a peer reconnecting replaces its session,
+// and the requests sent on the old one don't wait out their timeout on the
+// new.
+func TestReplacedSessionForgotten(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 4*content.MinPieceSize))
+	b := blobOf(s)
+	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: time.Hour}})
+	asked := make(chan struct{}, 64)
+	rawPeer(ctx, t, me, peer(9), peer(1), b, func(r *raw, kind byte, body []byte) {
+		if kind == kindRequest {
+			asked <- struct{}{} // and never answer
+		}
+	})
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	select {
+	case <-asked:
+	case <-ctx.Done():
+		t.Fatal("never asked")
+	}
+	seed := hub(seedStore, Config{})
+	link(ctx, seed, peer(1), me, peer(9)) // the same identity, honest now
+	select {
+	case err := <-fetched:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replaced session's requests held the fetch up")
+	}
+}
+
+// TestBacklogBounded: a peer that floods requests and never reads can't
+// make us hold more than the piece budget in frames.
+func TestBacklogBounded(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store, s := sealed(t, data(t, 8*content.MinPieceSize))
+	h := hub(store, Config{})
+	ca, cb := net.Pipe()
+	go func() { _ = h.Serve(ctx, peer(5), ca) }()
+	go func() {
+		for k := range uint32(4000) {
+			if writeFrame(cb, kindRequest, encodeRequest(k, s.ID, k%8)) != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(500 * time.Millisecond) // it reads nothing
+	h.mu.Lock()
+	sess := h.peers[peer(5)]
+	h.mu.Unlock()
+	sess.wmu.Lock()
+	held := sess.bytes
+	sess.wmu.Unlock()
+	if held > pieceBudget+2*(content.MinPieceSize+1024) {
+		t.Fatalf("holding %d bytes for a peer that doesn't read", held)
+	}
+	_ = cb.Close()
+}
+
+// TestLateCancelsForgotten: a Cancel for a request not waiting to be served
+// leaves nothing behind.
+func TestLateCancelsForgotten(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h := hub(content.NewMemStore(), Config{})
+	ca, cb := net.Pipe()
+	go func() { _ = h.Serve(ctx, peer(5), ca) }()
+	go func() { _, _ = io.Copy(io.Discard, cb) }()
+	for k := range uint32(1000) {
+		if err := writeFrame(cb, kindCancel, encodeReq(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	h.mu.Lock()
+	sess := h.peers[peer(5)]
+	h.mu.Unlock()
+	sess.cmu.Lock()
+	n := len(sess.cancelled)
+	sess.cmu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d cancel records for requests never queued", n)
+	}
+	_ = cb.Close()
+}
+
+// TestInventoryPages: more blobs than one inventory frame holds all reach
+// the peer, in pages it adds up.
+func TestInventoryPages(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store := content.NewMemStore()
+	const n = MaxInventory + 5
+	for k := range n {
+		var id content.ID
+		binary.BigEndian.PutUint32(id[:], uint32(k))
+		if err := store.Put(content.Blob{ID: id, Size: 1, PieceSize: content.MinPieceSize}, 0, []byte{1}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := hub(store, Config{}), hub(content.NewMemStore(), Config{})
+	link(ctx, a, peer(1), b, peer(2))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b.mu.Lock()
+		got := 0
+		if sess := b.peers[peer(1)]; sess != nil {
+			got = len(sess.inventory)
+		}
+		b.mu.Unlock()
+		if got == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the peer knows %d of %d blobs", got, n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestStallStrikeOut: a peer that strikes out through stalls alone is
+// disconnected.
+func TestStallStrikeOut(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, s := sealed(t, data(t, 4*content.MinPieceSize))
+	b := blobOf(s)
+	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 100 * time.Millisecond, MaxStrikes: 1}})
+	done := rawPeer(ctx, t, me, peer(9), peer(8), b, func(*raw, byte, []byte) {})
+	go func() { _ = me.Fetch(ctx, b) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrStruckOut) {
+			t.Fatalf("a stalling peer's session ended with %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("a peer struck out by stalls stayed connected")
 	}
 }

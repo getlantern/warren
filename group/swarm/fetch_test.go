@@ -1003,10 +1003,34 @@ func TestNotHave(t *testing.T) {
 	if got := f.Next("p"); got != nil {
 		t.Fatalf("asked again for %v", got)
 	}
-	f.PeerHas("p", 0)
+	f.PeerHas("p", 0) // ignored: it disowned it
+	if got := f.Next("p"); got != nil {
+		t.Fatalf("a Have for a disowned piece, then asked for %v", got)
+	}
+	setPeer(t, f, "p", full(1)) // a fresh bitfield
 	if got := f.Next("p"); !slices.Equal(got, []uint32{0}) {
-		t.Fatalf("after it says it has it, asked for %v", got)
+		t.Fatalf("after a fresh bitfield, asked for %v", got)
 	}
 	f.NotHave("p", 9) // out of range: ignored
 	f.NotHave("x", 0) // unknown peer: ignored
+}
+
+// TestDisownsStrike: past freeDisowns, each NotHave is a strike.
+func TestDisownsStrike(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 64, c, Config{MinDepth: 1, MaxDepth: 1, MaxStrikes: 2})
+	setPeer(t, f, "p", full(64))
+	for k := range freeDisowns + 2 {
+		got := f.Next("p")
+		if len(got) == 0 {
+			if f.StruckOut("p") {
+				break
+			}
+			t.Fatalf("round %d: asked for nothing", k)
+		}
+		f.NotHave("p", got[0])
+	}
+	if !f.StruckOut("p") || f.Strikes("p") != 2 {
+		t.Fatalf("after %d disowns: %d strikes", freeDisowns+2, f.Strikes("p"))
+	}
 }

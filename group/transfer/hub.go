@@ -25,9 +25,25 @@ import (
 // Peer is a member's identity, authenticated by the caller.
 type Peer = keys.PublicKey
 
-// ErrStruckOut means a session ended because its peer struck out of a
-// fetch (pieces failing verification, or stalls).
-var ErrStruckOut = errors.New("transfer: peer struck out")
+var (
+	// ErrStruckOut means a session ended because its peer struck out of a
+	// fetch (pieces failing verification, stalls, or disowned pieces).
+	ErrStruckOut = errors.New("transfer: peer struck out")
+	// ErrBacklog means a session ended because its peer stopped reading
+	// what it was sent.
+	ErrBacklog = errors.New("transfer: peer not reading")
+)
+
+const (
+	// pieceBudget is how many bytes of frames may wait to be written to a
+	// peer before serving another piece waits for it to read them.
+	pieceBudget = 8 << 20
+	// maxBacklog is how many bytes may wait to be written to a peer at
+	// all; past it, the peer isn't reading, and the session ends.
+	maxBacklog = 32 << 20
+	// maxInventory bounds the blobs a session remembers a peer holding.
+	maxInventory = 1 << 16
+)
 
 // Config configures a Hub; zero fields take the defaults below.
 type Config struct {
@@ -39,10 +55,10 @@ type Config struct {
 	// Tick is how often a fetch runs its scheduler without an event, so
 	// timed-out requests are taken back (500ms).
 	Tick time.Duration
-	// MaxQueued bounds the requests a peer may have waiting to be served;
-	// past it, a request is answered NotHave (64).
+	// MaxQueued is how many of a peer's requests wait to be served before
+	// reading its next one waits (64).
 	MaxQueued int
-	// TreeCache is how many blobs' trees are kept for serving (16).
+	// TreeCache is how many blobs' trees are kept for serving (64).
 	TreeCache int
 }
 
@@ -53,6 +69,7 @@ type Hub struct {
 	peers map[Peer]*session
 	fetch map[content.ID]*fetch
 	trees treeCache
+	build sync.Mutex // one tree rebuild at a time
 }
 
 // New returns a Hub.
@@ -64,10 +81,10 @@ func New(cfg Config) *Hub {
 		cfg.MaxQueued = 64
 	}
 	if cfg.TreeCache == 0 {
-		cfg.TreeCache = 16
+		cfg.TreeCache = 64
 	}
 	return &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{},
-		trees: treeCache{max: cfg.TreeCache, trees: map[content.ID]*content.Tree{}}}
+		trees: treeCache{max: cfg.TreeCache, trees: map[content.ID]*content.Tree{}, bad: map[content.ID]bool{}}}
 }
 
 // fetch is a blob being fetched; mu (the Hub's) held for its fields.
@@ -78,27 +95,34 @@ type fetch struct {
 	done    chan struct{}
 }
 
-// session is one peer's stream; mu (the Hub's) held for the maps.
+// session is one peer's stream; mu (the Hub's) held for the maps and
+// struck.
 type session struct {
 	h    *Hub
 	peer Peer
 	conn io.ReadWriteCloser
+	gone chan struct{} // closed when the session ends
+
 	// Frames to write, by the writer goroutine, so a reader never blocks
 	// on a write (both sides' readers writing at once would deadlock).
-	wmu     sync.Mutex
-	wcond   *sync.Cond
-	pending [][]byte
-	wclosed bool
+	wmu        sync.Mutex
+	wcond      *sync.Cond
+	pending    [][]byte
+	bytes      int // pending's
+	wclosed    bool
+	backlogged bool // the peer stopped reading
 
 	inventory  map[content.ID]content.Blob // what the peer holds
 	interested map[content.ID]bool         // blobs it asked us for (Have goes to it)
 	next       uint32                      // our next request ID
 	reqs       map[uint32]reqKey           // our requests outstanding to it
 	byPiece    map[reqKey]uint32
+	struck     bool // it struck out of a fetch
 
 	queue     chan serveReq
 	cmu       sync.Mutex
-	cancelled map[uint32]bool // its requests it withdrew, not yet served
+	queued    map[uint32]bool // its requests waiting to be served
+	cancelled map[uint32]bool // of those, withdrawn
 }
 
 type reqKey struct {
@@ -112,42 +136,58 @@ type serveReq struct {
 	i   uint32
 }
 
-// out is a frame to send to a session, gathered under mu and sent after.
-type out struct {
-	s    *session
-	kind byte
-	body []byte
+// live reports whether s is still its peer's session. mu held.
+func (s *session) live() bool { return s.h.peers[s.peer] == s }
+
+// strikeOut ends s, its peer having struck out. mu held.
+func (s *session) strikeOut() {
+	s.struck = true
+	_ = s.conn.Close()
 }
 
-func (h *Hub) send(msgs []out) {
-	for _, m := range msgs {
-		m.s.send(m.kind, m.body)
-	}
-}
-
-// maxPending bounds the frames waiting to be written to a peer: one that
-// doesn't read them is cut off rather than held in memory without bound.
-const maxPending = 4096
-
-// send queues a frame for the writer.
+// send queues a frame for the writer. It never blocks: past maxBacklog the
+// peer isn't reading, and the session ends.
 func (s *session) send(kind byte, body []byte) {
-	f := make([]byte, 4+1+len(body))
-	binary.BigEndian.PutUint32(f, uint32(1+len(body)))
-	f[4] = kind
-	copy(f[5:], body)
+	f := frame(kind, body)
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	s.enqueue(f)
+}
+
+// sendPiece queues a piece frame, first waiting while pieceBudget's worth
+// already waits, so a peer that doesn't read can't make us hold pieces.
+func (s *session) sendPiece(body []byte) {
+	f := frame(kindPiece, body)
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	for s.bytes > pieceBudget && !s.wclosed {
+		s.wcond.Wait()
+	}
+	s.enqueue(f)
+}
+
+// enqueue queues f. wmu held.
+func (s *session) enqueue(f []byte) {
 	if s.wclosed {
 		return
 	}
-	if len(s.pending) >= maxPending {
-		s.wclosed = true
+	if s.bytes+len(f) > maxBacklog {
+		s.wclosed, s.backlogged = true, true
 		_ = s.conn.Close() // its reader then ends the session
 		s.wcond.Broadcast()
 		return
 	}
 	s.pending = append(s.pending, f)
-	s.wcond.Signal()
+	s.bytes += len(f)
+	s.wcond.Broadcast()
+}
+
+func frame(kind byte, body []byte) []byte {
+	f := make([]byte, 4+1+len(body))
+	binary.BigEndian.PutUint32(f, uint32(1+len(body)))
+	f[4] = kind
+	copy(f[5:], body)
+	return f
 }
 
 // write writes queued frames until the session closes.
@@ -165,7 +205,12 @@ func (s *session) write() {
 		s.pending[0] = nil
 		s.pending = s.pending[1:]
 		s.wmu.Unlock()
-		if _, err := s.conn.Write(f); err != nil {
+		_, err := s.conn.Write(f)
+		s.wmu.Lock()
+		s.bytes -= len(f)
+		s.wcond.Broadcast()
+		s.wmu.Unlock()
+		if err != nil {
 			_ = s.conn.Close()
 			s.closeWrites()
 			return
@@ -176,23 +221,29 @@ func (s *session) write() {
 func (s *session) closeWrites() {
 	s.wmu.Lock()
 	s.wclosed = true
-	s.pending = nil
+	s.pending, s.bytes = nil, 0
 	s.wcond.Broadcast()
 	s.wmu.Unlock()
 }
 
 // Serve runs a session with peer over conn until either side ends it or
 // ctx does: it serves the peer from the store and draws on it for every
-// fetch. A second session with the same peer replaces the first. It
-// closes conn.
+// fetch. A second session with the same peer replaces the first, whose
+// requests are taken back. It closes conn, and reports why the session
+// ended: nil for the stream's end or ctx's, ErrStruckOut, ErrBacklog,
+// ErrFrame, or the stream's error.
 func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) error {
-	s := &session{h: h, peer: peer, conn: conn, inventory: map[content.ID]content.Blob{},
-		interested: map[content.ID]bool{}, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{},
-		queue: make(chan serveReq, h.cfg.MaxQueued), cancelled: map[uint32]bool{}}
+	s := &session{h: h, peer: peer, conn: conn, gone: make(chan struct{}),
+		inventory: map[content.ID]content.Blob{}, interested: map[content.ID]bool{},
+		reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{},
+		queue: make(chan serveReq, h.cfg.MaxQueued), queued: map[uint32]bool{}, cancelled: map[uint32]bool{}}
 	s.wcond = sync.NewCond(&s.wmu)
 	h.mu.Lock()
 	if old := h.peers[peer]; old != nil {
 		_ = old.conn.Close()
+		for _, ft := range h.fetch {
+			ft.f.RemovePeer(peer) // its requests went on the old stream
+		}
 	}
 	h.peers[peer] = s
 	h.mu.Unlock()
@@ -207,16 +258,20 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 		defer close(written)
 		s.write()
 	}()
-	s.send(kindInventory, encodeInventory(h.cfg.Store.Blobs()))
+	for _, page := range inventoryPages(h.cfg.Store.Blobs()) {
+		s.send(kindInventory, page)
+	}
 	err := s.read()
 	_ = conn.Close()
+	close(s.gone)
 	close(s.queue)
+	s.closeWrites() // releases a server waiting on the piece budget
 	<-served
-	s.closeWrites()
 	<-written
 	h.mu.Lock()
+	struck := s.struck
 	var msgs []out
-	if h.peers[peer] == s {
+	if s.live() {
 		delete(h.peers, peer)
 		for _, ft := range h.fetch {
 			ft.f.RemovePeer(peer)
@@ -225,10 +280,34 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	}
 	h.mu.Unlock()
 	h.send(msgs)
-	if errors.Is(err, io.EOF) || ctx.Err() != nil {
+	s.wmu.Lock()
+	backlogged := s.backlogged
+	s.wmu.Unlock()
+	switch {
+	case struck || errors.Is(err, ErrStruckOut):
+		return ErrStruckOut
+	case backlogged:
+		return ErrBacklog
+	case errors.Is(err, ErrFrame):
+		return err
+	case errors.Is(err, io.EOF) || ctx.Err() != nil:
 		return nil
+	default:
+		return err
 	}
-	return err
+}
+
+// out is a frame to send to a session, gathered under mu and sent after.
+type out struct {
+	s    *session
+	kind byte
+	body []byte
+}
+
+func (h *Hub) send(msgs []out) {
+	for _, m := range msgs {
+		m.s.send(m.kind, m.body)
+	}
 }
 
 // read handles the peer's frames until the stream ends.
@@ -253,18 +332,20 @@ func (s *session) handle(kind byte, body []byte) error {
 			return err
 		}
 		h.mu.Lock()
-		s.inventory = map[content.ID]content.Blob{}
-		for _, b := range inv {
-			s.inventory[b.ID] = b
+		defer h.mu.Unlock()
+		if !s.live() {
+			return nil
 		}
-		var msgs []out
-		for id, ft := range h.fetch {
-			if b, ok := s.inventory[id]; ok && b == ft.blob {
-				msgs = append(msgs, out{s, kindInterest, id[:]})
+		for _, b := range inv { // pages add to what's known
+			if _, ok := s.inventory[b.ID]; ok || len(s.inventory) < maxInventory {
+				s.inventory[b.ID] = b
 			}
 		}
-		h.mu.Unlock()
-		h.send(msgs)
+		for _, b := range inv {
+			if ft := h.fetch[b.ID]; ft != nil && b == ft.blob {
+				s.send(kindInterest, b.ID[:])
+			}
+		}
 	case kindInterest:
 		id, rest, err := decodeID(body)
 		if err != nil || len(rest) != 0 {
@@ -274,10 +355,14 @@ func (s *session) handle(kind byte, body []byte) error {
 		if !ok {
 			return nil // not held: no bitfield
 		}
+		// Subscribe, snapshot and queue the bitfield under mu, so no Have
+		// (queued under mu after its piece is stored) can overtake it.
 		h.mu.Lock()
-		s.interested[id] = true
+		if s.live() {
+			s.interested[id] = true
+			s.send(kindBitfield, append(id[:], h.bitfield(b).Encode()...))
+		}
 		h.mu.Unlock()
-		s.send(kindBitfield, append(id[:], h.bitfield(b).Encode()...))
 	case kindBitfield:
 		id, rest, err := decodeID(body)
 		if err != nil {
@@ -285,7 +370,7 @@ func (s *session) handle(kind byte, body []byte) error {
 		}
 		h.mu.Lock()
 		ft := h.fetch[id]
-		if ft == nil {
+		if ft == nil || !s.live() {
 			h.mu.Unlock()
 			return nil // no longer fetching it
 		}
@@ -308,7 +393,7 @@ func (s *session) handle(kind byte, body []byte) error {
 		}
 		h.mu.Lock()
 		var msgs []out
-		if ft := h.fetch[id]; ft != nil {
+		if ft := h.fetch[id]; ft != nil && s.live() {
 			ft.f.PeerHas(s.peer, i)
 			msgs = h.pump(ft)
 		}
@@ -319,10 +404,12 @@ func (s *session) handle(kind byte, body []byte) error {
 		if err != nil {
 			return err
 		}
-		select {
+		s.cmu.Lock()
+		s.queued[req] = true
+		s.cmu.Unlock()
+		select { // a full queue makes reading wait: backpressure, not refusal
 		case s.queue <- serveReq{req, id, i}:
-		default:
-			s.send(kindNotHave, encodeReq(req)) // too many waiting
+		case <-s.gone:
 		}
 	case kindCancel:
 		req, err := decodeReq(body)
@@ -330,7 +417,7 @@ func (s *session) handle(kind byte, body []byte) error {
 			return err
 		}
 		s.cmu.Lock()
-		if len(s.cancelled) < 4*h.cfg.MaxQueued { // bounded: stale ones are harmless
+		if s.queued[req] { // only a request still waiting can be withdrawn
 			s.cancelled[req] = true
 		}
 		s.cmu.Unlock()
@@ -347,15 +434,20 @@ func (s *session) handle(kind byte, body []byte) error {
 		}
 		h.mu.Lock()
 		var msgs []out
-		if k, ok := s.reqs[req]; ok {
+		struck := false
+		if k, ok := s.reqs[req]; ok && s.live() {
 			s.forget(req, k)
 			if ft := h.fetch[k.id]; ft != nil {
 				ft.f.NotHave(s.peer, k.i)
+				struck = ft.f.StruckOut(s.peer)
 				msgs = h.pump(ft)
 			}
 		}
 		h.mu.Unlock()
 		h.send(msgs)
+		if struck {
+			return ErrStruckOut
+		}
 	default:
 		return ErrFrame
 	}
@@ -374,12 +466,15 @@ func (s *session) forget(req uint32, k reqKey) {
 // before it's kept, a failure a strike against the peer.
 func (s *session) piece(p piece) error {
 	h := s.h
-	h.mu.Lock()
 	k := reqKey{p.id, p.i}
-	if q, ok := s.byPiece[k]; ok && q == p.req {
+	h.mu.Lock()
+	// The piece settles our outstanding request for it to this peer,
+	// whatever request ID it came with, so stale entries don't pile up.
+	if req, ok := s.byPiece[k]; ok {
+		s.forget(req, k)
+	}
+	if rk, ok := s.reqs[p.req]; ok && rk == k {
 		s.forget(p.req, k)
-	} else if rk, ok := s.reqs[p.req]; ok && rk == k {
-		s.forget(p.req, k) // answered after a retry was asked: still ours
 	}
 	ft := h.fetch[p.id]
 	h.mu.Unlock()
@@ -390,18 +485,28 @@ func (s *session) piece(p piece) error {
 	ok := content.Verify(b.ID, b.Size, b.PieceSize, p.i, p.data, p.proof) == nil
 	if ok && !h.cfg.Store.Has(b.ID, p.i) {
 		_, held := h.blob(b.ID)
-		first := !held // its first piece: peers learn of it by inventory
 		if err := h.cfg.Store.Put(b, p.i, p.data, p.proof); err != nil {
 			return err
 		}
-		if first {
-			h.announce()
+		if !held { // its first piece: peers learn of it by inventory
+			h.announce(b)
 		}
 	}
 	h.mu.Lock()
 	var msgs []out
-	cancel := ft.f.Received(s.peer, p.i, len(p.data), ok)
-	for _, q := range cancel {
+	if ok {
+		msgs = h.haves(p.id, p.i)
+	}
+	// The fetch may have been released, or released and begun again,
+	// while we verified and stored: a piece stored counts for the one
+	// running now, and only the one we asked for strikes a failure.
+	cur := h.fetch[p.id]
+	if cur == nil || !s.live() || (cur != ft && !ok) {
+		h.mu.Unlock()
+		h.send(msgs)
+		return nil
+	}
+	for _, q := range cur.f.Received(s.peer, p.i, len(p.data), ok) {
 		if qs := h.peers[q]; qs != nil {
 			if req, ok := qs.byPiece[k]; ok {
 				qs.forget(req, k)
@@ -409,22 +514,18 @@ func (s *session) piece(p piece) error {
 			}
 		}
 	}
-	if ok {
-		for _, o := range h.peers {
-			if o.interested[p.id] {
-				msgs = append(msgs, out{o, kindHave, encodeHave(p.id, p.i)})
-			}
-		}
-	}
-	struck := ft.f.StruckOut(s.peer)
-	if ft.f.Done() {
+	struck := cur.f.StruckOut(s.peer)
+	if cur.f.Done() {
 		select {
-		case <-ft.done:
+		case <-cur.done:
 		default:
-			close(ft.done)
+			close(cur.done)
 		}
 	}
-	msgs = append(msgs, h.pump(ft)...)
+	msgs = append(msgs, h.pump(cur)...)
+	if struck {
+		s.struck = true
+	}
 	h.mu.Unlock()
 	h.send(msgs)
 	if struck {
@@ -433,10 +534,21 @@ func (s *session) piece(p piece) error {
 	return nil
 }
 
-// announce sends every peer the inventory, after a blob's first piece
+// haves is a Have for piece i of id to each peer interested in it. mu held.
+func (h *Hub) haves(id content.ID, i uint32) []out {
+	var msgs []out
+	for _, o := range h.peers {
+		if o.interested[id] {
+			msgs = append(msgs, out{o, kindHave, encodeHave(id, i)})
+		}
+	}
+	return msgs
+}
+
+// announce sends every peer an inventory naming b, after its first piece
 // arrives.
-func (h *Hub) announce() {
-	inv := encodeInventory(h.cfg.Store.Blobs())
+func (h *Hub) announce(b content.Blob) {
+	inv := encodeInventory([]content.Blob{b})
 	h.mu.Lock()
 	var msgs []out
 	for _, s := range h.peers {
@@ -447,26 +559,39 @@ func (h *Hub) announce() {
 }
 
 // pump runs ft's scheduler for every peer: the requests to send, and the
-// cancellations of what it took back. mu held; the frames are sent after.
+// cancellations of what it took back; a peer that struck out meanwhile is
+// cut off. mu held; the frames are sent after.
 func (h *Hub) pump(ft *fetch) []out {
 	var msgs []out
-	for _, s := range h.peers {
-		for _, i := range ft.f.Next(s.peer) {
-			req := s.next
-			s.next++
-			k := reqKey{ft.blob.ID, i}
-			s.reqs[req] = k
-			s.byPiece[k] = req
-			msgs = append(msgs, out{s, kindRequest, encodeRequest(req, ft.blob.ID, i)})
-		}
-	}
-	for _, s := range h.peers { // after every Next: any may expire any peer's
+	cancel := func(s *session) {
 		for _, i := range ft.f.Cancels(s.peer) {
 			k := reqKey{ft.blob.ID, i}
 			if req, ok := s.byPiece[k]; ok {
 				s.forget(req, k)
 				msgs = append(msgs, out{s, kindCancel, encodeReq(req)})
 			}
+		}
+	}
+	for _, s := range h.peers {
+		picks := ft.f.Next(s.peer)
+		cancel(s) // what expiry took back, before a retry takes its place
+		for _, i := range picks {
+			k := reqKey{ft.blob.ID, i}
+			if old, ok := s.byPiece[k]; ok { // stale: retire it first
+				s.forget(old, k)
+				msgs = append(msgs, out{s, kindCancel, encodeReq(old)})
+			}
+			req := s.next
+			s.next++
+			s.reqs[req] = k
+			s.byPiece[k] = req
+			msgs = append(msgs, out{s, kindRequest, encodeRequest(req, ft.blob.ID, i)})
+		}
+	}
+	for _, s := range h.peers { // later peers' Next may have expired earlier ones'
+		cancel(s)
+		if ft.f.StruckOut(s.peer) && !s.struck {
+			s.strikeOut()
 		}
 	}
 	return msgs
@@ -479,6 +604,7 @@ func (s *session) serve() {
 		s.cmu.Lock()
 		cancelled := s.cancelled[r.req]
 		delete(s.cancelled, r.req)
+		delete(s.queued, r.req)
 		s.cmu.Unlock()
 		if cancelled {
 			continue
@@ -488,7 +614,7 @@ func (s *session) serve() {
 			s.send(kindNotHave, encodeReq(r.req))
 			continue
 		}
-		s.send(kindPiece, encodePiece(r.req, r.id, r.i, proof, data))
+		s.sendPiece(encodePiece(r.req, r.id, r.i, proof, data))
 	}
 }
 
@@ -518,9 +644,16 @@ func (h *Hub) servable(id content.ID, i uint32) ([]byte, []content.Hash, bool) {
 }
 
 // tree is blob b's tree, from its stored pieces, if the store holds them
-// all and they make b's ID; cached.
+// all and they make b's ID; cached, and a failure remembered, with one
+// rebuild at a time, so requests can't make us rebuild trees without
+// bound.
 func (h *Hub) tree(b content.Blob) *content.Tree {
-	if t := h.trees.get(b.ID); t != nil {
+	if t, known := h.trees.get(b.ID); known {
+		return t
+	}
+	h.build.Lock()
+	defer h.build.Unlock()
+	if t, known := h.trees.get(b.ID); known {
 		return t
 	}
 	n, err := content.Pieces(b.Size, b.PieceSize)
@@ -531,12 +664,13 @@ func (h *Hub) tree(b content.Blob) *content.Tree {
 	for i := range n {
 		p, err := h.cfg.Store.Get(b.ID, i)
 		if err != nil {
-			return nil
+			return nil // not whole yet: not remembered as bad
 		}
 		leaves = append(leaves, content.LeafHash(p))
 	}
 	t := content.NewTree(leaves)
 	if content.BlobID(t.Root(), b.Size, b.PieceSize) != b.ID {
+		h.trees.put(b.ID, nil)
 		return nil
 	}
 	h.trees.put(b.ID, t)
@@ -654,27 +788,41 @@ func (h *Hub) SetPlayhead(id content.ID, i uint32) {
 	}
 }
 
-// treeCache keeps the most recently used blobs' trees.
+// treeCache keeps the most recently used blobs' trees, and remembers blobs
+// whose stored pieces don't make their ID.
 type treeCache struct {
 	mu    sync.Mutex
 	max   int
 	trees map[content.ID]*content.Tree
+	bad   map[content.ID]bool
 	order []content.ID // least recently used first
 }
 
-func (c *treeCache) get(id content.ID) *content.Tree {
+// get returns id's tree, and whether it's known (nil if known bad).
+func (c *treeCache) get(id content.ID) (*content.Tree, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.bad[id] {
+		return nil, true
+	}
 	t := c.trees[id]
 	if t != nil {
 		c.touch(id)
 	}
-	return t
+	return t, t != nil
 }
 
+// put caches id's tree, or remembers it bad for nil.
 func (c *treeCache) put(id content.ID, t *content.Tree) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if t == nil {
+		if len(c.bad) >= c.max {
+			clear(c.bad)
+		}
+		c.bad[id] = true
+		return
+	}
 	if _, ok := c.trees[id]; !ok && len(c.trees) >= c.max {
 		delete(c.trees, c.order[0])
 		c.order = c.order[1:]

@@ -21,7 +21,8 @@ const (
 )
 
 const (
-	// MaxInventory bounds the blobs an inventory lists.
+	// MaxInventory bounds the blobs one inventory frame lists; more go in
+	// further frames.
 	MaxInventory = 4096
 	// maxProof bounds a proof's hashes: a tree of MaxPieces leaves is 24
 	// deep.
@@ -61,6 +62,17 @@ func readFrame(r io.Reader) (byte, []byte, error) {
 		return 0, nil, err
 	}
 	return b[0], b[1:], nil
+}
+
+// inventoryPages encodes blobs as inventory frames of at most MaxInventory
+// each: a peer adds each page to what it knows.
+func inventoryPages(blobs []content.Blob) [][]byte {
+	var pages [][]byte
+	for len(blobs) > MaxInventory {
+		pages = append(pages, encodeInventory(blobs[:MaxInventory]))
+		blobs = blobs[MaxInventory:]
+	}
+	return append(pages, encodeInventory(blobs))
 }
 
 func encodeInventory(blobs []content.Blob) []byte {

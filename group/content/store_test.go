@@ -217,6 +217,12 @@ func TestMemStorePut(t *testing.T) {
 	if _, ok := store.Proof(b.ID, 0); ok {
 		t.Fatal("a proof for a piece not stored")
 	}
+	if err := store.Put(b, 2, []byte("new"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Proof(b.ID, 2); ok {
+		t.Fatal("a replaced piece kept its old proof")
+	}
 	s, err := SealTo(store, bytes.NewReader(random(t, 10)), MinPieceSize)
 	if err != nil {
 		t.Fatal(err)

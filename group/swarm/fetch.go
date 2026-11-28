@@ -111,6 +111,9 @@ type Fetch[P comparable] struct {
 	// expired is the requests expiry took back from each connected peer,
 	// for the caller to cancel there (Cancels).
 	expired map[P][]uint32
+	// disowns counts each peer's NotHave answers: past freeDisowns, each
+	// is a strike, so disowning pieces can't stand in for withholding.
+	disowns map[P]int
 	// avail counts, per piece, the peers holding it; asked how many peers
 	// have a piece outstanding.
 	avail, asked []int32
@@ -122,6 +125,9 @@ type Fetch[P comparable] struct {
 type peer struct {
 	has *Bitfield
 	out map[uint32]time.Time // pieces requested, and when
+	// disowned is the pieces it said it doesn't hold after advertising
+	// them: a Have for one is ignored until a fresh bitfield (SetPeer).
+	disowned map[uint32]bool
 	// Throughput: bytes delivered over busy time, plus the busy spell
 	// running since busySince while out isn't empty.
 	bytes     float64
@@ -183,7 +189,7 @@ func NewFetch[P comparable](n uint32, have *Bitfield, cfg Config) (*Fetch[P], er
 	if have.Len() != n {
 		return nil, ErrBitfield
 	}
-	return &Fetch[P]{cfg: cfg.withDefaults(), have: have.Clone(), peers: map[P]*peer{}, strikes: map[P]int{}, expired: map[P][]uint32{},
+	return &Fetch[P]{cfg: cfg.withDefaults(), have: have.Clone(), peers: map[P]*peer{}, strikes: map[P]int{}, expired: map[P][]uint32{}, disowns: map[P]int{},
 		avail: make([]int32, n), asked: make([]int32, n)}, nil
 }
 
@@ -205,13 +211,14 @@ func (f *Fetch[P]) SetPeer(p P, has *Bitfield) error {
 	}
 	pr := f.peers[p]
 	if pr == nil {
-		pr = &peer{out: map[uint32]time.Time{}}
+		pr = &peer{out: map[uint32]time.Time{}, disowned: map[uint32]bool{}}
 		f.peers[p] = pr
 	} else {
 		f.count(pr.has, -1)
 	}
 	pr.has = has.Clone()
 	f.count(pr.has, +1)
+	clear(pr.disowned)
 	return nil
 }
 
@@ -227,7 +234,7 @@ func (f *Fetch[P]) count(has *Bitfield, d int32) {
 // bitfield).
 func (f *Fetch[P]) PeerHas(p P, i uint32) {
 	pr := f.peers[p]
-	if pr == nil || i >= f.have.Len() || pr.has.Has(i) {
+	if pr == nil || i >= f.have.Len() || pr.has.Has(i) || pr.disowned[i] {
 		return
 	}
 	pr.has.Set(i)
@@ -524,7 +531,9 @@ func (f *Fetch[P]) Cancels(p P) []uint32 {
 
 // NotHave records peer p saying it doesn't hold piece i after all (its
 // bitfield was stale): the request goes back to the rest, and p isn't
-// asked for i again unless it says it has it (PeerHas). It's no strike.
+// asked for i again until a fresh bitfield says it holds it (a Have for it
+// is ignored meanwhile). The first freeDisowns in a fetch are no strike;
+// each after is one, so a peer can't dodge timeouts by disowning pieces.
 func (f *Fetch[P]) NotHave(p P, i uint32) {
 	pr := f.peers[p]
 	if pr == nil || i >= f.have.Len() {
@@ -535,7 +544,15 @@ func (f *Fetch[P]) NotHave(p P, i uint32) {
 		pr.has.Clear(i)
 		f.avail[i]--
 	}
+	pr.disowned[i] = true
+	if f.disowns[p]++; f.disowns[p] > freeDisowns {
+		f.strike(p)
+	}
 }
+
+// freeDisowns is how many NotHave answers a peer may give in a fetch
+// before each is a strike.
+const freeDisowns = 8
 
 // Outstanding is how many requests peer p has in flight.
 func (f *Fetch[P]) Outstanding(p P) int {
