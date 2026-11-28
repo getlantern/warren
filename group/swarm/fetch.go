@@ -566,6 +566,11 @@ func (f *Fetch[P]) Outstanding(p P) int {
 	return 0
 }
 
+// Failed strikes peer p for a piece that failed verification but answered
+// no request still outstanding (a late reply to one taken back): the
+// requests outstanding stand.
+func (f *Fetch[P]) Failed(p P) { f.strike(p) }
+
 // StruckOut reports whether peer p has struck out of this fetch.
 func (f *Fetch[P]) StruckOut(p P) bool { return f.strikes[p] >= f.cfg.MaxStrikes }
 

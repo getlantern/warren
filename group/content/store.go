@@ -34,6 +34,8 @@ type Store interface {
 	Proof(id ID, i uint32) ([]Hash, bool)
 	// Blobs lists the blobs of which at least a piece is stored.
 	Blobs() []Blob
+	// Info describes blob id, if at least a piece of it is stored.
+	Info(id ID) (Blob, bool)
 	// Delete drops blob id, if held.
 	Delete(id ID) error
 }
@@ -129,6 +131,16 @@ func (s *MemStore) Blobs() []Blob {
 		}
 	}
 	return out
+}
+
+// Info describes blob id, if at least a piece of it is stored.
+func (s *MemStore) Info(id ID) (Blob, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mb := s.blobs[id]; mb != nil && len(mb.pieces) > 0 {
+		return mb.info, true
+	}
+	return Blob{}, false
 }
 
 // Delete drops blob id.

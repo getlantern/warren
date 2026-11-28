@@ -1196,3 +1196,123 @@ func TestDeletedDuringFetch(t *testing.T) {
 		t.Fatalf("a fetch whose pieces were deleted: %v", err)
 	}
 }
+
+// TestLateBadReplyKeepsRetry: a corrupt late reply to a request taken back
+// strikes the peer but doesn't settle the retry asked since: no further
+// request goes out for the piece, and the retry's answer completes it.
+func TestLateBadReplyKeepsRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 100))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{})
+	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 300 * time.Millisecond, MaxStrikes: 10}})
+	var mu sync.Mutex
+	var reqs []uint32
+	cancelled := map[uint32]bool{}
+	answered := make(chan struct{})
+	rawPeer(ctx, t, me, peer(9), peer(8), b, func(r *raw, kind byte, body []byte) {
+		if kind == kindCancel { // honoured, as an honest peer would
+			req, _ := decodeReq(body)
+			mu.Lock()
+			cancelled[req] = true
+			mu.Unlock()
+			return
+		}
+		if kind != kindRequest {
+			return
+		}
+		req, id, i, _ := decodeRequest(body)
+		mu.Lock()
+		reqs = append(reqs, req)
+		n := len(reqs)
+		first := reqs[0]
+		mu.Unlock()
+		if n != 2 {
+			return // the first is withheld until its retry arrives
+		}
+		// The retry is out: a corrupt reply to the first, then wait, then
+		// the real answer to the retry.
+		d, proof, _ := seed.servable(id, i)
+		bad := append([]byte(nil), d...)
+		bad[0] ^= 1
+		r.send(kindPiece, encodePiece(first, id, i, proof, bad))
+		go func() { // well within the retry's timeout: a third request
+			// before this could only come from the bad reply
+			time.Sleep(100 * time.Millisecond)
+			mu.Lock()
+			dropped := cancelled[req]
+			mu.Unlock()
+			if !dropped {
+				r.send(kindPiece, encodePiece(req, id, i, proof, d))
+			}
+			close(answered)
+		}()
+	})
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	select {
+	case <-answered:
+	case <-ctx.Done():
+		t.Fatal("the retry was never asked")
+	}
+	if err := <-fetched; err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("%d requests for the piece; the bad late reply settled the retry", len(reqs))
+	}
+}
+
+// TestResumeReplacesCorrupt: a resumed fetch checks held pieces against
+// their stored proofs; a corrupt one is fetched again and replaced.
+func TestResumeReplacesCorrupt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	d := data(t, 3*content.MinPieceSize)
+	seedStore, s := sealed(t, d)
+	b := blobOf(s)
+	mine := content.NewMemStore()
+	for i := range uint32(2) {
+		p, _ := seedStore.Get(s.ID, i)
+		proof, _ := s.Tree.Proof(i)
+		if i == 0 {
+			p[1] ^= 1 // corrupt on disk
+		}
+		if err := mine.Put(b, i, p, proof); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed, me := hub(seedStore, Config{}), hub(mine, Config{})
+	link(ctx, seed, peer(1), me, peer(2))
+	if err := me.Fetch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readBack(t, mine, s), d) {
+		t.Fatal("the corrupt piece wasn't replaced")
+	}
+}
+
+// TestAdvertiseClearsBadTree: once a remembered mismatch is repaired in
+// the store, Advertise clears it and the blob is served again.
+func TestAdvertiseClearsBadTree(t *testing.T) {
+	store, s := sealed(t, data(t, 3*content.MinPieceSize))
+	h := hub(store, Config{})
+	good, _ := store.Get(s.ID, 0)
+	bad := append([]byte(nil), good...)
+	bad[0] ^= 1
+	_ = store.Put(blobOf(s), 0, bad, nil)
+	if _, _, ok := h.servable(s.ID, 1); ok {
+		t.Fatal("a mismatched blob was served")
+	}
+	_ = store.Put(blobOf(s), 0, good, nil) // repaired
+	if _, _, ok := h.servable(s.ID, 1); ok {
+		t.Fatal("the mismatch wasn't remembered (the test needs it to be)")
+	}
+	h.Advertise(blobOf(s))
+	if _, _, ok := h.servable(s.ID, 1); !ok {
+		t.Fatal("after Advertise, a repaired blob isn't served")
+	}
+}

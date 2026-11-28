@@ -10,6 +10,7 @@
 package transfer
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -529,14 +530,6 @@ func (s *session) piece(p piece) error {
 	h := s.h
 	k := reqKey{p.id, p.i}
 	h.mu.Lock()
-	// The piece settles our outstanding request for it to this peer,
-	// whatever request ID it came with, so stale entries don't pile up.
-	if req, ok := s.byPiece[k]; ok {
-		s.forget(req, k)
-	}
-	if rk, ok := s.reqs[p.req]; ok && rk == k {
-		s.forget(p.req, k)
-	}
 	ft := h.fetch[p.id]
 	h.mu.Unlock()
 	if ft == nil {
@@ -544,10 +537,32 @@ func (s *session) piece(p piece) error {
 	}
 	b := ft.blob
 	ok := content.Verify(b.ID, b.Size, b.PieceSize, p.i, p.data, p.proof) == nil
+	h.mu.Lock()
+	// A good piece settles our outstanding request for it to this peer,
+	// whatever ID it came with (so stale entries don't pile up), and a
+	// newer retry for it is cancelled; a bad one settles only the request
+	// it answers, if that's still outstanding (current).
+	current := false
+	var retry uint32
+	hasRetry := false
+	if rk, has := s.reqs[p.req]; has && rk == k {
+		s.forget(p.req, k)
+		current = true
+	}
+	if req, has := s.byPiece[k]; has && ok {
+		s.forget(req, k)
+		retry, hasRetry = req, true
+	}
+	if hasRetry && s.live() {
+		s.send(kindCancel, encodeReq(retry))
+	}
+	h.mu.Unlock()
 	stored := false // newly held: only then does it go out as a Have
 	if ok {
 		h.put.Lock()
-		if !h.cfg.Store.Has(b.ID, p.i) {
+		// Stored unless these very bytes already are: a replay is a no-op,
+		// but a verified piece replaces bad bytes held for it.
+		if old, err := h.cfg.Store.Get(b.ID, p.i); err != nil || !bytes.Equal(old, p.data) {
 			_, held := h.blob(b.ID)
 			if err := h.cfg.Store.Put(b, p.i, p.data, p.proof); err != nil {
 				// Our store failing isn't the peer's doing: the fetch
@@ -581,6 +596,19 @@ func (s *session) piece(p piece) error {
 	if cur == nil || (cur != ft && !ok) {
 		h.send(msgs) // under mu: frames go in the order of the changes they carry
 		h.mu.Unlock()
+		return nil
+	}
+	if !ok && !current { // a late bad reply: strike, but the retry stands
+		cur.f.Failed(s.peer)
+		struck := cur.f.StruckOut(s.peer)
+		if struck {
+			s.struck = true
+		}
+		h.send(msgs) // under mu: frames go in the order of the changes they carry
+		h.mu.Unlock()
+		if struck {
+			return ErrStruckOut
+		}
 		return nil
 	}
 	for _, q := range cur.f.Received(s.peer, p.i, len(p.data), ok) {
@@ -621,7 +649,10 @@ func (h *Hub) haves(id content.ID, i uint32) []out {
 // Advertise tells every peer the store now holds blob b (sealed here, say,
 // rather than fetched), so a peer's fetch of it can ask us. Sessions begun
 // later list it in their inventory anyway.
-func (h *Hub) Advertise(b content.Blob) { h.announce(b) }
+func (h *Hub) Advertise(b content.Blob) {
+	h.trees.drop(b.ID) // its pieces may have changed: rebuild, don't recall
+	h.announce(b)
+}
 
 // announce sends every peer an inventory naming b, after its first piece
 // arrives.
@@ -773,13 +804,20 @@ func (h *Hub) tree(b content.Blob) *content.Tree {
 }
 
 // blob is the store's description of blob id, if it holds any of it.
-func (h *Hub) blob(id content.ID) (content.Blob, bool) {
-	for _, b := range h.cfg.Store.Blobs() {
-		if b.ID == id {
-			return b, true
-		}
+func (h *Hub) blob(id content.ID) (content.Blob, bool) { return h.cfg.Store.Info(id) }
+
+// intact reports whether piece i of b is stored, and verifies against its
+// stored proof if it has one.
+func (h *Hub) intact(b content.Blob, i uint32) bool {
+	if !h.cfg.Store.Has(b.ID, i) {
+		return false
 	}
-	return content.Blob{}, false
+	proof, ok := h.cfg.Store.Proof(b.ID, i)
+	if !ok {
+		return true
+	}
+	data, err := h.cfg.Store.Get(b.ID, i)
+	return err == nil && content.Verify(b.ID, b.Size, b.PieceSize, i, data, proof) == nil
 }
 
 // bitfield is the pieces of b the store holds.
@@ -805,9 +843,12 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 	h.mu.Lock()
 	ft := h.fetch[b.ID]
 	if ft == nil {
+		// Resume from the pieces held, each checked against its stored
+		// proof: a bad one is fetched again (and replaced). A piece with no
+		// proof was sealed here, and is taken as it is.
 		have := swarm.NewBitfield(n)
 		for i := range n {
-			if h.cfg.Store.Has(b.ID, i) {
+			if h.intact(b, i) {
 				have.Set(i)
 			}
 		}
@@ -938,10 +979,11 @@ func (c *treeCache) put(id content.ID, t *content.Tree) {
 	c.touch(id)
 }
 
-// drop forgets id's tree, so the next use rebuilds it.
+// drop forgets id's tree, or that it was bad, so the next use rebuilds it.
 func (c *treeCache) drop(id content.ID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	delete(c.bad, id)
 	if _, ok := c.trees[id]; !ok {
 		return
 	}

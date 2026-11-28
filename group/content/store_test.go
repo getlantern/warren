@@ -240,3 +240,24 @@ func TestMemStorePut(t *testing.T) {
 		t.Fatal("a commit with no pieces is listed")
 	}
 }
+
+// TestInfo: a held blob is described by ID; an unknown or pieceless one
+// isn't.
+func TestInfo(t *testing.T) {
+	store := NewMemStore()
+	b := Blob{ID: ID{3}, Size: 5, PieceSize: MinPieceSize}
+	if _, ok := store.Info(b.ID); ok {
+		t.Fatal("an unknown blob described")
+	}
+	if err := store.Put(b, 0, []byte("x"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := store.Info(b.ID); !ok || got != b {
+		t.Fatalf("described as %+v %v", got, ok)
+	}
+	w, _ := store.Create()
+	_ = w.Commit(Blob{ID: ID{4}})
+	if _, ok := store.Info(ID{4}); ok {
+		t.Fatal("a pieceless blob described")
+	}
+}

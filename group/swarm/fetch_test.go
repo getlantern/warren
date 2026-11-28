@@ -1052,3 +1052,16 @@ func TestNextUpTo(t *testing.T) {
 		t.Fatalf("then the rest of the pipeline: %d", len(got))
 	}
 }
+
+// TestFailed: a strike for a late bad reply leaves outstanding requests.
+func TestFailed(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 2, c, Config{MaxStrikes: 2})
+	setPeer(t, f, "p", full(2))
+	f.Next("p")
+	out := f.Outstanding("p")
+	f.Failed("p")
+	if f.Strikes("p") != 1 || f.Outstanding("p") != out {
+		t.Fatalf("after Failed: %d strikes, %d outstanding (was %d)", f.Strikes("p"), f.Outstanding("p"), out)
+	}
+}
