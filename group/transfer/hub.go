@@ -87,7 +87,15 @@ type Hub struct {
 	trees treeCache
 	build sync.Mutex // one tree rebuild at a time
 	put   sync.Mutex // a fetched piece's check-and-store, so one handler stores it
+	// bad is the held pieces known not to verify, left out of bitfields
+	// until repaired, so a peer is refused each at most once. put held.
+	bad  map[content.ID]map[uint32]bool
+	nbad int
 }
+
+// maxBad caps the pieces remembered bad; past it a bad piece is
+// advertised (and refused) as before.
+const maxBad = 1 << 16
 
 // New returns a Hub.
 func New(cfg Config) *Hub {
@@ -100,7 +108,7 @@ func New(cfg Config) *Hub {
 	if cfg.TreeCache == 0 {
 		cfg.TreeCache = 64
 	}
-	return &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{},
+	return &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, bad: map[content.ID]map[uint32]bool{},
 		trees: treeCache{max: cfg.TreeCache, trees: map[content.ID]*content.Tree{}, bad: map[content.ID]bool{}}}
 }
 
@@ -581,6 +589,7 @@ func (s *session) piece(p piece) error {
 				return nil
 			}
 			stored = true
+			h.setBad(b.ID, p.i, false)
 			// Its first piece: peers learn of it by inventory. A repaired one
 			// too: a peer we refused it to disowned it, and ignores our Have
 			// until an inventory has it ask for a fresh bitfield.
@@ -667,7 +676,11 @@ func (h *Hub) haves(id content.ID, i uint32) []out {
 // rather than fetched), so a peer's fetch of it can ask us. Sessions begun
 // later list it in their inventory anyway.
 func (h *Hub) Advertise(b content.Blob) {
-	h.trees.drop(b.ID) // its pieces may have changed: rebuild, don't recall
+	h.put.Lock()
+	h.nbad -= len(h.bad[b.ID]) // its pieces may have changed: check them again
+	delete(h.bad, b.ID)
+	h.put.Unlock()
+	h.trees.drop(b.ID) // and rebuild, don't recall
 	h.announce(b)
 }
 
@@ -744,10 +757,23 @@ func (s *session) serve() {
 		if cancelled {
 			continue
 		}
-		data, proof, ok := s.h.servable(r.id, r.i)
+		h := s.h
+		data, proof, ok := h.servable(r.id, r.i)
 		if !ok {
-			s.send(kindNotHave, encodeReq(r.req))
-			continue
+			// A refusal is decided again, and queued, under the put lock, so
+			// it can't follow a store of the piece (its Have, or a repair's
+			// inventory and the bitfield after it) onto the wire.
+			h.put.Lock()
+			if data, proof, ok = h.servable(r.id, r.i); !ok {
+				if b, held := h.blob(r.id); held && h.badCopy(b, r.i) {
+					h.setBad(r.id, r.i, true)
+				}
+				s.send(kindNotHave, encodeReq(r.req))
+			}
+			h.put.Unlock()
+			if !ok {
+				continue
+			}
 		}
 		s.sendPiece(encodePiece(r.req, r.id, r.i, proof, data))
 	}
@@ -838,13 +864,40 @@ func (h *Hub) intact(b content.Blob, i uint32) bool {
 	return err == nil && content.Verify(b.ID, b.Size, b.PieceSize, i, data, proof) == nil
 }
 
-// bitfield is the pieces of b the store holds.
-// It costs what's stored, not the blob's size (Store.Pieces).
+// badCopy reports whether piece i of b is stored but fails its stored
+// proof.
+func (h *Hub) badCopy(b content.Blob, i uint32) bool {
+	return h.cfg.Store.Has(b.ID, i) && !h.intact(b, i)
+}
+
+// setBad records whether piece i of id is known bad. put held.
+func (h *Hub) setBad(id content.ID, i uint32, bad bool) {
+	m := h.bad[id]
+	switch {
+	case bad && !m[i] && h.nbad < maxBad:
+		if m == nil {
+			m = map[uint32]bool{}
+			h.bad[id] = m
+		}
+		m[i] = true
+		h.nbad++
+	case !bad && m[i]:
+		delete(m, i)
+		h.nbad--
+		if len(m) == 0 {
+			delete(h.bad, id)
+		}
+	}
+}
+
+// bitfield is the pieces of b the store holds, less those known bad.
+// It costs what's stored, not the blob's size (Store.Pieces). put held.
 func (h *Hub) bitfield(b content.Blob) *swarm.Bitfield {
 	n, _ := content.Pieces(b.Size, b.PieceSize)
 	bf := swarm.NewBitfield(n)
+	bad := h.bad[b.ID]
 	for _, i := range h.cfg.Store.Pieces(b.ID) {
-		if i < n {
+		if i < n && !bad[i] {
 			bf.Set(i)
 		}
 	}
@@ -874,6 +927,8 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 		for i := range n {
 			if h.intact(b, i) {
 				have.Set(i)
+			} else if h.cfg.Store.Has(b.ID, i) {
+				h.setBad(b.ID, i, true)
 			}
 		}
 		h.mu.Lock()

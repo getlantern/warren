@@ -1735,3 +1735,148 @@ func TestResumeSeesReleasedReply(t *testing.T) {
 		t.Fatal("a reply stored during the resume was missed: the fetch never finished")
 	}
 }
+
+// downstream is a scripted peer session with h: frames it reads go to its
+// channel.
+type downstream struct {
+	conn   net.Conn
+	frames chan [2][]byte
+}
+
+func newDownstream(ctx context.Context, t *testing.T, h *Hub, p Peer) *downstream {
+	ca, cb := net.Pipe()
+	go func() { _ = h.Serve(ctx, p, ca) }()
+	d := &downstream{conn: cb, frames: make(chan [2][]byte, 256)}
+	exited := make(chan struct{})
+	t.Cleanup(func() { _ = cb.Close(); <-exited })
+	go func() {
+		defer close(exited)
+		for {
+			kind, body, err := readFrame(cb)
+			if err != nil {
+				return
+			}
+			select {
+			case d.frames <- [2][]byte{{kind}, body}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return d
+}
+
+// next is the next frame of one of kinds, failing the test after a wait.
+func (d *downstream) next(t *testing.T, kinds ...byte) (byte, []byte) {
+	t.Helper()
+	timeout := time.After(3 * time.Second)
+	for {
+		select {
+		case f := <-d.frames:
+			if slices.Contains(kinds, f[0][0]) {
+				return f[0][0], f[1]
+			}
+		case <-timeout:
+			t.Fatalf("no frame of kinds %v", kinds)
+		}
+	}
+}
+
+// TestKnownBadNotAdvertised: a held piece refused for failing its proof is
+// left out of later bitfields, until a fetch repairs it.
+func TestKnownBadNotAdvertised(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	mine := content.NewMemStore()
+	for i := range uint32(2) {
+		p, proof, _ := hub(seedStore, Config{}).servable(s.ID, i)
+		if i == 0 {
+			proof = []content.Hash{{9}} // bytes right, proof wrong
+		}
+		if err := mine.Put(b, i, p, proof); err != nil {
+			t.Fatal(err)
+		}
+	}
+	me := hub(mine, Config{})
+	d := newDownstream(ctx, t, me, peer(7))
+	bitfield := func() *swarm.Bitfield {
+		t.Helper()
+		if err := writeFrame(d.conn, kindInterest, b.ID[:]); err != nil {
+			t.Fatal(err)
+		}
+		_, body := d.next(t, kindBitfield)
+		bf, err := swarm.DecodeBitfield(body[len(b.ID):], 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bf
+	}
+	if !bitfield().Has(0) {
+		t.Fatal("the bad piece wasn't advertised at first (the test needs it to be)")
+	}
+	if err := writeFrame(d.conn, kindRequest, encodeRequest(1, b.ID, 0)); err != nil {
+		t.Fatal(err)
+	}
+	d.next(t, kindNotHave)
+	if bf := bitfield(); bf.Has(0) || !bf.Has(1) {
+		t.Fatal("a piece refused as bad was advertised again")
+	}
+	seed := hub(seedStore, Config{})
+	link(ctx, seed, peer(1), me, peer(2))
+	if err := me.Fetch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if !bitfield().Has(0) {
+		t.Fatal("a repaired piece wasn't advertised")
+	}
+}
+
+// proofSignal signals the first time piece at's proof is read.
+type proofSignal struct {
+	*content.MemStore
+	at   uint32
+	read chan struct{}
+	once sync.Once
+}
+
+func (s *proofSignal) Proof(id content.ID, i uint32) ([]content.Hash, bool) {
+	if i == s.at {
+		s.once.Do(func() { close(s.read) })
+	}
+	return s.MemStore.Proof(id, i)
+}
+
+// TestRefusalNotAfterRepair: a refusal decided while the piece is being
+// repaired waits for the repair, and the piece is served instead.
+func TestRefusalNotAfterRepair(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	good, goodProof, _ := hub(seedStore, Config{}).servable(s.ID, 0)
+	st := &proofSignal{MemStore: content.NewMemStore(), read: make(chan struct{})}
+	if err := st.Put(b, 0, good, []content.Hash{{9}}); err != nil {
+		t.Fatal(err)
+	}
+	me := hub(st, Config{})
+	d := newDownstream(ctx, t, me, peer(7))
+	me.put.Lock() // a repair is under way
+	if err := writeFrame(d.conn, kindRequest, encodeRequest(1, b.ID, 0)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-st.read: // the request found the bad copy
+	case <-ctx.Done():
+		t.Fatal("the request was never served")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := st.Put(b, 0, good, goodProof); err != nil { // repaired
+		t.Fatal(err)
+	}
+	me.put.Unlock()
+	if kind, _ := d.next(t, kindPiece, kindNotHave); kind != kindPiece {
+		t.Fatal("refused a piece repaired before the refusal was sent")
+	}
+}
