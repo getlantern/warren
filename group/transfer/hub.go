@@ -220,10 +220,11 @@ func (h *Hub) SetServing(on bool) {
 func (h *Hub) SetRate(bytesPerSecond int64) { h.rate.set(bytesPerSecond) }
 
 // limiter paces bytes to a rate: a token bucket in bytes, filled at the
-// rate up to a second's worth (or one frame, if larger). A send takes its
-// bytes once they're there; nothing is reserved ahead, so a send given up
-// holds no one up, and a rate change applies to what's in the bucket at
-// once.
+// rate up to a second's worth, that may go into debt. A send goes once the
+// bucket isn't in debt, taking all its bytes, so every send, large or
+// small, waits for the same thing and none starves; the debt is repaid at
+// the rate. Nothing is reserved ahead, so a send given up holds no one up,
+// and a rate change applies to the bucket at once.
 type limiter struct {
 	mu     sync.Mutex
 	rate   int64 // bytes a second; 0 is no cap
@@ -263,15 +264,15 @@ func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
 			return true
 		}
 		l.fill(time.Now())
-		if most := max(float64(l.rate), float64(n)); l.tokens > most {
-			l.tokens = most // a second's burst (or one frame) at most
+		if most := float64(l.rate); l.tokens > most {
+			l.tokens = most // a second's burst at most
 		}
-		if l.tokens >= float64(n) {
-			l.tokens -= float64(n)
+		if l.tokens >= 0 {
+			l.tokens -= float64(n) // into debt, if it's bigger than what's there
 			l.mu.Unlock()
 			return true
 		}
-		need := time.Duration((float64(n) - l.tokens) / float64(l.rate) * float64(time.Second))
+		need := time.Duration(-l.tokens / float64(l.rate) * float64(time.Second))
 		changed := l.changed
 		l.mu.Unlock()
 		t := time.NewTimer(need)

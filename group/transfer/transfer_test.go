@@ -2298,23 +2298,23 @@ func TestRateCap(t *testing.T) {
 	}
 }
 
-// TestLimiter: sends are paced to the rate after a second's burst; one
-// given up holds no one up; a rate change applies at once, up or off.
+// TestLimiter: sends are paced to the rate; one given up holds no one up;
+// a rate change applies at once, up or off.
 func TestLimiter(t *testing.T) {
 	never := make(chan struct{})
 	var l limiter
-	l.set(1000) // 1000 bytes a second
-	if !l.wait(1000, never, never) { // the burst
-		t.Fatal("the burst wasn't allowed")
+	l.set(1000)                      // 1000 bytes a second
+	if !l.wait(1000, never, never) { // the first goes at once
+		t.Fatal("the first send wasn't allowed")
 	}
 	start := time.Now()
-	if !l.wait(500, never, never) {
+	if !l.wait(500, never, never) { // after the first's 1000 bytes are repaid
 		t.Fatal("a paced send failed")
 	}
-	if d := time.Since(start); d < 400*time.Millisecond || d > 2*time.Second {
-		t.Fatalf("500 bytes past the burst at 1000/s took %v", d)
+	if d := time.Since(start); d < 800*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("a send behind 1000 bytes at 1000/s waited %v", d)
 	}
-	// A big send given up doesn't hold a small one behind it.
+	// A send given up holds no one up.
 	gone := make(chan struct{})
 	big := make(chan bool, 1)
 	go func() { big <- l.wait(100000, gone, never) }()
@@ -2324,15 +2324,18 @@ func TestLimiter(t *testing.T) {
 		t.Fatal("a send whose session went reported sent")
 	}
 	start = time.Now()
-	if !l.wait(200, never, never) {
+	if !l.wait(200, never, never) { // behind only the 500 sent
 		t.Fatal("a small send failed")
 	}
 	if d := time.Since(start); d > time.Second {
-		t.Fatalf("a small send behind one given up took %v", d)
+		t.Fatalf("a small send behind one given up waited %v", d)
 	}
-	// Raised, the rate applies to a waiter at once.
+	// A big debt, then a raised rate repays it at once.
+	if !l.wait(256<<10, never, never) { // 256 KiB: minutes of debt at 1000/s
+		t.Fatal("a big send failed")
+	}
 	raised := make(chan bool, 1)
-	go func() { raised <- l.wait(256<<10, never, never) }() // 256 KiB: minutes at 1000/s
+	go func() { raised <- l.wait(100, never, never) }()
 	time.Sleep(50 * time.Millisecond)
 	l.set(1 << 20)
 	select {
@@ -2345,14 +2348,45 @@ func TestLimiter(t *testing.T) {
 	}
 	// Lifted, at once too.
 	l.set(1)
+	_ = l.wait(1<<20, never, never) // a debt of a million seconds
 	lifted := make(chan bool, 1)
-	go func() { lifted <- l.wait(1<<20, never, never) }()
+	go func() { lifted <- l.wait(100, never, never) }()
 	time.Sleep(50 * time.Millisecond)
 	l.set(0)
 	select {
 	case <-lifted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("lifting the cap didn't free a waiter")
+	}
+}
+
+// TestLimiterNoStarvation: small sends using a fraction of the rate don't
+// starve a large one waiting with them.
+func TestLimiterNoStarvation(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(64 << 10) // 64 KiB a second
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() { // 16 KiB a second: a quarter of the rate
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Second):
+				l.wait(16<<10, never, never)
+			}
+		}
+	}()
+	done := make(chan bool, 1)
+	go func() {
+		l.wait(16<<10, never, never) // into debt a little first
+		done <- l.wait(256<<10, never, never)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a 256 KiB send starved behind 16 KiB a second at 64 KiB/s")
 	}
 }
 
