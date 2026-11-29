@@ -2121,17 +2121,17 @@ func TestWait(t *testing.T) {
 	defer cancel()
 	seedStore, s := sealed(t, data(t, 3*content.MinPieceSize))
 	b := blobOf(s)
-	if err := hub(seedStore, Config{}).Wait(ctx, b.ID, 1); err != nil {
+	if err := hub(seedStore, Config{}).Wait(ctx, b, 1); err != nil {
 		t.Fatalf("waiting for a piece held: %v", err)
 	}
 	me := hub(content.NewMemStore(), Config{})
 	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer stop()
-	if err := me.Wait(short, b.ID, 2); !errors.Is(err, context.DeadlineExceeded) {
+	if err := me.Wait(short, b, 2); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting for a piece nobody brings: %v", err)
 	}
 	waited := make(chan error, 1)
-	go func() { waited <- me.Wait(ctx, b.ID, 2) }()
+	go func() { waited <- me.Wait(ctx, b, 2) }()
 	link(ctx, hub(seedStore, Config{}), peer(1), me, peer(2))
 	go func() { _ = me.Fetch(ctx, b) }()
 	select {
@@ -2141,5 +2141,37 @@ func TestWait(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("Wait didn't return once the piece was fetched")
+	}
+}
+
+// TestWaitForRepair: Wait doesn't take a corrupt stored piece as held: it
+// returns once a resumed fetch has replaced it.
+func TestWaitForRepair(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 2*content.MinPieceSize))
+	b := blobOf(s)
+	mine := content.NewMemStore()
+	good, proof, _ := hub(seedStore, Config{}).servable(s.ID, 0)
+	bad := append([]byte(nil), good...)
+	bad[0] ^= 1
+	if err := mine.Put(b, 0, bad, proof); err != nil {
+		t.Fatal(err)
+	}
+	me := hub(mine, Config{})
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer stop()
+	if err := me.Wait(short, b, 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting on a corrupt piece: %v", err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- me.Wait(ctx, b, 0) }()
+	link(ctx, hub(seedStore, Config{}), peer(1), me, peer(2))
+	go func() { _ = me.Fetch(ctx, b) }()
+	if err := <-waited; err != nil {
+		t.Fatalf("waiting for the repair: %v", err)
+	}
+	if got, _ := mine.Get(b.ID, 0); !bytes.Equal(got, good) {
+		t.Fatal("Wait returned before the piece was repaired")
 	}
 }

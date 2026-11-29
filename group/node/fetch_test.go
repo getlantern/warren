@@ -11,6 +11,8 @@ import (
 
 	"github.com/getlantern/warren/group/content"
 	"github.com/getlantern/warren/group/keys"
+	"github.com/getlantern/warren/group/memberlog"
+	"github.com/getlantern/warren/group/roster"
 )
 
 // publishData has n publish size random bytes, returning them and the
@@ -34,7 +36,7 @@ func announced(t *testing.T, ctx context.Context, n *Node, from keys.PublicKey, 
 	if err := n.Call(ctx, from); err != nil {
 		t.Fatal(err)
 	}
-	a, err := n.Announcement(ctx, id)
+	a, err := n.Announcement(ctx, from, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +54,7 @@ func TestFetch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	d, id := publishData(t, a, 3*content.DefaultPieceSize+7)
-	if _, err := b.Announcement(ctx, id); !errors.Is(err, ErrNoAnnouncement) {
+	if _, err := b.Announcement(ctx, x.m1.Public(), id); !errors.Is(err, ErrNoAnnouncement) {
 		t.Fatalf("an announcement not yet synced: %v", err)
 	}
 	ann := announced(t, ctx, b, x.m1.Public(), id)
@@ -125,7 +127,7 @@ func TestFetchFromAFetcher(t *testing.T) {
 	if err := c.Call(ctx, x.m2.Public()); err != nil { // the announcement, from b
 		t.Fatal(err)
 	}
-	cann, err := c.Announcement(ctx, id)
+	cann, err := c.Announcement(ctx, x.m1.Public(), id) // a's announcement, synced from b
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,4 +205,131 @@ func TestFetchRedials(t *testing.T) {
 		r := rank()
 		return r != nil && !bytes.Equal(r, first)
 	})
+}
+
+// TestAnnouncementByAuthor: an announcement is looked for in the author's
+// log the app names; another member's isn't searched.
+func TestAnnouncementByAuthor(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, id := publishData(t, a, content.MinPieceSize)
+	announced(t, ctx, b, x.m1.Public(), id)
+	if _, err := b.Announcement(ctx, x.owner.Public(), id); !errors.Is(err, ErrNoAnnouncement) {
+		t.Fatalf("an announcement found in another author's log: %v", err)
+	}
+}
+
+// TestAnnouncementAfterRemoval: an announcement past a removal's cutoff
+// isn't found: the logs are brought up to the roster first.
+func TestAnnouncementAfterRemoval(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	owner := x.join(t, host(t, seed), x.owner, x.r)
+	m := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, id := publishData(t, m, content.MinPieceSize)
+	announced(t, ctx, owner, x.m1.Public(), id)
+	// Removed with a cutoff before its first entry: the announcement is past it.
+	if err := owner.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		_, err := (&roster.Writer{R: r, Me: x.owner}).Remove(x.m1.Public(), 0, [32]byte{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Announcement(ctx, x.m1.Public(), id); !errors.Is(err, ErrNoAnnouncement) {
+		t.Fatalf("an announcement past the removal's cutoff: %v", err)
+	}
+}
+
+// TestLeaveEndsFetches: leaving ends the fetches and readers running, with
+// their dialing, whatever their contexts.
+func TestLeaveEndsFetches(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ann := &content.Announcement{ID: content.ID{1}, Size: 3 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	r, err := b.Open(context.Background(), ann)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan error, 1)
+	go func() { _, err := r.Read(make([]byte, 10)); read <- err }()
+	fetched := make(chan error, 1)
+	go func() { fetched <- b.Fetch(context.Background(), ann) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := b.Leave(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []chan error{read, fetched} {
+		select {
+		case err := <-c:
+			if err == nil {
+				t.Fatal("a read or fetch succeeded after Leave")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a read or fetch outlived Leave")
+		}
+	}
+	_ = r.Close()
+	eventually(t, "fetches still counted after Leave", func() bool {
+		b.fetcher.mu.Lock()
+		defer b.fetcher.mu.Unlock()
+		return b.fetcher.running == 0 && len(b.fetcher.dialing) == 0
+	})
+	if _, err := b.Open(context.Background(), ann); !errors.Is(err, ErrLeft) {
+		t.Fatalf("Open after Leave: %v", err)
+	}
+}
+
+// TestDialingFollowsPicks: a member no longer picked for a content stream
+// (one reached more recently takes its place) has its worker, and stream,
+// ended: no more than the picked number run.
+func TestDialingFollowsPicks(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	o := x.join(t, host(t, seed), x.owner, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	b.fetcher.peers, b.fetcher.interval = 1, 200*time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ann := &content.Announcement{ID: content.ID{1}, Size: 3 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	r, err := b.Open(ctx, ann)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	dialing := func() []keys.PublicKey {
+		b.fetcher.mu.Lock()
+		defer b.fetcher.mu.Unlock()
+		var ms []keys.PublicKey
+		for m := range b.fetcher.dialing {
+			ms = append(ms, m)
+		}
+		return ms
+	}
+	eventually(t, "nobody was dialed", func() bool { return len(dialing()) == 1 })
+	first := dialing()[0]
+	other := x.owner.Public()
+	if first == other {
+		other = x.m1.Public()
+	}
+	if err := b.Call(ctx, other); err != nil { // now the most recently reached
+		t.Fatal(err)
+	}
+	eventually(t, "the newly reached member wasn't picked in place of the other", func() bool {
+		ms := dialing()
+		return len(ms) == 1 && ms[0] == other
+	})
+	prev := a
+	if first == x.owner.Public() {
+		prev = o
+	}
+	eventually(t, "the displaced member's stream wasn't ended", func() bool { return contentWith(prev, x.m2.Public()) == 0 })
 }

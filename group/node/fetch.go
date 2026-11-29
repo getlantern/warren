@@ -38,39 +38,57 @@ var errReaderClosed = errors.New("node: blob reader closed")
 // open for them.
 type fetcher struct {
 	mu       sync.Mutex
-	running  int                     // fetches and readers
-	stop     context.CancelFunc      // ends the dialing, once none runs
-	dialing  map[keys.PublicKey]bool // members being kept a stream with
-	interval time.Duration           // between looks for members to dial; zero means 2s
+	running  int                            // fetches and readers
+	stop     context.CancelFunc             // ends the dialing, once none runs
+	dialing  map[keys.PublicKey]*dialWorker // members being kept a stream with
+	interval time.Duration                  // between looks for members to dial; zero means 2s
+	peers    int                            // members kept streams with; zero means maxContentPeers
 }
 
-// Announcement finds blob id's announcement in the members' logs, as far
-// as this member can read them.
-func (n *Node) Announcement(ctx context.Context, id content.ID) (*content.Announcement, error) {
+// dialWorker keeps a content stream with one member (keepContent).
+type dialWorker struct{ cancel context.CancelFunc }
+
+// Announcement finds blob id's announcement in author's log, as far as
+// this member can read it and the roster lets it see (the log is brought
+// up to the current fold first). The author is the one whose log the app
+// saw the blob posted in: another member could post the same ID with a
+// key or meta of its own.
+func (n *Node) Announcement(ctx context.Context, author keys.PublicKey, id content.ID) (*content.Announcement, error) {
 	var found *content.Announcement
 	err := n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		f, err := r.Fold()
+		if err != nil {
+			return err
+		}
+		if err := n.updateLogs(r, logs, f); err != nil {
+			return err
+		}
+		l := logs.Log(author)
+		if l == nil {
+			return nil
+		}
 		epochs := r.Keyring(n.cfg.Me).Epochs
-		for _, author := range logs.Authors() {
-			l := logs.Log(author)
-			if l == nil {
+		for seq := uint64(1); ; seq++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			e := l.Entry(seq) // one at a time: a long log isn't copied whole
+			if e == nil {
+				return nil
+			}
+			key, ok := epochs[e.Epoch]
+			if !ok {
 				continue
 			}
-			for _, e := range l.Entries() {
-				key, ok := epochs[e.Epoch]
-				if !ok {
-					continue
-				}
-				kind, body, err := e.Open(key)
-				if err != nil || kind != memberlog.Blob {
-					continue
-				}
-				if a, err := content.DecodeAnnouncement(body); err == nil && a.ID == id {
-					found = a
-					return nil
-				}
+			kind, body, err := e.Open(key)
+			if err != nil || kind != memberlog.Blob {
+				continue
+			}
+			if a, err := content.DecodeAnnouncement(body); err == nil && a.ID == id {
+				found = a
+				return nil
 			}
 		}
-		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -82,21 +100,37 @@ func (n *Node) Announcement(ctx context.Context, id content.ID) (*content.Announ
 }
 
 // Fetch fetches the blob a announces into Config.Store, from the members
-// holding it, until it's whole or ctx ends; every piece is verified against
-// the blob's ID before it's kept (group/transfer). What's stored already
-// counts, so a fetch cut short resumes. While it runs, the node keeps
-// content streams open to members it can reach. Without a store, Fetch
-// refuses (ErrNoStore).
+// holding it, until it's whole, ctx ends, or the group leaves the host (or
+// the host closes); every piece is verified against the blob's ID before
+// it's kept (group/transfer). What's stored already counts, so a fetch cut
+// short resumes. While it runs, the node keeps content streams open to
+// members it can reach. Without a store, Fetch refuses (ErrNoStore).
 func (n *Node) Fetch(ctx context.Context, a *content.Announcement) error {
 	if n.hub == nil {
 		return ErrNoStore
 	}
-	if n.left.Load() {
-		return ErrLeft
+	ctx, stop, err := n.lived(ctx)
+	if err != nil {
+		return err
 	}
+	defer stop()
 	n.startFetching()
 	defer n.stopFetching()
 	return n.hub.Fetch(ctx, blobOf(a))
+}
+
+// lived is ctx ended also with the node's life; it refuses once that has
+// ended.
+func (n *Node) lived(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	if n.left.Load() || n.life.Err() != nil {
+		if n.h != nil && n.h.ctx.Err() != nil {
+			return nil, nil, ErrClosed
+		}
+		return nil, nil, ErrLeft
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(n.life, cancel)
+	return ctx, func() { stop(); cancel() }, nil
 }
 
 func blobOf(a *content.Announcement) content.Blob {
@@ -109,7 +143,7 @@ func (n *Node) startFetching() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.running++; f.running == 1 {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(n.life)
 		f.stop = cancel
 		go n.dial(ctx)
 	}
@@ -126,7 +160,9 @@ func (n *Node) stopFetching() {
 }
 
 // dial keeps content streams open to the members contentPeers picks until
-// ctx ends, looking again every interval for ones newly reached.
+// ctx ends, looking again every interval: one newly picked gets a worker,
+// and one no longer picked has its worker (and its stream) ended, so no
+// more than the picked number run.
 func (n *Node) dial(ctx context.Context) {
 	f := &n.fetcher
 	every := f.interval
@@ -136,18 +172,29 @@ func (n *Node) dial(ctx context.Context) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
+		picked := map[keys.PublicKey]bool{}
 		for _, m := range n.contentPeers() {
-			f.mu.Lock()
-			if f.dialing == nil {
-				f.dialing = map[keys.PublicKey]bool{}
-			}
-			start := !f.dialing[m]
-			f.dialing[m] = true
-			f.mu.Unlock()
-			if start {
-				go n.keepContent(ctx, m)
+			picked[m] = true
+		}
+		f.mu.Lock()
+		if f.dialing == nil {
+			f.dialing = map[keys.PublicKey]*dialWorker{}
+		}
+		for m, w := range f.dialing {
+			if !picked[m] {
+				w.cancel()
+				delete(f.dialing, m)
 			}
 		}
+		for m := range picked {
+			if f.dialing[m] == nil {
+				wctx, cancel := context.WithCancel(ctx)
+				w := &dialWorker{cancel: cancel}
+				f.dialing[m] = w
+				go n.keepContent(wctx, m, w)
+			}
+		}
+		f.mu.Unlock()
 		select {
 		case <-t.C:
 		case <-ctx.Done():
@@ -159,11 +206,14 @@ func (n *Node) dial(ctx context.Context) {
 // keepContent keeps a content stream open with member until ctx ends,
 // redialing with backoff whenever one ends: a refusal looks like an end
 // (openContent), and a stream may be kept with it the other way already.
-func (n *Node) keepContent(ctx context.Context, member keys.PublicKey) {
+func (n *Node) keepContent(ctx context.Context, member keys.PublicKey, w *dialWorker) {
 	defer func() {
 		n.fetcher.mu.Lock()
-		delete(n.fetcher.dialing, member)
+		if n.fetcher.dialing[member] == w {
+			delete(n.fetcher.dialing, member)
+		}
 		n.fetcher.mu.Unlock()
+		w.cancel()
 	}()
 	backoff := contentBackoff
 	for ctx.Err() == nil {
@@ -205,7 +255,11 @@ func (n *Node) contentPeers() []keys.PublicKey {
 		}
 		return bytes.Compare(a[:], b[:])
 	})
-	return members[:min(len(members), maxContentPeers)]
+	most := n.fetcher.peers
+	if most == 0 {
+		most = maxContentPeers
+	}
+	return members[:min(len(members), most)]
 }
 
 // BlobReader reads a blob's plaintext as its pieces arrive, fetching it
@@ -225,23 +279,26 @@ type BlobReader struct {
 }
 
 // Open returns a BlobReader of the blob a announces, which fetches it as
-// Fetch does until it's whole or the reader is closed; ctx bounds both.
+// Fetch does until it's whole or the reader is closed; ctx, and the node's
+// life, bound both.
 // Without a store, Open refuses (ErrNoStore).
 func (n *Node) Open(ctx context.Context, a *content.Announcement) (*BlobReader, error) {
 	if n.hub == nil {
 		return nil, ErrNoStore
 	}
-	if n.left.Load() {
-		return nil, ErrLeft
-	}
 	if _, err := content.Pieces(a.Size, a.PieceSize); err != nil {
 		return nil, err
 	}
-	rctx, cancel := context.WithCancelCause(ctx)
+	lctx, stop, err := n.lived(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithCancelCause(lctx)
 	r := &BlobReader{n: n, a: a, ctx: rctx, cancel: cancel, fetched: make(chan struct{}), idx: -1}
 	n.startFetching()
 	go func() {
 		defer close(r.fetched)
+		defer stop()
 		defer n.stopFetching()
 		if err := n.hub.Fetch(rctx, blobOf(a)); err != nil {
 			cancel(err)
@@ -279,7 +336,7 @@ func (r *BlobReader) piece(i uint32) ([]byte, error) {
 		// the first read came.
 		hub.SetPlayhead(r.a.ID, i)
 		wctx, cancel := context.WithTimeout(r.ctx, 500*time.Millisecond)
-		err := hub.Wait(wctx, r.a.ID, i)
+		err := hub.Wait(wctx, blobOf(r.a), i) // a corrupt copy awaits its repair
 		cancel()
 		if err == nil {
 			break

@@ -339,6 +339,10 @@ type Node struct {
 	// hub moves blobs' pieces over content streams; nil without a Store.
 	hub     *transfer.Hub
 	fetcher fetcher // fetches running, and the content streams kept for them
+	// life ends when the group leaves the host, or the host closes: fetches
+	// and their dialing end with it.
+	life    context.Context
+	endLife context.CancelFunc
 	// byRendezvous is, as of the last refresh, the member each admitted
 	// rendezvous key belongs to (sync keys name no member): who a content
 	// stream's caller is.
@@ -459,6 +463,7 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	n := &Node{h: h, cfg: cfg, listening: map[listenKey]keys.Signer{}, invites: map[keys.PublicKey]*invite{},
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
+	n.life, n.endLife = context.WithCancel(h.ctx)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store})
 	}
@@ -494,6 +499,9 @@ func (n *Node) leave() {
 		}
 	}
 	n.h.mu.Unlock()
+	if n.endLife != nil {
+		n.endLife()
+	}
 	n.closeContent()
 	n.lmu.Lock()
 	defer n.lmu.Unlock()

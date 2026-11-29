@@ -1127,9 +1127,11 @@ func (h *Hub) wake() {
 	h.storedMu.Unlock()
 }
 
-// Wait returns once the store holds piece i of blob id (fetched, or put
-// there otherwise before Wait looks), or ctx ends.
-func (h *Hub) Wait(ctx context.Context, id content.ID, i uint32) error {
+// Wait returns once the store holds piece i of blob b intact (verifying
+// against its stored proof, if it has one: a corrupt copy a resumed fetch
+// is replacing doesn't count), fetched or put there otherwise before Wait
+// looks, or ctx ends.
+func (h *Hub) Wait(ctx context.Context, b content.Blob, i uint32) error {
 	for {
 		h.storedMu.Lock()
 		if h.stored == nil {
@@ -1137,7 +1139,7 @@ func (h *Hub) Wait(ctx context.Context, id content.ID, i uint32) error {
 		}
 		stored := h.stored // taken before looking, so a store after can't be missed
 		h.storedMu.Unlock()
-		if h.cfg.Store.Has(id, i) {
+		if h.intact(b, i) {
 			return nil
 		}
 		select {
