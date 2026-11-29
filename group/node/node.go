@@ -1057,6 +1057,11 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 	case <-done:
 	case <-cctx.Done():
 	}
+	cmu.Lock()
+	if lingerT != nil {
+		lingerT.Stop()
+	}
+	cmu.Unlock()
 	cancel()
 	_ = srv.Close()
 	hmu.Lock()
