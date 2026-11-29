@@ -40,13 +40,13 @@ const (
 	maxEvicted = 1 << 16
 )
 
-// remember records k at now in m, which holds at most bound: past that,
-// those older than expire (if it's set) go, and then, if it's still near
-// the bound, the oldest down to bound less a 64th, so a full map is
-// scanned once in that many calls, not on each, and only a 64th is
-// forgotten at once. What was recorded last is kept longest.
+// remember records k at now in m, which holds at most bound (if it's
+// positive): past that, those older than expire (if it's set) go, and
+// then, if it's still at the bound, the oldest down to bound less a 16th,
+// so a full map is sorted once in that many calls, not on each. What was
+// recorded last is kept longest.
 func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.Duration, bound int) {
-	if _, ok := m[k]; !ok && len(m) >= bound {
+	if _, ok := m[k]; !ok && bound > 0 && len(m) >= bound {
 		if expire > 0 {
 			for j, at := range m {
 				if now.Sub(at) >= expire {
@@ -54,7 +54,7 @@ func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.D
 				}
 			}
 		}
-		if keep := bound - max(bound/64, 1); len(m) > keep {
+		if keep := bound - max(bound/16, 1); len(m) >= bound {
 			type entry struct {
 				k  K
 				at time.Time

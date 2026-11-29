@@ -32,11 +32,6 @@ const (
 	// counting as stalled, in bytes a second: a large piece on a slow link
 	// isn't given up on.
 	mirrorMinRate = 32 << 10
-	// mirrorGrace is how long, from the first it sees, a mirror keeps the
-	// role as last read while refreshes fail: past a refresh's cadence
-	// (Tick's, every few minutes), so a passing failure doesn't drop its
-	// streams, while one that lasts stops it.
-	mirrorGrace = 10 * time.Minute
 	// mirrorTurn bounds one turn's fetch (at least twice its stall): a
 	// blob trickled out slowly is left for the next peer's turn, and
 	// resumed from what's held on its own peer's next.
@@ -51,10 +46,8 @@ var (
 
 // mirroring is a mirror's state between fetches.
 type mirroring struct {
-	failed  map[content.Blob]time.Time // fetches given up, by description
-	last    keys.PublicKey             // the peer whose listing was fetched last
-	role    bool                       // a mirror, as last read
-	failing time.Time                  // when refreshes began failing, if they are
+	failed map[content.Blob]time.Time // fetches given up, by description
+	last   keys.PublicKey             // the peer whose listing was fetched last
 }
 
 // mirror runs while the node lives: whenever its member is a mirror, it
@@ -76,12 +69,12 @@ func (n *Node) mirror() {
 	}()
 	st := &mirroring{failed: map[content.Blob]time.Time{}}
 	for {
-		if n.isMirror(st, time.Now()) {
+		if n.isMirror() {
 			if !dialing {
 				n.startFetching() // streams open, whatever else is fetching
 				dialing = true
 			}
-			for n.life.Err() == nil && n.isMirror(st, time.Now()) {
+			for n.life.Err() == nil && n.isMirror() {
 				b, ok := n.mirrorNext(st, time.Now())
 				if !ok {
 					break
@@ -104,18 +97,12 @@ func (n *Node) mirror() {
 }
 
 // isMirror reports whether this node's member is a mirror, as of the last
-// refresh, recording it in st; if that failed, it's the role st last
-// read, for mirrorGrace from the first failure seen.
-func (n *Node) isMirror(st *mirroring, now time.Time) bool {
+// refresh. A refresh that failed says no: it has closed every content
+// stream and refuses new ones until the roles fold again, so there's
+// nothing to keep dialing for.
+func (n *Node) isMirror() bool {
 	roles, err := n.view()
-	if err != nil {
-		if st.failing.IsZero() {
-			st.failing = now
-		}
-		return st.role && now.Sub(st.failing) < mirrorGrace
-	}
-	st.role, st.failing = roles[n.cfg.Me.Public()] == roster.Mirror, time.Time{}
-	return st.role
+	return err == nil && roles[n.cfg.Me.Public()] == roster.Mirror
 }
 
 // mirrorNext picks the blob to fetch next: of those the inventories list

@@ -1035,36 +1035,21 @@ func TestMirrorFetchStalls(t *testing.T) {
 	}
 }
 
-// TestIsMirrorKeepsRoleOnFailedRefresh: a refresh that failed leaves the
-// role as last read, for mirrorGrace from the first failure seen (however
-// long since the role was read); a role read since is what's kept.
-func TestIsMirrorKeepsRoleOnFailedRefresh(t *testing.T) {
+// TestIsMirror: a mirror is one only as of a refresh that folded.
+func TestIsMirror(t *testing.T) {
 	n := &Node{cfg: Config{Me: me(6)}}
-	now := time.Now()
-	failed := &rolesView{err: errors.New("refresh failed")}
-	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Mirror}})
-	st := &mirroring{}
-	if !n.isMirror(st, now) {
-		t.Fatal("a mirror not read as one")
-	}
-	n.roles.Store(failed)
-	seen := now.Add(2 * mirrorGrace) // first seen long after the read: a long turn
-	if !n.isMirror(st, seen) {
-		t.Fatal("a failed refresh first seen after a long turn dropped the role")
-	}
-	if !n.isMirror(st, seen.Add(mirrorGrace-time.Second)) {
-		t.Fatal("refreshes failing within the grace dropped the role")
-	}
-	if n.isMirror(st, seen.Add(mirrorGrace)) {
-		t.Fatal("refreshes failing past the grace kept the role")
-	}
-	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Member}})
-	if n.isMirror(st, now) {
-		t.Fatal("a refresh naming another role kept the mirror")
-	}
-	n.roles.Store(failed)
-	if n.isMirror(st, now) {
-		t.Fatal("after a demotion, a failed refresh brought the mirror back")
+	for _, c := range []struct {
+		v    *rolesView
+		want bool
+	}{
+		{&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Mirror}}, true},
+		{&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Member}}, false},
+		{&rolesView{err: errors.New("refresh failed")}, false},
+	} {
+		n.roles.Store(c.v)
+		if got := n.isMirror(); got != c.want {
+			t.Fatalf("isMirror with %+v: %v", c.v, got)
+		}
 	}
 }
 
@@ -1114,12 +1099,12 @@ func TestFetchedBackForgetsEviction(t *testing.T) {
 	}
 }
 
-// TestRemember: past its bound, what's expired goes first, then the
-// oldest down to the bound less a 64th, exactly, ties or not; what was
-// recorded last stays.
+// TestRemember: past its bound, what's expired goes, and if that made no
+// room, the oldest down to the bound less a 16th, exactly, ties or not;
+// what was recorded last stays.
 func TestRemember(t *testing.T) {
 	now := time.Now()
-	keep := maxFailed - maxFailed/64
+	keep := maxFailed - maxFailed/16
 	fill := func(same bool) map[int]time.Time {
 		m := map[int]time.Time{}
 		for k := range maxFailed {
@@ -1145,17 +1130,20 @@ func TestRemember(t *testing.T) {
 	if len(m) != keep+1 {
 		t.Fatalf("with every time the same, %d kept, want %d", len(m), keep+1)
 	}
+	// Expired ones make room: nothing recent goes.
 	m = fill(false)
 	m[2], m[3] = now.Add(-mirrorSkip), now.Add(-mirrorSkip)
 	remember(m, -2, now.Add(time.Second), mirrorSkip, maxFailed)
+	_, kept0 := m[0]
 	_, kept2 := m[2]
-	if kept2 || len(m) != keep+1 {
-		t.Fatalf("expired entries kept %v, len %d", kept2, len(m))
+	if !kept0 || kept2 || len(m) != maxFailed-1 {
+		t.Fatalf("expired gone %v, recent kept %v, len %d", !kept2, kept0, len(m))
 	}
-	// Below the bound, nothing is scanned or dropped.
-	remember(m, -3, now.Add(time.Second), mirrorSkip, maxFailed)
-	if len(m) != keep+2 {
-		t.Fatalf("below the bound, len %d, want %d", len(m), keep+2)
+	// No bound, no pruning (and no panic).
+	z := map[int]time.Time{}
+	remember(z, 1, now, 0, 0)
+	if len(z) != 1 {
+		t.Fatalf("unbounded: len %d", len(z))
 	}
 }
 
