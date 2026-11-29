@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"io"
 	"runtime"
 	"strings"
 	"testing"
@@ -17,11 +16,15 @@ import (
 	"github.com/getlantern/warren/transport/hy2"
 )
 
-// contentWith is how many content streams n has open with member.
+// contentWith is how many content streams n keeps with member (one at
+// most).
 func contentWith(n *Node, member keys.PublicKey) int {
 	n.cmu.Lock()
 	defer n.cmu.Unlock()
-	return len(n.contents[member])
+	if n.contents[member] != nil {
+		return 1
+	}
+	return 0
 }
 
 // publish seals size random bytes on n and returns the blob's description.
@@ -231,51 +234,83 @@ func TestServedConnectionsLeaveNothing(t *testing.T) {
 	})
 }
 
-// TestContentTieBreak: with streams both ways between two members, the one
-// the member with the smaller key dialed is kept on both sides.
-func TestContentTieBreak(t *testing.T) {
-	lo, hi := me(2), me(3)
-	if l, h := lo.Public(), hi.Public(); bytes.Compare(l[:], h[:]) > 0 {
-		lo, hi = hi, lo
+// TestContentRank: a member's content stream is replaced only by one that
+// outranks it (both ends order them alike), and the one it replaces is
+// closed.
+func TestContentRank(t *testing.T) {
+	m := me(3)
+	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}}
+	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
+	slot := func(rank string) (*contentSlot, *closeRecorder) {
+		c := &closeRecorder{}
+		return &contentSlot{c: c, rank: []byte(rank), done: make(chan struct{})}, c
 	}
-	node := func(id *keys.Identity, other *keys.Identity) *Node {
-		n := &Node{cfg: Config{Me: id}, contents: map[keys.PublicKey]map[io.Closer]bool{}}
-		n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{other.Public(): roster.Member}})
-		return n
+	b, bc := slot("b")
+	if prev, ok := n.addContent(m.Public(), b); !ok || prev != nil {
+		t.Fatal("the first stream wasn't kept")
 	}
-	type closer struct{ io.Closer }
-	// The smaller key's side: its own dialed stream beats an incoming one.
-	l := node(lo, hi)
-	if !l.addContent(hi.Public(), &closer{}, true) {
-		t.Fatal("the dialed stream was refused")
+	if c, _ := slot("c"); func() bool { _, ok := n.addContent(m.Public(), c); return ok }() {
+		t.Fatal("a stream it outranks replaced the kept one")
 	}
-	if l.addContent(hi.Public(), &closer{}, false) {
-		t.Fatal("the smaller key's side took the other member's stream over its own")
+	if same, _ := slot("b"); func() bool { _, ok := n.addContent(m.Public(), same); return ok }() {
+		t.Fatal("a stream of equal rank replaced the kept one")
 	}
-	// The larger key's side: an incoming stream (dialed by the smaller key)
-	// is taken over its own, and its own is refused over an incoming one.
-	h := node(hi, lo)
-	if !h.addContent(lo.Public(), &closer{}, true) || !h.addContent(lo.Public(), &closer{}, false) {
-		t.Fatal("the larger key's side refused the smaller key's stream")
+	a, _ := slot("a")
+	prev, ok := n.addContent(m.Public(), a)
+	if !ok || prev != b || !bc.closed {
+		t.Fatal("a stream outranking the kept one didn't replace and close it")
 	}
-	h2 := node(hi, lo)
-	if !h2.addContent(lo.Public(), &closer{}, false) {
-		t.Fatal("the incoming stream was refused")
-	}
-	if h2.addContent(lo.Public(), &closer{}, true) {
-		t.Fatal("the larger key's side kept its own stream over the smaller key's")
+	n.removeContent(m.Public(), b) // the replaced one ending leaves the new one kept
+	if n.contents[m.Public()] != a {
+		t.Fatal("the replaced stream's end dropped its replacement")
 	}
 }
 
+// closeRecorder notes being closed.
+type closeRecorder struct{ closed bool }
+
+func (c *closeRecorder) Close() error { c.closed = true; return nil }
+
 // TestNoContentAfterLeave: once the group has left the host (a failed Join
-// included), no content stream is recorded.
+// included), no content stream is kept.
 func TestNoContentAfterLeave(t *testing.T) {
 	m := me(3)
-	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]map[io.Closer]bool{}}
+	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}}
 	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
 	n.closeContent()
-	if n.addContent(m.Public(), io.NopCloser(nil), false) {
-		t.Fatal("a content stream was recorded after the group left")
+	if _, ok := n.addContent(m.Public(), &contentSlot{c: &closeRecorder{}, rank: []byte("a"), done: make(chan struct{})}); ok {
+		t.Fatal("a content stream was kept after the group left")
+	}
+}
+
+// TestConcurrentContentStreams: streams opened at once between two
+// members, either way and twice the same way, leave one kept, the same at
+// both ends, which carries a fetch.
+func TestConcurrentContentStreams(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	go func() { _ = a.openContent(ctx, x.m2.Public()) }()
+	go func() { _ = b.openContent(ctx, x.m1.Public()) }()
+	go func() { _ = b.openContent(ctx, x.m1.Public()) }()
+	rank := func(n *Node, m keys.PublicKey) []byte {
+		n.cmu.Lock()
+		defer n.cmu.Unlock()
+		if s := n.contents[m]; s != nil {
+			return s.rank
+		}
+		return nil
+	}
+	eventually(t, "the two ends didn't settle on one stream", func() bool {
+		ra, rb := rank(a, x.m2.Public()), rank(b, x.m1.Public())
+		return ra != nil && bytes.Equal(ra, rb)
+	})
+	blob := publish(t, a, content.DefaultPieceSize)
+	if err := b.hub.Fetch(ctx, blob); err != nil {
+		t.Fatalf("a fetch over the kept stream: %v", err)
 	}
 }
 
