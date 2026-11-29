@@ -1139,6 +1139,11 @@ func TestRemember(t *testing.T) {
 	if !kept0 || kept2 || len(m) != maxFailed-1 {
 		t.Fatalf("expired gone %v, recent kept %v, len %d", !kept2, kept0, len(m))
 	}
+	// Below the bound, nothing goes.
+	remember(m, -3, now.Add(time.Second), mirrorSkip, maxFailed)
+	if len(m) != maxFailed {
+		t.Fatalf("below the bound, len %d, want %d", len(m), maxFailed)
+	}
 	// No bound, no pruning (and no panic).
 	z := map[int]time.Time{}
 	remember(z, 1, now, 0, 0)
@@ -1182,5 +1187,31 @@ func TestMirrorTurnEnds(t *testing.T) {
 	m.usage.mu.Unlock()
 	if !used {
 		t.Fatal("a partly fetched blob counts as never used: the first to be evicted")
+	}
+}
+
+// TestMirrorFetchEndsOnFailedRefresh: a refresh that fails mid-fetch ends
+// the fetch as no longer a mirror (not a failure to remember), since it
+// closed the streams too.
+func TestMirrorFetchEndsOnFailedRefresh(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
+		c.mirrorEvery = time.Hour
+		c.mirrorStall = time.Hour // only the role can end it
+	})
+	done := make(chan error, 1)
+	go func() {
+		done <- m.mirrorFetch(content.Blob{ID: content.ID{2}, Size: 10, PieceSize: content.MinPieceSize})
+	}()
+	time.Sleep(200 * time.Millisecond)
+	m.roles.Store(&rolesView{err: errors.New("refresh failed")})
+	select {
+	case err := <-done:
+		if !errors.Is(err, errNotMirror) {
+			t.Fatalf("a fetch through a failed refresh ended with %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a fetch outlived a failed refresh")
 	}
 }

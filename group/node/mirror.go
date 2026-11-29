@@ -220,8 +220,8 @@ func (n *Node) mirrorFetch(b content.Blob) error {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				if roles, err := n.view(); err == nil && roles[n.cfg.Me.Public()] != roster.Mirror {
-					cancel(errNotMirror) // a refresh that failed isn't taken for a change
+				if !n.isMirror() {
+					cancel(errNotMirror) // not a failure: a failed refresh closed the streams too
 					return
 				}
 				if h := len(n.cfg.Store.Pieces(b.ID)); h != held {
