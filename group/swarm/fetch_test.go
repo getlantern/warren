@@ -767,7 +767,7 @@ func TestWithholdingPeer(t *testing.T) {
 	if !f.Have().Has(0) || !f.Have().Has(1) {
 		t.Fatalf("the honest peer's pieces never came: have %x, w has %d strikes", f.Have().Encode(), f.Strikes("w"))
 	}
-	if err := f.SetPeer("w", full(n)); !errors.Is(err, ErrStruckOut) {
+	if err := f.SetPeer("w", full(n)); !errors.Is(err, ErrStruckOut) || !f.StruckOut("w") || f.StruckOut("honest") {
 		t.Fatalf("w, struck out for timeouts, back: %v", err)
 	}
 	// Reconnecting before anything noticed its overdue requests doesn't
@@ -956,5 +956,176 @@ func TestOneStallPolledOften(t *testing.T) {
 	f.Next("idle")
 	if f.Strikes("p") != 2 {
 		t.Fatalf("a later request timing out: %d strikes, want 2", f.Strikes("p"))
+	}
+}
+
+// TestCancels: requests expiry takes back are reported once, for the
+// caller to cancel at their peer; a peer gone has none.
+func TestCancels(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 4, c, Config{MinDepth: 2, MaxDepth: 2})
+	setPeer(t, f, "p", full(4))
+	setPeer(t, f, "q", full(4))
+	asked := f.Next("p")
+	c.t = c.t.Add(16 * time.Second)
+	f.Next("q") // expiry
+	got := f.Cancels("p")
+	slices.Sort(got)
+	slices.Sort(asked)
+	if !slices.Equal(got, asked) {
+		t.Fatalf("cancels %v, asked %v", got, asked)
+	}
+	if again := f.Cancels("p"); again != nil {
+		t.Fatalf("reported twice: %v", again)
+	}
+	f.Next("p")
+	c.t = c.t.Add(16 * time.Second)
+	f.Next("q")
+	f.RemovePeer("p")
+	if gone := f.Cancels("p"); gone != nil {
+		t.Fatalf("cancels for a peer gone: %v", gone)
+	}
+}
+
+// TestNotHave: a peer saying it doesn't hold a piece gives the request
+// back, isn't asked for it again until it says it has it, and isn't struck.
+func TestNotHave(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 1, c, Config{})
+	setPeer(t, f, "p", full(1))
+	if got := f.Next("p"); !slices.Equal(got, []uint32{0}) {
+		t.Fatalf("asked for %v", got)
+	}
+	f.NotHave("p", 0)
+	if f.Outstanding("p") != 0 || f.avail[0] != 0 || f.Strikes("p") != 0 {
+		t.Fatalf("after NotHave: %d outstanding, availability %d, %d strikes", f.Outstanding("p"), f.avail[0], f.Strikes("p"))
+	}
+	if got := f.Next("p"); got != nil {
+		t.Fatalf("asked again for %v", got)
+	}
+	f.PeerHas("p", 0) // ignored: it disowned it
+	if got := f.Next("p"); got != nil {
+		t.Fatalf("a Have for a disowned piece, then asked for %v", got)
+	}
+	setPeer(t, f, "p", full(1)) // a fresh bitfield
+	if got := f.Next("p"); !slices.Equal(got, []uint32{0}) {
+		t.Fatalf("after a fresh bitfield, asked for %v", got)
+	}
+	f.NotHave("p", 9) // out of range: ignored
+	f.NotHave("x", 0) // unknown peer: ignored
+}
+
+// TestDisownsStrike: the first freeDisowns NotHave answers are free; each
+// after is a strike.
+func TestDisownsStrike(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 64, c, Config{MinDepth: 1, MaxDepth: 1, MaxStrikes: 2})
+	setPeer(t, f, "p", full(64))
+	for k := 1; k <= freeDisowns+2; k++ {
+		got := f.Next("p")
+		if len(got) != 1 {
+			t.Fatalf("disown %d: asked for %v", k, got)
+		}
+		f.NotHave("p", got[0])
+		if want := max(0, k-freeDisowns); f.Strikes("p") != want {
+			t.Fatalf("after disown %d: %d strikes, want %d", k, f.Strikes("p"), want)
+		}
+	}
+	if !f.StruckOut("p") {
+		t.Fatal("not struck out")
+	}
+}
+
+// TestNextUpTo: a caller's budget caps the pieces asked, below the
+// pipeline.
+func TestNextUpTo(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 16, c, Config{MinDepth: 8, MaxDepth: 8})
+	setPeer(t, f, "p", full(16))
+	if got := f.NextUpTo("p", 3); len(got) != 3 {
+		t.Fatalf("with a budget of 3, asked for %d", len(got))
+	}
+	if got := f.NextUpTo("p", 0); got != nil {
+		t.Fatalf("with no budget, asked for %v", got)
+	}
+	if got := f.Next("p"); len(got) != 5 {
+		t.Fatalf("then the rest of the pipeline: %d", len(got))
+	}
+}
+
+// TestFailed: a strike for a late bad reply leaves outstanding requests.
+func TestFailed(t *testing.T) {
+	c := &clock{t: time.Unix(0, 0)}
+	f := newFetch(t, 2, c, Config{MaxStrikes: 2})
+	setPeer(t, f, "p", full(2))
+	f.Next("p")
+	out := f.Outstanding("p")
+	f.Failed("p")
+	if f.Strikes("p") != 1 || f.Outstanding("p") != out {
+		t.Fatalf("after Failed: %d strikes, %d outstanding (was %d)", f.Strikes("p"), f.Outstanding("p"), out)
+	}
+}
+
+// TestPeerHasReportsNews: PeerHas reports only a change in what the peer
+// holds.
+func TestPeerHasReportsNews(t *testing.T) {
+	f, err := NewFetch[string](4, NewBitfield(4), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.PeerHas("p", 1) {
+		t.Fatal("news from a peer with no bitfield")
+	}
+	if err := f.SetPeer("p", NewBitfield(4)); err != nil {
+		t.Fatal(err)
+	}
+	if !f.PeerHas("p", 1) {
+		t.Fatal("a new piece wasn't news")
+	}
+	if f.PeerHas("p", 1) {
+		t.Fatal("a piece held already was news")
+	}
+	if f.PeerHas("p", 9) {
+		t.Fatal("a piece out of range was news")
+	}
+}
+
+// TestUnchanged: a bitfield matching what the peer is known to hold is
+// unchanged, unless it has disowned a piece the bitfield would restore.
+func TestUnchanged(t *testing.T) {
+	f, err := NewFetch[string](8, NewBitfield(8), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bf := NewBitfield(8)
+	bf.Set(1)
+	bf.Set(2)
+	if f.Unchanged("p", bf) {
+		t.Fatal("unchanged for a peer with no bitfield")
+	}
+	if err := f.SetPeer("p", bf); err != nil {
+		t.Fatal(err)
+	}
+	if !f.Unchanged("p", bf.Clone()) {
+		t.Fatal("a repeated bitfield was a change")
+	}
+	other := bf.Clone()
+	other.Set(3)
+	if f.Unchanged("p", other) {
+		t.Fatal("a new piece was no change")
+	}
+	// A disowned piece: a fresh bitfield clears the disown even when it
+	// matches (it lacks the piece too), so a later Have for it counts.
+	f.NotHave("p", 2)
+	same := bf.Clone()
+	same.Clear(2)
+	if f.Unchanged("p", same) {
+		t.Fatal("a fresh bitfield from a peer with a disowned piece was no change")
+	}
+	if err := f.SetPeer("p", same); err != nil {
+		t.Fatal(err)
+	}
+	if !f.PeerHas("p", 2) {
+		t.Fatal("after the fresh bitfield, a Have for the disowned piece didn't count")
 	}
 }

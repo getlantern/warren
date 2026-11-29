@@ -1,6 +1,7 @@
 package swarm
 
 import (
+	"bytes"
 	"container/heap"
 	"errors"
 	"math"
@@ -108,6 +109,12 @@ type Fetch[P comparable] struct {
 	// strikes outlive a peer's removal, so leaving and coming back doesn't
 	// clear them.
 	strikes map[P]int
+	// expired is the requests expiry took back from each connected peer,
+	// for the caller to cancel there (Cancels).
+	expired map[P][]uint32
+	// disowns counts each peer's NotHave answers: past freeDisowns, each
+	// is a strike, so disowning pieces can't stand in for withholding.
+	disowns map[P]int
 	// avail counts, per piece, the peers holding it; asked how many peers
 	// have a piece outstanding.
 	avail, asked []int32
@@ -119,6 +126,9 @@ type Fetch[P comparable] struct {
 type peer struct {
 	has *Bitfield
 	out map[uint32]time.Time // pieces requested, and when
+	// disowned is the pieces it said it doesn't hold after advertising
+	// them: a Have for one is ignored until a fresh bitfield (SetPeer).
+	disowned map[uint32]bool
 	// Throughput: bytes delivered over busy time, plus the busy spell
 	// running since busySince while out isn't empty.
 	bytes     float64
@@ -180,7 +190,7 @@ func NewFetch[P comparable](n uint32, have *Bitfield, cfg Config) (*Fetch[P], er
 	if have.Len() != n {
 		return nil, ErrBitfield
 	}
-	return &Fetch[P]{cfg: cfg.withDefaults(), have: have.Clone(), peers: map[P]*peer{}, strikes: map[P]int{},
+	return &Fetch[P]{cfg: cfg.withDefaults(), have: have.Clone(), peers: map[P]*peer{}, strikes: map[P]int{}, expired: map[P][]uint32{}, disowns: map[P]int{},
 		avail: make([]int32, n), asked: make([]int32, n)}, nil
 }
 
@@ -202,14 +212,23 @@ func (f *Fetch[P]) SetPeer(p P, has *Bitfield) error {
 	}
 	pr := f.peers[p]
 	if pr == nil {
-		pr = &peer{out: map[uint32]time.Time{}}
+		pr = &peer{out: map[uint32]time.Time{}, disowned: map[uint32]bool{}}
 		f.peers[p] = pr
 	} else {
 		f.count(pr.has, -1)
 	}
 	pr.has = has.Clone()
 	f.count(pr.has, +1)
+	clear(pr.disowned)
 	return nil
+}
+
+// Unchanged reports whether has is what peer p is already known to hold,
+// with nothing disowned, so SetPeer(p, has) would change nothing. (A
+// repeated bitfield does clear disowned pieces, so then it's a change.)
+func (f *Fetch[P]) Unchanged(p P, has *Bitfield) bool {
+	pr := f.peers[p]
+	return pr != nil && len(pr.disowned) == 0 && pr.has.n == has.n && bytes.Equal(pr.has.b, has.b)
 }
 
 func (f *Fetch[P]) count(has *Bitfield, d int32) {
@@ -221,14 +240,17 @@ func (f *Fetch[P]) count(has *Bitfield, d int32) {
 }
 
 // PeerHas records that peer p now holds piece i (an update after its
-// bitfield).
-func (f *Fetch[P]) PeerHas(p P, i uint32) {
+// bitfield), and reports whether that's news: an unknown peer, a piece out
+// of range, held already or disowned changes nothing, and needs no
+// scheduling.
+func (f *Fetch[P]) PeerHas(p P, i uint32) bool {
 	pr := f.peers[p]
-	if pr == nil || i >= f.have.Len() || pr.has.Has(i) {
-		return
+	if pr == nil || i >= f.have.Len() || pr.has.Has(i) || pr.disowned[i] {
+		return false
 	}
 	pr.has.Set(i)
 	f.avail[i]++
+	return true
 }
 
 // RemovePeer drops peer p; its outstanding requests go back to the rest,
@@ -245,6 +267,7 @@ func (f *Fetch[P]) RemovePeer(p P) {
 		f.drop(pr, i)
 	}
 	delete(f.peers, p)
+	delete(f.expired, p) // nothing to cancel at a peer gone
 }
 
 // SetPlayhead streams from piece i: pieces within Window of it are fetched
@@ -278,13 +301,17 @@ func (f *Fetch[P]) wanted(pr *peer, i uint32) bool {
 // (the endgame; pieces nobody holds don't hold it off), it steals:
 // duplicates of the longest outstanding requests to others. First, every
 // peer's requests past RequestTimeout go back to the rest.
-func (f *Fetch[P]) Next(p P) []uint32 {
+func (f *Fetch[P]) Next(p P) []uint32 { return f.NextUpTo(p, math.MaxInt) }
+
+// NextUpTo is Next asking for at most limit pieces, for a caller with a
+// budget across several fetches.
+func (f *Fetch[P]) NextUpTo(p P, limit int) []uint32 {
 	f.expire() // first: it may strike p out
 	pr := f.peers[p]
 	if pr == nil {
 		return nil
 	}
-	slots := f.depth(pr) - len(pr.out)
+	slots := min(f.depth(pr)-len(pr.out), limit)
 	if slots <= 0 {
 		return nil
 	}
@@ -394,6 +421,7 @@ func (f *Fetch[P]) overdue(p P, pr *peer) bool {
 	for i, at := range pr.out {
 		if at.Before(cutoff) {
 			f.drop(pr, i)
+			f.expired[p] = append(f.expired[p], i)
 			if !at.Before(pr.chargedAt) { // asked at or after the last charge
 				fresh = true
 			}
@@ -508,6 +536,40 @@ func (f *Fetch[P]) strike(p P) {
 	}
 }
 
+// Cancels returns the pieces whose requests to peer p expiry took back
+// since the last call, for the caller to cancel at p, so it doesn't send
+// them too as well as the peer they went to.
+func (f *Fetch[P]) Cancels(p P) []uint32 {
+	c := f.expired[p]
+	delete(f.expired, p)
+	return c
+}
+
+// NotHave records peer p saying it doesn't hold piece i after all (its
+// bitfield was stale): the request goes back to the rest, and p isn't
+// asked for i again until a fresh bitfield says it holds it (a Have for it
+// is ignored meanwhile). The first freeDisowns in a fetch are no strike;
+// each after is one, so a peer can't dodge timeouts by disowning pieces.
+func (f *Fetch[P]) NotHave(p P, i uint32) {
+	pr := f.peers[p]
+	if pr == nil || i >= f.have.Len() {
+		return
+	}
+	f.drop(pr, i)
+	if pr.has.Has(i) {
+		pr.has.Clear(i)
+		f.avail[i]--
+	}
+	pr.disowned[i] = true
+	if f.disowns[p]++; f.disowns[p] > freeDisowns {
+		f.strike(p)
+	}
+}
+
+// freeDisowns is how many NotHave answers a peer may give in a fetch
+// before each is a strike.
+const freeDisowns = 8
+
 // Outstanding is how many requests peer p has in flight.
 func (f *Fetch[P]) Outstanding(p P) int {
 	if pr := f.peers[p]; pr != nil {
@@ -515,6 +577,14 @@ func (f *Fetch[P]) Outstanding(p P) int {
 	}
 	return 0
 }
+
+// Failed strikes peer p for a piece that failed verification but answered
+// no request still outstanding (a late reply to one taken back): the
+// requests outstanding stand.
+func (f *Fetch[P]) Failed(p P) { f.strike(p) }
+
+// StruckOut reports whether peer p has struck out of this fetch.
+func (f *Fetch[P]) StruckOut(p P) bool { return f.strikes[p] >= f.cfg.MaxStrikes }
 
 // Strikes is how many strikes peer p has in this fetch (failed pieces and
 // timed-out stalls), kept across its removal.

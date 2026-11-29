@@ -1040,13 +1040,54 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       bit a piece for each peer's holdings (at most `swarm.MaxPieces`
       pieces), and expects its caller to serialize calls, with peers
       authenticated members;
-   2. the wire protocol: content on its own stream beside the sync
-      session (inventories, bitfields, have, request, piece with its
-      proof, cancel), the serving side caching each blob's tree. A
-      request the scheduler expires must be cancelled at its peer (the
-      scheduler reporting which), and responses paired with the request
-      they answer, so a late reply to an expired request isn't taken for
-      its retry's;
+   2. the wire protocol, in two parts:
+      1. `group/transfer` (built): sessions over any stream with a peer
+         the caller authenticated. A side sends its inventory (blob ID,
+         size, piece size, readable without epoch keys) at the start, in
+         pages of at most 4096 a peer adds up (keeping at most 65536 per
+         session, and asking a peer at that cap about blobs it didn't
+         keep), and again when a blob's first piece arrives, a bad piece
+         is repaired (so a peer that disowned it asks for a fresh
+         bitfield), or a local one is advertised (`Hub.Advertise`); a peer
+         interested in a blob gets its bitfield, then a `Have` per new
+         piece. A held piece found not to verify (refused, or seen on
+         resume) is left out of bitfields until repaired or advertised
+         again (at most 65536 are remembered), and refused again without
+         being read. A refusal is checked outside the put lock and queued
+         under it only if the piece wasn't stored meanwhile, so it never
+         follows a repair onto the wire. Requests carry IDs, so a reply is paired with its request
+         and a late one with an expired request isn't taken for its
+         retry's (a verified late piece is still kept). A fetch drives a
+         `swarm.Fetch` across every session, verifies each piece against
+         the blob's ID before storing it, cancels at its peer each request
+         the scheduler takes back (`Fetch.Cancels`), treats `NotHave` as a
+         stale bitfield (`Fetch.NotHave`), and ends a session whose peer
+         strikes out. Serving answers from `content.Store`, which now takes
+         pieces in any order with their proofs (`Put`, `Has`, `Proof`,
+         `Blobs`), so a peer holding part of a blob serves what it holds;
+         a whole blob's proofs come from its tree, rebuilt from its pieces
+         (leaves growing with what's stored), checked against its ID, and
+         cached; every piece is verified with its proof before it's sent (one rebuild at a time, a
+         mismatch remembered). Inventories go in pages a peer adds up.
+         Frames are length-prefixed and capped, and queued in the order
+         of the changes they carry, control frames ahead of pieces (so a
+         request isn't timed out waiting behind pieces we're sending). A
+         reader never waits for an outbound write or for room in the serve
+         queue (it may wait on the store, for a bitfield): a peer with more
+         than 1024 requests waiting is flooding and is cut off, and a hub
+         keeps at most 512 requests outstanding to a peer across all its
+         fetches, so peers on the defaults never flood each other; serving
+         waits while 8 MiB is unread by the peer, and a peer leaving
+         32 MiB unread is cut off. Only a newly stored piece goes out as a
+         `Have`, and a piece stored counts for the running fetch whichever
+         session brought it. Our own store failing fails the fetch with
+         its error, not the session; pieces deleted mid-fetch make it fail
+         (`ErrDeleted`) rather than report a whole blob. A session replaced by its peer's next
+         gives its requests back; a bitfield is queued before any `Have`
+         after it; a peer that disowns too many pieces (`NotHave`) is
+         struck, as one that strikes out by stalls is cut off;
+      2. the node: the protocol on its own stream (`warren-content:1`) on
+         the member connection, outside the group lock;
    3. the node: `Node.Fetch` and a streaming reader moving the playhead,
       serving on or off with a rate cap, the storage budget (least
       recently used evicted), and resuming from what's stored.

@@ -31,6 +31,9 @@ func (f *Bitfield) Len() uint32 { return f.n }
 // Set adds piece i, which must be below Len.
 func (f *Bitfield) Set(i uint32) { f.b[i/8] |= 0x80 >> (i % 8) }
 
+// Clear removes piece i, which must be below Len.
+func (f *Bitfield) Clear(i uint32) { f.b[i/8] &^= 0x80 >> (i % 8) }
+
 // Has reports whether piece i is in the set; false past Len.
 func (f *Bitfield) Has(i uint32) bool { return i < f.n && f.b[i/8]&(0x80>>(i%8)) != 0 }
 
