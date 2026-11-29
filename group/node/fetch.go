@@ -333,6 +333,7 @@ type BlobReader struct {
 	fetched chan struct{} // closed once its fetch has returned
 	off     int64
 	idx     int64 // the piece in plain, or -1
+	head    int64 // the piece the fetch's playhead was last set to, or -1
 	plain   []byte
 }
 
@@ -352,7 +353,7 @@ func (n *Node) Open(ctx context.Context, a *content.Announcement) (*BlobReader, 
 		return nil, err
 	}
 	rctx, cancel := context.WithCancelCause(lctx)
-	r := &BlobReader{n: n, a: a, ctx: rctx, cancel: cancel, stop: stop, fetched: make(chan struct{}), idx: -1}
+	r := &BlobReader{n: n, a: a, ctx: rctx, cancel: cancel, stop: stop, fetched: make(chan struct{}), idx: -1, head: -1}
 	n.startFetching()
 	go func() {
 		defer close(r.fetched)
@@ -388,6 +389,11 @@ func (r *BlobReader) Read(p []byte) (int, error) {
 	}
 	ps := int64(r.a.PieceSize)
 	i := r.off / ps
+	if i != r.head {
+		// Prefetching follows the reads, held pieces and cached ones too.
+		r.n.hub.SetPlayhead(r.a.ID, uint32(i))
+		r.head = i
+	}
 	if i != r.idx {
 		pt, err := r.piece(uint32(i))
 		if err != nil {
@@ -404,6 +410,7 @@ func (r *BlobReader) Read(p []byte) (int, error) {
 func (r *BlobReader) piece(i uint32) ([]byte, error) {
 	hub, store := r.n.hub, r.n.cfg.Store
 	var ct []byte
+look:
 	for {
 		// The store's description of the blob must be the announcement's:
 		// the ID commits to the size, and a smaller one would read a held
@@ -420,8 +427,13 @@ func (r *BlobReader) piece(i uint32) ([]byte, error) {
 		}
 		select {
 		case <-r.fetched:
-			// The fetch finished, so the piece was held whole; it's gone or
-			// corrupt since, and nothing is coming to replace it.
+			// The fetch finished, so the piece was held whole; looked for once
+			// more (the fetch may have stored it just after the look above),
+			// it's gone or corrupt since, and nothing is coming to replace it.
+			if v, ok := hub.Verified(r.a.ID, i); ok {
+				ct = v
+				break look // out of the loop, not just the select
+			}
 			if r.ctx.Err() == nil {
 				return nil, fmt.Errorf("node: piece %d of %x, gone since its fetch: %w", i, r.a.ID[:8], content.ErrPiece)
 			}
