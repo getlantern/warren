@@ -660,10 +660,10 @@ func TestLateCancelsForgotten(t *testing.T) {
 	sess := h.peers[peer(5)]
 	h.mu.Unlock()
 	sess.cmu.Lock()
-	n := len(sess.cancelled)
+	n := len(sess.queued) + len(sess.queue)
 	sess.cmu.Unlock()
 	if n != 0 {
-		t.Fatalf("%d cancel records for requests never queued", n)
+		t.Fatalf("%d records for requests never queued", n)
 	}
 	_ = cb.Close()
 }
@@ -2071,5 +2071,45 @@ func TestRepairDropsTree(t *testing.T) {
 	}
 	if _, _, ok := me.servable(s.ID, 1); !ok {
 		t.Fatal("after the repair, the proofless piece still isn't served")
+	}
+}
+
+// TestCancelFreesQueueSlot: a cancelled request gives up its place in the
+// serve queue at once, so a peer that cancels and retries while serving
+// stalls isn't taken for a flood.
+func TestCancelFreesQueueSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	mem, s := sealed(t, data(t, 8*content.MinPieceSize))
+	st := &stuckStore{MemStore: mem, release: make(chan struct{})}
+	defer close(st.release)
+	h := hub(st, Config{MaxQueued: 4})
+	ca, cb := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- h.Serve(ctx, peer(5), ca) }()
+	go func() { _, _ = io.Copy(io.Discard, cb) }()
+	req := uint32(0)
+	for round := range 3 { // each round: 4 requests, then all cancelled
+		for i := range uint32(4) {
+			req++
+			if err := writeFrame(cb, kindRequest, encodeRequest(req, s.ID, i)); err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+		}
+		for k := req - 3; k <= req; k++ {
+			if err := writeFrame(cb, kindCancel, encodeReq(k)); err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+		}
+	}
+	// One more request: a round trip through the reader, so all the above
+	// have been handled.
+	if err := writeFrame(cb, kindRequest, encodeRequest(req+1, s.ID, 0)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the session ended: %v", err)
+	case <-time.After(200 * time.Millisecond):
 	}
 }

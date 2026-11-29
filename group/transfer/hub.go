@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -178,13 +179,12 @@ type session struct {
 
 	// Its requests waiting to be served, which the reader appends to and
 	// never waits on (a reader waiting on a full queue could deadlock two
-	// peers serving each other), and which of them it withdrew.
-	cmu       sync.Mutex
-	ccond     *sync.Cond
-	queue     []serveReq
-	queued    map[uint32]bool
-	cancelled map[uint32]bool
-	qclosed   bool
+	// peers serving each other); a withdrawn one is removed at once.
+	cmu     sync.Mutex
+	ccond   *sync.Cond
+	queue   []serveReq
+	queued  map[uint32]bool
+	qclosed bool
 }
 
 type reqKey struct {
@@ -312,7 +312,7 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	s := &session{h: h, peer: peer, conn: conn, gone: make(chan struct{}),
 		inventory: map[content.ID]content.Blob{}, interested: map[content.ID]bool{},
 		reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{},
-		queued: map[uint32]bool{}, cancelled: map[uint32]bool{}}
+		queued: map[uint32]bool{}}
 	s.wcond = sync.NewCond(&s.wmu)
 	s.ccond = sync.NewCond(&s.cmu)
 	h.mu.Lock()
@@ -481,8 +481,9 @@ func (s *session) handle(kind byte, body []byte) error {
 		}
 		h.mu.Lock()
 		var msgs []out
-		if ft := h.fetch[id]; ft != nil && s.live() {
-			ft.f.PeerHas(s.peer, i)
+		// Only news is scheduled: a pump can scan the whole blob, which a
+		// stream of duplicate Haves mustn't buy.
+		if ft := h.fetch[id]; ft != nil && s.live() && ft.f.PeerHas(s.peer, i) {
 			msgs = h.pump(ft)
 		}
 		h.send(msgs) // under mu: frames go in the order of the changes they carry
@@ -507,8 +508,9 @@ func (s *session) handle(kind byte, body []byte) error {
 			return err
 		}
 		s.cmu.Lock()
-		if s.queued[req] { // only a request still waiting can be withdrawn
-			s.cancelled[req] = true
+		if s.queued[req] { // only a request still waiting can be withdrawn: its slot is freed now
+			delete(s.queued, req)
+			s.queue = slices.DeleteFunc(s.queue, func(q serveReq) bool { return q.req == req })
 		}
 		s.cmu.Unlock()
 	case kindPiece:
@@ -636,8 +638,11 @@ func (s *session) piece(p piece) error {
 		h.mu.Unlock()
 		return nil
 	}
-	// Replaced since: the session's request is no longer the scheduler's.
-	current = current && h.peers[s.peer] == s
+	// Replaced since, or asked again (a tick expired the request and
+	// reissued it while we verified): the request outstanding now isn't
+	// the one this reply answers.
+	_, reissued := s.byPiece[k]
+	current = current && h.peers[s.peer] == s && !reissued
 	if !ok && !current { // a late bad reply: strike, but the retry stands
 		cur.f.Failed(s.peer)
 		struck := cur.f.StruckOut(s.peer)
@@ -776,13 +781,8 @@ func (s *session) serve() {
 		}
 		r := s.queue[0]
 		s.queue = s.queue[1:]
-		cancelled := s.cancelled[r.req]
-		delete(s.cancelled, r.req)
 		delete(s.queued, r.req)
 		s.cmu.Unlock()
-		if cancelled {
-			continue
-		}
 		if data, proof, ok := s.h.answer(s, r); ok {
 			s.sendPiece(encodePiece(r.req, r.id, r.i, proof, data))
 		}

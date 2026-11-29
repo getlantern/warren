@@ -1065,3 +1065,27 @@ func TestFailed(t *testing.T) {
 		t.Fatalf("after Failed: %d strikes, %d outstanding (was %d)", f.Strikes("p"), f.Outstanding("p"), out)
 	}
 }
+
+// TestPeerHasReportsNews: PeerHas reports only a change in what the peer
+// holds.
+func TestPeerHasReportsNews(t *testing.T) {
+	f, err := NewFetch[string](4, NewBitfield(4), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.PeerHas("p", 1) {
+		t.Fatal("news from a peer with no bitfield")
+	}
+	if err := f.SetPeer("p", NewBitfield(4)); err != nil {
+		t.Fatal(err)
+	}
+	if !f.PeerHas("p", 1) {
+		t.Fatal("a new piece wasn't news")
+	}
+	if f.PeerHas("p", 1) {
+		t.Fatal("a piece held already was news")
+	}
+	if f.PeerHas("p", 9) {
+		t.Fatal("a piece out of range was news")
+	}
+}

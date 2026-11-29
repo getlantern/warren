@@ -231,14 +231,17 @@ func (f *Fetch[P]) count(has *Bitfield, d int32) {
 }
 
 // PeerHas records that peer p now holds piece i (an update after its
-// bitfield).
-func (f *Fetch[P]) PeerHas(p P, i uint32) {
+// bitfield), and reports whether that's news: an unknown peer, a piece out
+// of range, held already or disowned changes nothing, and needs no
+// scheduling.
+func (f *Fetch[P]) PeerHas(p P, i uint32) bool {
 	pr := f.peers[p]
 	if pr == nil || i >= f.have.Len() || pr.has.Has(i) || pr.disowned[i] {
-		return
+		return false
 	}
 	pr.has.Set(i)
 	f.avail[i]++
+	return true
 }
 
 // RemovePeer drops peer p; its outstanding requests go back to the rest,
