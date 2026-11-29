@@ -1093,8 +1093,12 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          (a sync-key caller names no member and is refused), and the
          callee's listener key names the callee. It isn't a session try,
          isn't bounded by `SessionTimeout`, and keeps its connection open
-         until it ends. Between two members opening streams to each other
-         at once, the one the smaller key dialed is kept on both sides. A
+         until it ends. A node keeps one content stream per member, ranked
+         by its connection's secret, which both ends hold: of streams
+         opened at once, either way, both keep the same one, and one that
+         outranks the kept stream replaces it once its hub session ends.
+         A member whose kept stream died unseen may be refused until
+         QUIC's idle timeout ends it (each redial has a new rank). A
          member's content streams are closed when it leaves the roster,
          and all of them when the group leaves the host. `PublishBlob`
          advertises the blob to open streams, a held announcement's too.

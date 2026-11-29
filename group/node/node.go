@@ -43,9 +43,9 @@ const streamName = "warren-group:1"
 const contentStreamName = "warren-content:1"
 
 // maxStreams caps the streams a caller may have open at once on a served
-// connection: its session tries (busyTries) and content streams, with
-// room for a replaced one closing. The connection can live as long as a
-// content stream does, so without it a member could open streams it never
+// connection: its session tries (busyTries) and a content stream, with
+// room for ones closing. The connection can live as long as a content
+// stream does, so without it a member could open streams it never
 // finishes asking on, each held below the stream handler.
 const maxStreams = 8
 
@@ -931,8 +931,11 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 			cmu.Unlock()
 			idle.Stop()
 			stop := context.AfterFunc(cctx, func() { _ = stream.Close() })
-			_ = n.content(cctx, member, stream, c.Secret)
+			err := n.content(cctx, member, stream, c.Secret)
 			stop()
+			if errors.Is(err, errContentRefused) {
+				defer giveUp() // a refused stream earns the connection no more time
+			}
 			cmu.Lock()
 			if contents--; contents == 0 {
 				if ending {
@@ -975,10 +978,7 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 			n.end()
 			return
 		}
-		// An end asked for before the session (the caller had gone idle,
-		// say, with a content stream open) no longer stands: the session
-		// ends the connection when it's done.
-		started, ending = true, false
+		started = true
 		cmu.Unlock()
 		idle.Stop()
 		defer func() {
@@ -1174,7 +1174,11 @@ func (n *Node) Call(ctx context.Context, member keys.PublicKey) error {
 // It calls under this period's rendezvous key, as Call does, under the
 // current secret and then those superseded within Grace; there's no sync
 // key fallback, since a member that doesn't know us yet won't take the
-// stream.
+// stream. The member keeps one stream with us, ranked by connection
+// (Node.addContent): if it still holds one that died on our side unseen
+// (we restarted, say), ours may be refused until QUIC's idle timeout ends
+// that one. Each try is a new connection with a new rank, so a caller
+// retries.
 func (n *Node) openContent(ctx context.Context, member keys.PublicKey) error {
 	if n.hub == nil {
 		return ErrNoStore
