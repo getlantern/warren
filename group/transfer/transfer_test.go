@@ -2346,13 +2346,14 @@ func TestLimiter(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("raising the rate didn't free a waiter")
 	}
-	// Lifted, at once too.
-	l.set(1)
-	_ = l.wait(1<<20, never, never) // a debt of a million seconds
+	// Lifted, at once too (a fresh limiter: no debt carried in).
+	var off limiter
+	off.set(1)
+	_ = off.wait(1<<20, never, never) // a debt of a million seconds
 	lifted := make(chan bool, 1)
-	go func() { lifted <- l.wait(100, never, never) }()
+	go func() { lifted <- off.wait(100, never, never) }()
 	time.Sleep(50 * time.Millisecond)
-	l.set(0)
+	off.set(0)
 	select {
 	case <-lifted:
 	case <-time.After(2 * time.Second):
