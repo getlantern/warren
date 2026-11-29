@@ -1309,3 +1309,22 @@ func TestMirrorTurnWithoutPieces(t *testing.T) {
 		t.Fatalf("a turn that stored nothing ended with %v, want a stall", err)
 	}
 }
+
+// TestMirrorRotate: every mirrorRotate a mirror sends the members it's
+// dialing to the back of the line, progress or not, so others get turns.
+func TestMirrorRotate(t *testing.T) {
+	n := &Node{}
+	a, b := me(30).Public(), me(31).Public()
+	n.fetcher.dialing = map[keys.PublicKey]*dialWorker{a: nil, b: nil}
+	st := &mirroring{}
+	now := time.Now()
+	n.mirrorRotate(st, now) // mirroring begins: the clock starts
+	n.mirrorRotate(st, now.Add(mirrorRotate-time.Second))
+	if len(n.fetcher.turns) != 0 {
+		t.Fatal("benched before mirrorRotate passed")
+	}
+	n.mirrorRotate(st, now.Add(mirrorRotate))
+	if n.fetcher.turns[a] == 0 || n.fetcher.turns[b] == 0 {
+		t.Fatalf("not benched after mirrorRotate: %v", n.fetcher.turns)
+	}
+}

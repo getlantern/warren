@@ -1209,9 +1209,12 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       evict it first. A blob it evicted is fetched back only once what's
       free of the budget holds what's missing of it, so a budget smaller
       than what the group holds doesn't churn. With nothing to
-      fetch it looks again every 5 s. It learns of a peer's blobs only
-      through the hub's session inventory, so no more than its cap (65536)
-      from any one peer.
+      fetch it looks again every 5 s. Every 5 minutes it sends the
+      members its content streams are with to the back of the line, so in
+      a group larger than its picks (8) every member's inventory reaches
+      it, even while the picked ones keep it busy. It learns of a peer's
+      blobs only through the hub's session inventory, so no more than its
+      cap (65536) from any one peer.
       Members fetch only what they're asked to.
 
 **B. DHT speed** (*Performance against libtorrent*): the hit median is

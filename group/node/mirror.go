@@ -34,6 +34,11 @@ const (
 	// watchdog isn't what gives up on a large piece on a slow link. (The
 	// swarm's request timeout still applies, as to every fetch.)
 	mirrorMinRate = 32 << 10
+	// mirrorRotate is how often a mirror sends the members its content
+	// streams are with to the back of the line, so that in a group larger
+	// than its picks every member's inventory reaches it, even while those
+	// picked keep it busy (the dialer rotates only on a stall).
+	mirrorRotate = 5 * time.Minute
 	// mirrorTurn bounds one turn's fetch: a blob trickled out slowly is
 	// left for the next peer's turn, and resumed from what's held on its
 	// own peer's next. A turn that stores nothing new is a stall, however
@@ -49,9 +54,10 @@ var (
 
 // mirroring is a mirror's state between fetches.
 type mirroring struct {
-	failed map[content.Blob]time.Time // fetches given up, by description
-	last   keys.PublicKey             // the peer whose listing was fetched last
-	ended  content.Blob               // the blob whose turn just ended, if one did: not picked straight again
+	failed  map[content.Blob]time.Time // fetches given up, by description
+	last    keys.PublicKey             // the peer whose listing was fetched last
+	ended   content.Blob               // the blob whose turn just ended, if one did: not picked straight again
+	rotated time.Time                  // when the picks were last sent back
 }
 
 // mirror runs while the node lives: whenever its member is a mirror, it
@@ -79,6 +85,7 @@ func (n *Node) mirror() {
 				dialing = true
 			}
 			for n.life.Err() == nil && n.isMirror() {
+				n.mirrorRotate(st, time.Now())
 				b, ok := n.mirrorNext(st, time.Now())
 				if !ok {
 					break
@@ -107,6 +114,24 @@ func (n *Node) mirror() {
 		case <-n.life.Done():
 			return
 		}
+	}
+}
+
+// mirrorRotate benches the members the content streams are with, once
+// mirrorRotate has passed since it last did (or since mirroring began).
+func (n *Node) mirrorRotate(st *mirroring, now time.Time) {
+	if st.rotated.IsZero() {
+		st.rotated = now
+		return
+	}
+	if now.Sub(st.rotated) < mirrorRotate {
+		return
+	}
+	st.rotated = now
+	n.fetcher.mu.Lock()
+	defer n.fetcher.mu.Unlock()
+	for m := range n.fetcher.dialing {
+		n.bench(m)
 	}
 }
 
