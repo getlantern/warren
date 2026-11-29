@@ -2175,3 +2175,19 @@ func TestWaitForRepair(t *testing.T) {
 		t.Fatal("Wait returned before the piece was repaired")
 	}
 }
+
+// TestVerifiedChecksDescription: Verified returns a held piece only for
+// the blob's description as the store has it.
+func TestVerifiedChecksDescription(t *testing.T) {
+	store, s := sealed(t, data(t, 2*content.MinPieceSize))
+	h := hub(store, Config{})
+	b := blobOf(s)
+	if _, ok := h.Verified(b, 0); !ok {
+		t.Fatal("a held piece wasn't returned")
+	}
+	short := b
+	short.Size = content.MinPieceSize
+	if _, ok := h.Verified(short, 0); ok {
+		t.Fatal("a held piece was returned under another description")
+	}
+}

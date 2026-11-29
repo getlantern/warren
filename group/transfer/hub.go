@@ -1129,13 +1129,16 @@ func (h *Hub) wake() {
 	h.storedMu.Unlock()
 }
 
-// Verified returns piece i of blob id as stored, verified against the
-// blob's ID (with its stored proof, or the blob's tree once whole, as a
-// piece is before it's served), or false if it isn't held so. The bytes
-// returned are the ones verified: a caller decrypting them reads what the
-// ID commits to.
-func (h *Hub) Verified(id content.ID, i uint32) ([]byte, bool) {
-	data, _, ok := h.servable(id, i)
+// Verified returns piece i of blob b as stored, verified against b's ID
+// (with its stored proof, or the blob's tree once whole, as a piece is
+// before it's served), or false if it isn't held so, or the store
+// describes the blob otherwise than b. The bytes returned are the ones
+// verified: a caller decrypting them reads what the ID commits to.
+func (h *Hub) Verified(b content.Blob, i uint32) ([]byte, bool) {
+	if held, ok := h.blob(b.ID); !ok || held != b {
+		return nil, false
+	}
+	data, _, ok := h.servable(b.ID, i)
 	return data, ok
 }
 

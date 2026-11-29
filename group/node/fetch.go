@@ -55,8 +55,12 @@ type fetcher struct {
 	turn     uint64                         // the last turn given
 }
 
-// dialWorker keeps a content stream with one member (keepContent).
-type dialWorker struct{ cancel context.CancelFunc }
+// dialWorker keeps a content stream with one member (keepContent). One
+// retiring (no longer picked, cancelled) still counts until it has exited.
+type dialWorker struct {
+	cancel   context.CancelFunc
+	retiring bool
+}
 
 // Announcement finds blob id's announcement in author's log, as far as
 // this member can read it and the roster lets it see (the log is brought
@@ -198,8 +202,9 @@ func (n *Node) dial(ctx context.Context) {
 			f.mu.Unlock()
 			progressAt = time.Now()
 		}
+		picks := n.contentPeers()
 		picked := map[keys.PublicKey]bool{}
-		for _, m := range n.contentPeers() {
+		for _, m := range picks {
 			picked[m] = true
 		}
 		f.mu.Lock()
@@ -207,16 +212,23 @@ func (n *Node) dial(ctx context.Context) {
 			f.dialing = map[keys.PublicKey]*dialWorker{}
 		}
 		for m, w := range f.dialing {
-			if !picked[m] {
-				w.cancel()
-				delete(f.dialing, m)
+			if !picked[m] && !w.retiring {
+				w.cancel() // it leaves dialing when it has exited
+				w.retiring = true
 			}
 		}
-		for m := range picked {
+		// Workers retiring still count: a replacement starts once there's
+		// room, in pick order, so no more than the picked number run.
+		room := len(picks) - len(f.dialing)
+		for _, m := range picks {
+			if room <= 0 {
+				break
+			}
 			if f.dialing[m] == nil {
 				wctx, cancel := context.WithCancel(ctx)
 				w := &dialWorker{cancel: cancel}
 				f.dialing[m] = w
+				room--
 				go n.keepContent(wctx, m, w)
 			}
 		}
@@ -421,7 +433,7 @@ look:
 		}
 		// The bytes decrypted are the ones verified against the ID, not a
 		// second read of the store.
-		if v, ok := hub.Verified(r.a.ID, i); ok {
+		if v, ok := hub.Verified(blobOf(r.a), i); ok {
 			ct = v
 			break
 		}
@@ -430,7 +442,7 @@ look:
 			// The fetch finished, so the piece was held whole; looked for once
 			// more (the fetch may have stored it just after the look above),
 			// it's gone or corrupt since, and nothing is coming to replace it.
-			if v, ok := hub.Verified(r.a.ID, i); ok {
+			if v, ok := hub.Verified(blobOf(r.a), i); ok {
 				ct = v
 				break look // out of the loop, not just the select
 			}
