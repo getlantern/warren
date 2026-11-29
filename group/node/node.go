@@ -876,15 +876,26 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 		cmu      sync.Mutex   // started, finished and contents, so none undoes another
 		started  bool         // a session has begun on c
 		finished bool
-		contents int  // content streams open
-		ending   bool // finish was called with contents open
-		lingers  int  // linger timers armed: only the latest may finish
+		contents int       // content streams open
+		ending   bool      // finish was called with contents open
+		lastEnd  time.Time // when a content stream last ended (or was refused)
 	)
-	finish := func() { // cmu held
+	// Tearing the connection down loses what it hasn't sent, a stream's
+	// close among them, so it waits lingerFor after a content stream ends:
+	// whatever asks for the end.
+	lingerFor := n.cfg.CallTimeout
+	var finish func()
+	finish = func() { // cmu held
 		switch {
 		case finished:
 		case contents > 0:
 			ending = true
+		case time.Since(lastEnd) < lingerFor:
+			time.AfterFunc(lingerFor-time.Since(lastEnd), func() {
+				cmu.Lock()
+				finish() // and again, if a stream ended since
+				cmu.Unlock()
+			})
 		default:
 			finished = true
 			close(done)
@@ -900,8 +911,7 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 	// The idle timer can fire just as a stream arrives and resets it, so
 	// it checks when the last one came and re-arms if that was too recent.
 	idleFor := 2 * n.cfg.CallTimeout
-	lingerFor := n.cfg.CallTimeout // for a stream's close to reach the peer
-	var lastStream atomic.Int64    // UnixNano
+	var lastStream atomic.Int64 // UnixNano
 	lastStream.Store(time.Now().UnixNano())
 	// SessionTimeout still ends a connection with no content streams.
 	stopEnd := context.AfterFunc(ctx, func() {
@@ -945,6 +955,10 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 			// Not a try: it needs no session, only a member's key.
 			member, ok := n.memberBy(c.PeerKey)
 			if !ok || n.hub == nil {
+				_ = stream.Close() // before the end, which waits for it to go
+				cmu.Lock()
+				lastEnd = time.Now()
+				cmu.Unlock()
 				giveUp()
 				return
 			}
@@ -959,37 +973,21 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 			stop := context.AfterFunc(cctx, func() { _ = stream.Close() })
 			err := n.content(cctx, member, stream, c.Secret)
 			stop()
-			if errors.Is(err, errContentRefused) && streams.Load() == 0 {
-				// A refused stream earns a connection with no tries no more
-				// time: closed first, then given up once its close has had
-				// time to reach the caller.
-				_ = stream.Close()
-				time.AfterFunc(lingerFor, func() {
-					if streams.Load() == 0 { // a try since keeps it
-						giveUp()
-					}
-				})
-			}
+			_ = stream.Close()
 			cmu.Lock()
+			lastEnd = time.Now()
 			if contents--; contents == 0 {
-				// Not torn down at once: the stream's close must reach the
-				// peer first, which tearing the connection down would lose.
 				if ending {
-					lingers++
-					gen := lingers
-					time.AfterFunc(lingerFor, func() {
-						cmu.Lock()
-						if gen == lingers {
-							finish() // unless another content stream began
-						}
-						cmu.Unlock()
-					})
+					finish() // after lingerFor
 				} else {
 					lastStream.Store(time.Now().UnixNano())
 					idle.Reset(idleFor)
 				}
 			}
 			cmu.Unlock()
+			if errors.Is(err, errContentRefused) && streams.Load() == 0 {
+				giveUp() // a refused stream earns a connection with no tries no more time
+			}
 			return
 		}
 		stop := context.AfterFunc(ctx, func() { _ = stream.Close() })

@@ -124,11 +124,12 @@ func TestContentNeedsMember(t *testing.T) {
 	if _, err := stream.Write([]byte{0, 0, 0, 1, 9}); err != nil {
 		t.Fatal(err)
 	}
-	// Refused, the callee ends the connection at once; kept, it would
-	// stay until it went idle (2×CallTimeout, 6s here).
+	// Refused, the callee ends the connection once the stream's close has
+	// had lingerFor (CallTimeout) to reach us; kept, the stream would hold
+	// it open.
 	start := time.Now()
 	eventually(t, "the callee kept the connection", func() bool { return b.h.serving.Load() == 0 })
-	if d := time.Since(start); d > b.cfg.CallTimeout {
+	if d := time.Since(start); d > b.cfg.CallTimeout*3/2 {
 		t.Fatalf("the connection lasted %v, as if its stream were kept", d)
 	}
 	b.cmu.Lock()
