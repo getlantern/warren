@@ -35,14 +35,15 @@ type usage struct {
 const (
 	// maxFailed bounds a mirror's failed fetches.
 	maxFailed = 4096
-	// maxEvicted bounds usage.evicted: as many blobs as a peer's inventory
-	// holds (transfer.MaxInventory's session cap).
-	maxEvicted = 65536
+	// maxEvicted bounds usage.evicted: as many blobs as the hub keeps of a
+	// peer's inventory (its per-session cap, 1<<16).
+	maxEvicted = 1 << 16
 )
 
 // remember records k at now in m, which holds at most bound: past that,
-// those older than expire (if it's set) go, then the oldest, so what was
-// recorded last is kept longest.
+// those older than expire (if it's set) go, then the oldest eighth, in one
+// pass (so a full map isn't scanned on every call), and what was recorded
+// last is kept longest.
 func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.Duration, bound int) {
 	if _, ok := m[k]; !ok && len(m) >= bound {
 		if expire > 0 {
@@ -53,17 +54,27 @@ func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.D
 			}
 		}
 		if len(m) >= bound {
-			var oldest K
-			var first time.Time
+			times := make([]time.Time, 0, len(m))
+			for _, at := range m {
+				times = append(times, at)
+			}
+			slices.SortFunc(times, time.Time.Compare)
+			cut := times[max(len(m)/8, 1)-1]
 			for j, at := range m {
-				if first.IsZero() || at.Before(first) {
-					oldest, first = j, at
+				if !at.After(cut) {
+					delete(m, j)
 				}
 			}
-			delete(m, oldest)
 		}
 	}
 	m[k] = now
+}
+
+// fetchedWhole records blob id held whole again: no longer evicted.
+func (n *Node) fetchedWhole(id content.ID) {
+	n.usage.mu.Lock()
+	delete(n.usage.evicted, id)
+	n.usage.mu.Unlock()
 }
 
 // publish marks a PublishBlob running until the returned func is called.

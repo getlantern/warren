@@ -1207,7 +1207,9 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       evict it first. A blob it evicted is fetched back only once what's
       free of the budget holds what's missing of it, so a budget smaller
       than what the group holds doesn't churn. With nothing to
-      fetch it looks again every 5 s.
+      fetch it looks again every 5 s. A roles refresh that fails keeps
+      the role as last read for a minute, so a passing failure doesn't
+      drop its streams.
       Members fetch only what they're asked to.
 
 **B. DHT speed** (*Performance against libtorrent*): the hit median is

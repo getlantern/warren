@@ -150,9 +150,7 @@ func (n *Node) fetchBlob(ctx context.Context, b content.Blob) error {
 		n.used(b.ID) // just used, whole or in part (resumable): the last to go
 	}
 	if err == nil {
-		n.usage.mu.Lock()
-		delete(n.usage.evicted, b.ID) // held again: evicted afresh, if at all
-		n.usage.mu.Unlock()
+		n.fetchedWhole(b.ID)
 	}
 	unpin()
 	n.evictSoon() // unpinned first: a partial fetch counts too
@@ -428,6 +426,8 @@ func (n *Node) Open(ctx context.Context, a *content.Announcement) (*BlobReader, 
 		// waiting on the last piece must see it, not a cancellation.
 		if err := n.hub.Fetch(rctx, blobOf(a)); err != nil {
 			cancel(err)
+		} else {
+			n.fetchedWhole(a.ID)
 		}
 	}()
 	return r, nil

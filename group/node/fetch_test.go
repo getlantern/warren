@@ -1036,16 +1036,30 @@ func TestMirrorFetchStalls(t *testing.T) {
 }
 
 // TestIsMirrorKeepsRoleOnFailedRefresh: a refresh that failed leaves the
-// role as last read.
+// role as last read, for mirrorGrace; a role read since is what's kept.
 func TestIsMirrorKeepsRoleOnFailedRefresh(t *testing.T) {
 	n := &Node{cfg: Config{Me: me(6)}}
-	n.roles.Store(&rolesView{err: errors.New("refresh failed")})
-	if !n.isMirror(true) || n.isMirror(false) {
-		t.Fatal("a failed refresh changed the role")
+	now := time.Now()
+	failed := &rolesView{err: errors.New("refresh failed")}
+	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Mirror}})
+	st := &mirroring{}
+	if !n.isMirror(st, now) {
+		t.Fatal("a mirror not read as one")
+	}
+	n.roles.Store(failed)
+	if !n.isMirror(st, now.Add(time.Second)) {
+		t.Fatal("a failed refresh dropped the role")
+	}
+	if n.isMirror(st, now.Add(mirrorGrace)) {
+		t.Fatal("refreshes failing past the grace kept the role")
 	}
 	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Member}})
-	if n.isMirror(true) {
+	if n.isMirror(st, now) {
 		t.Fatal("a refresh naming another role kept the mirror")
+	}
+	n.roles.Store(failed)
+	if n.isMirror(st, now) {
+		t.Fatal("after a demotion, a failed refresh brought the mirror back")
 	}
 }
 
@@ -1072,39 +1086,58 @@ func TestFetchedBackForgetsEviction(t *testing.T) {
 	if still {
 		t.Fatal("a blob fetched whole again still counts as evicted")
 	}
+	// The same when it's fetched whole by a reader.
+	_, id2 := publishData(t, a, content.DefaultPieceSize)
+	ann2 := announced(t, ctx, b, x.m1.Public(), id2)
+	b.usage.mu.Lock()
+	b.usage.evicted[id2] = time.Now()
+	b.usage.mu.Unlock()
+	r, err := b.Open(ctx, ann2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+	<-r.fetched
+	_ = r.Close()
+	b.usage.mu.Lock()
+	_, still = b.usage.evicted[id2]
+	b.usage.mu.Unlock()
+	if still {
+		t.Fatal("a blob a reader fetched whole still counts as evicted")
+	}
 }
 
 // TestRemember: past its bound, what's expired goes first, then the
-// oldest; what was recorded last stays.
+// oldest eighth; what was recorded last stays.
 func TestRemember(t *testing.T) {
 	now := time.Now()
-	m := map[int]time.Time{}
-	for k := range maxFailed {
-		m[k] = now.Add(time.Duration(k) * time.Millisecond)
+	fill := func() map[int]time.Time {
+		m := map[int]time.Time{}
+		for k := range maxFailed {
+			m[k] = now.Add(time.Duration(k) * time.Millisecond)
+		}
+		return m
 	}
-	remember(m, -1, now.Add(time.Second), mirrorSkip, maxFailed)
-	if _, ok := m[0]; ok || len(m) != maxFailed {
-		t.Fatalf("the oldest stayed, or the bound didn't hold: %d", len(m))
+	m := fill()
+	remember(m, -1, now.Add(time.Hour), 0, maxFailed)
+	eighth := maxFailed / 8
+	_, lastGone := m[eighth-1]
+	_, nextKept := m[eighth]
+	_, added := m[-1]
+	if lastGone || !nextKept || !added || len(m) != maxFailed-eighth+1 {
+		t.Fatalf("past the bound: oldest eighth gone %v, next kept %v, added %v, len %d", !lastGone, nextKept, added, len(m))
 	}
-	if _, ok := m[1]; !ok {
-		t.Fatal("more than the oldest went")
-	}
-	m[2] = now.Add(-mirrorSkip)
-	m[3] = now.Add(-mirrorSkip)
+	m = fill()
+	m[2], m[3] = now.Add(-mirrorSkip), now.Add(-mirrorSkip)
+	delete(m, 4)
+	m[-9] = now // at the bound
 	remember(m, -2, now.Add(time.Second), mirrorSkip, maxFailed)
 	_, kept1 := m[1]
 	_, kept2 := m[2]
 	if !kept1 || kept2 || len(m) != maxFailed-1 {
 		t.Fatalf("expired entries didn't go first: kept1 %v kept2 %v len %d", kept1, kept2, len(m))
-	}
-	// With no expiry, only the oldest goes.
-	m[-3], m[-4] = now.Add(-mirrorSkip), now.Add(-2*mirrorSkip)
-	delete(m, 5) // at the bound exactly
-	remember(m, -5, now.Add(time.Second), 0, maxFailed)
-	_, kept3 := m[-3]
-	_, kept4 := m[-4]
-	if !kept3 || kept4 || len(m) != maxFailed {
-		t.Fatalf("with no expiry: kept3 %v kept4 %v len %d", kept3, kept4, len(m))
 	}
 }
 

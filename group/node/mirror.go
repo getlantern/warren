@@ -32,6 +32,10 @@ const (
 	// counting as stalled, in bytes a second: a large piece on a slow link
 	// isn't given up on.
 	mirrorMinRate = 32 << 10
+	// mirrorGrace is how long a mirror keeps the role as last read while
+	// refreshes fail: a passing failure doesn't drop its streams, one that
+	// lasts stops it.
+	mirrorGrace = time.Minute
 	// mirrorTurn bounds one turn's fetch (at least twice its stall): a
 	// blob trickled out slowly is left for the next peer's turn, and
 	// resumed from what's held on its own peer's next.
@@ -48,6 +52,8 @@ var (
 type mirroring struct {
 	failed map[content.Blob]time.Time // fetches given up, by description
 	last   keys.PublicKey             // the peer whose listing was fetched last
+	role   bool                       // a mirror, as last read
+	read   time.Time                  // when the role was last read
 }
 
 // mirror runs while the node lives: whenever its member is a mirror, it
@@ -68,14 +74,13 @@ func (n *Node) mirror() {
 		}
 	}()
 	st := &mirroring{failed: map[content.Blob]time.Time{}}
-	is := false // the role as last read: a failed refresh keeps it
 	for {
-		if is = n.isMirror(is); is {
+		if n.isMirror(st, time.Now()) {
 			if !dialing {
 				n.startFetching() // streams open, whatever else is fetching
 				dialing = true
 			}
-			for n.life.Err() == nil && n.isMirror(true) {
+			for n.life.Err() == nil && n.isMirror(st, time.Now()) {
 				b, ok := n.mirrorNext(st, time.Now())
 				if !ok {
 					break
@@ -98,13 +103,15 @@ func (n *Node) mirror() {
 }
 
 // isMirror reports whether this node's member is a mirror, as of the last
-// refresh; if that failed, it's was, the role as last read.
-func (n *Node) isMirror(was bool) bool {
+// refresh, recording it in st; if that failed, it's the role st last
+// read, for mirrorGrace.
+func (n *Node) isMirror(st *mirroring, now time.Time) bool {
 	roles, err := n.view()
 	if err != nil {
-		return was
+		return st.role && now.Sub(st.read) < mirrorGrace
 	}
-	return roles[n.cfg.Me.Public()] == roster.Mirror
+	st.role, st.read = roles[n.cfg.Me.Public()] == roster.Mirror, now
+	return st.role
 }
 
 // mirrorNext picks the blob to fetch next: of those the inventories list
