@@ -7,59 +7,89 @@ import (
 	"time"
 )
 
-// longHeader is a QUIC long-header packet of version v and type typ.
-func longHeader(v uint32, typ byte, dcid, scid string) []byte {
+// packet is a QUIC long-header packet of version v and wire type typ, with
+// a payload of 20 bytes and the Length (and, for an Initial, token) fields
+// a coalesced datagram needs.
+func packet(v uint32, typ byte, dcid, scid string) []byte {
 	b := []byte{0xc0 | typ<<4, byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v), byte(len(dcid))}
 	b = append(b, dcid...)
 	b = append(b, byte(len(scid)))
 	b = append(b, scid...)
+	if (v == quicV1 && typ == 0) || (v == quicV2 && typ == 1) {
+		b = append(b, 0) // no token
+	}
+	b = append(b, 0x40, 20) // Length, as a 2-byte varint
 	return append(b, make([]byte, 20)...)
 }
 
+// Wire types of version 1 packets.
+const (
+	v1Initial   = 0
+	v1Handshake = 2
+)
+
 // TestSingleConnFilter: the first client Initial fixes the connection;
 // later Initials pass only with its IDs (its first destination ID, or an ID
-// the server sent), and none once the server has sent 1-RTT. Nothing else
-// is filtered.
+// the server sent), and none once the client has sent a Handshake packet,
+// even behind an Initial in the same datagram. Nothing else is filtered.
 func TestSingleConnFilter(t *testing.T) {
 	c := newSingleConn(discard{})
-	if !c.allow(longHeader(quicV1, 0, "first", "client")) {
+	if !c.allow(packet(quicV1, v1Initial, "first", "")) {
 		t.Fatal("the first Initial was dropped")
 	}
-	if !c.allow(longHeader(quicV1, 0, "first", "client")) {
+	if !c.allow(packet(quicV1, v1Initial, "first", "")) {
 		t.Fatal("a retransmitted first Initial was dropped")
 	}
-	if c.allow(longHeader(quicV1, 0, "second", "other")) {
+	if c.allow(packet(quicV1, v1Initial, "second", "")) {
 		t.Fatal("another connection's Initial passed")
 	}
-	if c.allow(longHeader(quicV2, 1, "second", "other")) {
+	if c.allow(packet(quicV2, 1, "second", "")) {
 		t.Fatal("another connection's v2 Initial passed")
 	}
 	// The server's Initial gives the ID the client then addresses.
-	_, _ = c.WriteTo(longHeader(quicV1, 0, "client", "server"), nil)
-	if !c.allow(longHeader(quicV1, 0, "server", "client")) {
+	_, _ = c.WriteTo(packet(quicV1, v1Initial, "", "server"), nil)
+	if !c.allow(packet(quicV1, v1Initial, "server", "")) {
 		t.Fatal("an Initial to the server's ID was dropped")
 	}
-	if !c.allow(longHeader(quicV1, 2, "anything", "x")) {
-		t.Fatal("a Handshake packet was dropped")
+	if !c.allow([]byte{0x40, 1, 2, 3, 4, 5, 6}) || !c.allow(packet(0, 0, "vn", "x")) {
+		t.Fatal("a short-header or version negotiation packet was dropped")
 	}
-	if !c.allow([]byte{0x40, 1, 2, 3, 4, 5, 6}) {
-		t.Fatal("a short-header packet was dropped")
+	// A Handshake packet to another ID (not this connection's) closes
+	// nothing.
+	if !c.allow(packet(quicV1, v1Handshake, "stranger", "")) || !c.allow(packet(quicV1, v1Initial, "first", "")) {
+		t.Fatal("a stray Handshake packet cut the connection's Initials off")
 	}
-	if !c.allow(longHeader(0, 0, "vn", "x")) {
-		t.Fatal("a version negotiation packet was dropped")
+	// The client's last flight: an Initial with its Handshake packet behind
+	// it. It passes; from then on, no Initial does, not even one reusing the
+	// first connection's ID (which quic-go retires, and could be reused).
+	last := append(packet(quicV1, v1Initial, "server", ""), packet(quicV1, v1Handshake, "server", "")...)
+	if !c.allow(last) {
+		t.Fatal("the client's last handshake flight was dropped")
 	}
-	// The server's first 1-RTT packet: its handshake is done, and the
-	// client has no use for Initials. Even the first connection's original
-	// ID (which quic-go retires, and could be reused) no longer passes.
-	_, _ = c.WriteTo([]byte{0x40, 's', 'e', 'r', 'v', 'e', 'r', 1, 2, 3}, nil)
-	if c.allow(longHeader(quicV1, 0, "first", "fresh")) {
+	if c.allow(packet(quicV1, v1Initial, "first", "fresh")) {
 		t.Fatal("an Initial reusing the first connection's ID passed after the handshake")
 	}
-	if c.allow(longHeader(quicV1, 0, "server", "client")) {
+	if c.allow(packet(quicV1, v1Initial, "server", "")) {
 		t.Fatal("an Initial passed after the handshake")
 	}
-	if !c.allow([]byte{0x40, 1, 2, 3, 4, 5, 6}) || !c.allow(longHeader(quicV1, 2, "server", "client")) {
+	if !c.allow([]byte{0x40, 1, 2, 3, 4, 5, 6}) || !c.allow(packet(quicV1, v1Handshake, "server", "")) {
 		t.Fatal("other packets were dropped after the handshake")
+	}
+}
+
+// TestSingleConnV2Kinds: version 2's packet types are read as RFC 9369
+// numbers them.
+func TestSingleConnV2Kinds(t *testing.T) {
+	for typ, want := range map[byte]int{0: pktRetry, 1: pktInitial, 2: pkt0RTT, 3: pktHandshake} {
+		got := -1
+		walk(packet(quicV2, typ, "d", "s"), func(kind int, _, _ []byte) {
+			if got < 0 {
+				got = kind
+			}
+		})
+		if got != want {
+			t.Fatalf("v2 type %d read as kind %d, want %d", typ, got, want)
+		}
 	}
 }
 
@@ -96,6 +126,13 @@ func TestSingleConnServer(t *testing.T) {
 				_, err = conn.Read(make([]byte, 2))
 				return err
 			}
+			// A short-header datagram before any client (quic-go answers it
+			// with a stateless reset) doesn't shut the first connection out.
+			junk := udp(t)
+			if _, err := junk.WriteTo(append([]byte{0x40}, make([]byte, 42)...), sc.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(100 * time.Millisecond)
 			first, err := dial()
 			if err != nil {
 				t.Fatal(err)

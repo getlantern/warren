@@ -6,26 +6,37 @@ import (
 	"sync"
 )
 
-// QUIC versions whose Initial packets singleConn recognizes.
+// QUIC versions whose long headers singleConn reads.
 const (
 	quicV1 = 0x00000001
 	quicV2 = 0x6b3343cf
 )
 
+// Long-header packet kinds, which RFC 9000 and RFC 9369 number differently.
+const (
+	pktInitial = iota
+	pkt0RTT
+	pktHandshake
+	pktRetry
+	pktOther // a version singleConn doesn't read, or version negotiation
+)
+
 // singleConn passes quic-go only the first QUIC connection on a socket,
 // by filtering client Initials, the only packets that start one:
-//   - Before the server's handshake completes, the first Initial fixes the
-//     connection, and later ones pass only when they name its IDs (the
-//     client's first destination ID, or a source ID the server gave in its
-//     own long-header packets): retransmits, not new connections.
-//   - From the server's first short-header (1-RTT) packet on, its handshake
-//     is complete, so the client has sent its Handshake Finished and
-//     discarded its Initial keys (RFC 9001, 4.9.1): any Initial then could
-//     only start another connection, and none pass. This keys off what the
-//     server sends, which a client can't steer, and comes before quic-go
-//     retires the client's first destination ID (three PTOs after the
-//     handshake), which could otherwise be reused to start one.
+//   - The first Initial fixes the connection. Until the handshake ends,
+//     later ones pass only when they name its IDs (the client's first
+//     destination ID, or a source ID the server gave in its own
+//     long-header packets): retransmits, not new connections.
+//   - Once a Handshake packet to one of its IDs arrives, none pass: a
+//     client discards its Initial keys when it first sends a Handshake
+//     packet (RFC 9001, 4.9.1), so any Initial after could only start
+//     another connection. The client must send one to finish its
+//     handshake, so this comes before quic-go retires the first
+//     destination ID (three PTOs after the handshake), which could
+//     otherwise be reused to start one.
 //
+// Datagrams are walked packet by packet as quic-go splits coalesced ones,
+// by their Length fields, so a Handshake packet behind an Initial is seen.
 // It reads plaintext QUIC, so it sits beneath any shaper and can't be used
 // with Salamander, which hysteria2 applies itself above it.
 type singleConn struct {
@@ -33,7 +44,7 @@ type singleConn struct {
 	mu     sync.Mutex
 	ids    map[string]bool // the connection's IDs
 	first  bool            // a client Initial has been seen
-	closed bool            // the server has sent 1-RTT: no Initial passes
+	closed bool            // the client has sent a Handshake packet: no Initial passes
 }
 
 func newSingleConn(pc net.PacketConn) *singleConn {
@@ -50,77 +61,99 @@ func (c *singleConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (c *singleConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if len(p) > 0 {
-		c.mu.Lock()
-		if p[0]&0x80 == 0 { // a short header: the server's handshake is done
-			c.closed = true
-		} else if _, scid, ok := longHeaderIDs(p); ok {
-			c.ids[string(scid)] = true
-		}
-		c.mu.Unlock()
-	}
+	c.mu.Lock()
+	walk(p, func(_ int, _, scid []byte) { c.ids[string(scid)] = true })
+	c.mu.Unlock()
 	return c.PacketConn.WriteTo(p, addr)
 }
 
 // allow reports whether datagram b may reach quic-go: anything but an
-// Initial naming another connection.
+// Initial naming another connection, or any Initial once the handshake
+// has moved past them.
 func (c *singleConn) allow(b []byte) bool {
-	dcid, ok := initialDCID(b)
-	if !ok {
-		return true
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
-		return false
+	ok, handshake := true, false
+	n := 0
+	walk(b, func(kind int, dcid, _ []byte) {
+		switch {
+		case kind == pktHandshake && c.ids[string(dcid)]:
+			handshake = true
+		case kind != pktInitial:
+		case c.closed:
+			ok = false
+		case !c.first:
+			c.first = true
+			c.ids[string(dcid)] = true
+		case n == 0 && !c.ids[string(dcid)]:
+			ok = false
+		}
+		n++
+	})
+	if handshake {
+		c.closed = true // after this datagram, which may carry the client's last Initial
 	}
-	if !c.first {
-		c.first = true
-		c.ids[string(dcid)] = true
-		return true
-	}
-	return c.ids[string(dcid)]
+	return ok
 }
 
-// initialDCID is the destination connection ID of b's first packet, if it's
-// an Initial of a version singleConn knows.
-func initialDCID(b []byte) ([]byte, bool) {
-	if len(b) < 5 || b[0]&0x80 == 0 {
-		return nil, false
-	}
-	typ := (b[0] & 0x30) >> 4
-	switch binary.BigEndian.Uint32(b[1:5]) {
-	case quicV1:
-		if typ != 0 {
-			return nil, false
+// walk calls f with each long-header packet in datagram b, in order: its
+// kind and connection IDs. It stops at a short header, a Retry or version
+// negotiation (each runs to the datagram's end), or anything malformed,
+// which quic-go drops too.
+func walk(b []byte, f func(kind int, dcid, scid []byte)) {
+	for len(b) >= 7 && b[0]&0x80 != 0 {
+		v := binary.BigEndian.Uint32(b[1:5])
+		kind := pktOther
+		typ := (b[0] & 0x30) >> 4
+		switch v {
+		case quicV1:
+			kind = int(typ) // Initial 0, 0-RTT 1, Handshake 2, Retry 3
+		case quicV2:
+			kind = int((typ + 3) % 4) // Retry 0, Initial 1, 0-RTT 2, Handshake 3
 		}
-	case quicV2:
-		if typ != 1 {
-			return nil, false
+		dl := int(b[5])
+		if len(b) < 7+dl {
+			return
 		}
-	default: // version negotiation or unknown: no connection comes of it
-		return nil, false
+		sl := int(b[6+dl])
+		if len(b) < 7+dl+sl {
+			return
+		}
+		dcid, scid := b[6:6+dl], b[7+dl:7+dl+sl]
+		f(kind, dcid, scid)
+		rest := b[7+dl+sl:]
+		switch kind {
+		case pktInitial:
+			tl, n := varint(rest)
+			if n == 0 || uint64(len(rest)-n) < tl {
+				return
+			}
+			rest = rest[n+int(tl):]
+		case pkt0RTT, pktHandshake:
+		default:
+			return
+		}
+		length, n := varint(rest)
+		if n == 0 || uint64(len(rest)-n) < length {
+			return
+		}
+		b = rest[n+int(length):]
 	}
-	dcid, _, ok := longHeaderIDs(b)
-	return dcid, ok
 }
 
-// longHeaderIDs is the destination and source connection IDs of b's first
-// packet, if it has a long header of a version singleConn knows.
-func longHeaderIDs(b []byte) (dcid, scid []byte, ok bool) {
-	if len(b) < 6 || b[0]&0x80 == 0 {
-		return nil, nil, false
+// varint decodes a QUIC variable-length integer, and how many bytes it
+// took (zero if b is too short).
+func varint(b []byte) (uint64, int) {
+	if len(b) == 0 {
+		return 0, 0
 	}
-	if v := binary.BigEndian.Uint32(b[1:5]); v != quicV1 && v != quicV2 {
-		return nil, nil, false
+	n := 1 << (b[0] >> 6)
+	if len(b) < n {
+		return 0, 0
 	}
-	dl := int(b[5])
-	if len(b) < 7+dl {
-		return nil, nil, false
+	v := uint64(b[0] & 0x3f)
+	for _, x := range b[1:n] {
+		v = v<<8 | uint64(x)
 	}
-	sl := int(b[6+dl])
-	if len(b) < 7+dl+sl {
-		return nil, nil, false
-	}
-	return b[6 : 6+dl], b[7+dl : 7+dl+sl], true
+	return v, n
 }
