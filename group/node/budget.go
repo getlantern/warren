@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"errors"
-	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -27,21 +26,6 @@ type usage struct {
 	// member published may be missing the blob just sealed.
 	publishing int
 	published  uint64
-	// fetched is the blobs this node fetched from members since it
-	// started: when what it published can't all be told, the only ones
-	// eviction may take (a member held each).
-	fetched map[content.ID]bool
-}
-
-// fetchedFrom records blob id fetched whole from members.
-func (n *Node) fetchedFrom(id content.ID) {
-	u := &n.usage
-	u.mu.Lock()
-	if u.fetched == nil {
-		u.fetched = map[content.ID]bool{}
-	}
-	u.fetched[id] = true
-	u.mu.Unlock()
 }
 
 // publish marks a PublishBlob running until the returned func is called.
@@ -158,19 +142,14 @@ func (n *Node) evict(ctx context.Context) error {
 		return nil
 	}
 	keep, err := n.ownBlobs(ctx)
-	var only map[content.ID]bool // when set, the only blobs that may go
 	if errors.Is(err, errOwnUnknown) {
-		// What's this member's can't all be told: only blobs it fetched from
-		// members may go (a member held each), and never one it can still
-		// tell is its own (keep holds those). Another member announcing an
-		// ID proves nothing: it could copy this member's announcement.
-		u.mu.Lock()
-		only = maps.Clone(u.fetched)
-		u.mu.Unlock()
-		if only == nil {
-			only = map[content.ID]bool{}
-		}
-	} else if err != nil {
+		// What's this member's can't all be told (a fork, or an epoch that
+		// stopped counting, hides part of its log): nothing goes until it
+		// can, since any blob might be its only copy of one it published.
+		// Over budget for a while is the lesser harm, and the cause passes.
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	u.mu.Lock()
@@ -187,7 +166,7 @@ func (n *Node) evict(ctx context.Context) error {
 		if total <= n.cfg.Budget {
 			break
 		}
-		if keep[h.b.ID] || (only != nil && !only[h.b.ID]) {
+		if keep[h.b.ID] {
 			continue
 		}
 		// Decided and deleted under usage.mu, so a fetch or reader can't

@@ -775,26 +775,19 @@ func TestIdleKeepsStreams(t *testing.T) {
 	}
 }
 
-// TestEvictUnknownOwnFallback: when what this member published can't all
-// be told, eviction takes only blobs it fetched, never one it can still
-// tell is its own.
-func TestEvictUnknownOwnFallback(t *testing.T) {
+// TestEvictWaitsOutUnknownOwn: while what this member published can't
+// all be told, eviction deletes nothing: any blob might be its only copy of
+// one it published.
+func TestEvictWaitsOutUnknownOwn(t *testing.T) {
 	seed := network(t, 10)
 	x := newGroup(t)
 	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1 })
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_, mine := publishData(t, b, content.MinPieceSize)
-	seal := func() content.ID {
-		s, err := content.SealTo(b.cfg.Store, bytes.NewReader(make([]byte, content.MinPieceSize)), 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s.ID
+	publishData(t, b, content.MinPieceSize)
+	if _, err := content.SealTo(b.cfg.Store, bytes.NewReader(make([]byte, content.MinPieceSize)), 0); err != nil {
+		t.Fatal(err)
 	}
-	fetched, other := seal(), seal()
-	b.fetchedFrom(fetched)
-	b.fetchedFrom(mine) // even fetched, it's this member's: kept
 	// Its own log can't all be told: an entry under an epoch it has no key for.
 	if err := b.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
 		f, err := r.Fold()
@@ -816,8 +809,7 @@ func TestEvictUnknownOwnFallback(t *testing.T) {
 	if err := b.evict(ctx); err != nil {
 		t.Fatal(err)
 	}
-	held := func(id content.ID) bool { _, ok := b.cfg.Store.Info(id); return ok }
-	if held(fetched) || !held(mine) || !held(other) {
-		t.Fatalf("fallback eviction: fetched kept %v, own kept %v, unfetched kept %v", held(fetched), held(mine), held(other))
+	if n := len(b.cfg.Store.Blobs()); n != 2 {
+		t.Fatalf("eviction with this member's own blobs untellable left %d of 2 blobs", n)
 	}
 }

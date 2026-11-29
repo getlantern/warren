@@ -274,6 +274,15 @@ func (l *limiter) fill(now time.Time) {
 	l.last = now
 }
 
+// refund gives back n bytes a send took but didn't send.
+func (l *limiter) refund(n int) {
+	l.mu.Lock()
+	if l.rate > 0 {
+		l.tokens = min(l.tokens+float64(n), float64(l.rate))
+	}
+	l.mu.Unlock()
+}
+
 // wait returns once n bytes may go (true), taking them, or gone or wake is
 // closed first (false).
 func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
@@ -1008,11 +1017,14 @@ func (s *session) serve() {
 			// Paced in this goroutine, never the reader. Woken (serving off,
 			// or a blob withdrawn) it's refused if serving is off, else looked
 			// at again: the piece may be gone.
-			if s.h.rate.wait(len(frame), s.gone, wake) && !s.h.off.Load() && s.sendPiece(frame) {
-				if served := s.h.cfg.Served; served != nil {
-					served(r.id)
+			if s.h.rate.wait(len(frame), s.gone, wake) {
+				if !s.h.off.Load() && s.sendPiece(frame) {
+					if served := s.h.cfg.Served; served != nil {
+						served(r.id)
+					}
+					break
 				}
-				break
+				s.h.rate.refund(len(frame)) // taken, not sent
 			}
 			select {
 			case <-s.gone:

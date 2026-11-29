@@ -2442,3 +2442,20 @@ func TestLimiterGivenUpTakesNothing(t *testing.T) {
 		t.Fatalf("a send already given up took tokens: %v left", tokens)
 	}
 }
+
+// TestLimiterRefund: bytes taken but not sent are given back.
+func TestLimiterRefund(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(1000)
+	if !l.wait(800, never, never) {
+		t.Fatal("the send wasn't allowed")
+	}
+	l.refund(800)
+	l.mu.Lock()
+	tokens := l.tokens
+	l.mu.Unlock()
+	if tokens < 0 {
+		t.Fatalf("a refunded send left %v tokens", tokens)
+	}
+}

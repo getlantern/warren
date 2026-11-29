@@ -1137,7 +1137,10 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          its reader. `Config.Budget` caps what the store keeps: past it,
          after a fetch and on `Tick`, the least recently used blobs
          (fetched, read or served) are deleted, never one in use, one this
-         member published, or one held under a pending announcement.
+         member published, or one held under a pending announcement;
+         while part of its own log is hidden (a fork, an epoch that
+         stopped counting), nothing is deleted, since any blob might be
+         its only copy of one it published.
          Content streams stay open a minute after the last fetch ends, so
          the next reuses them: a member may open only a few connections
          to another a minute.
