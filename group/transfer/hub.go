@@ -82,13 +82,18 @@ type Config struct {
 
 // Hub serves and fetches blobs over its peers' sessions.
 type Hub struct {
-	cfg   Config
-	mu    sync.Mutex
-	peers map[Peer]*session
-	fetch map[content.ID]*fetch
-	trees treeCache
-	build sync.Mutex // one tree rebuild at a time
-	put   sync.Mutex // a fetched piece's check-and-store, so one handler stores it
+	cfg Config
+	// storedMu guards stored, closed and replaced each time a fetched
+	// piece is stored, for Wait.
+	storedMu sync.Mutex
+	stored   chan struct{}
+	progress atomic.Uint64 // fetched pieces stored, ever
+	mu       sync.Mutex
+	peers    map[Peer]*session
+	fetch    map[content.ID]*fetch
+	trees    treeCache
+	build    sync.Mutex // one tree rebuild at a time
+	put      sync.Mutex // a fetched piece's check-and-store, so one handler stores it
 	// bad is the held pieces known not to verify, left out of bitfields
 	// until repaired, so a peer is refused each at most once, and refused
 	// again without reading it. badMu, a leaf lock, guards it.
@@ -622,6 +627,7 @@ func (s *session) piece(p piece) error {
 				return nil
 			}
 			stored = true
+			h.wake()
 			h.setBad(b.ID, p.i, false)
 			if replaced { // a cached tree may have been built from the bad copy
 				h.trees.drop(b.ID)
@@ -1110,6 +1116,57 @@ func (h *Hub) release(ft *fetch) {
 	}
 	h.send(msgs) // under mu: frames go in the order of the changes they carry
 	h.mu.Unlock()
+}
+
+// wake tells Wait's callers a piece was stored.
+func (h *Hub) wake() {
+	h.progress.Add(1)
+	h.storedMu.Lock()
+	if h.stored != nil {
+		close(h.stored)
+		h.stored = nil
+	}
+	h.storedMu.Unlock()
+}
+
+// Verified returns piece i of blob b as stored, verified against b's ID
+// (with its stored proof, or the blob's tree once whole, as a piece is
+// before it's served), or false if it isn't held so, or the store
+// describes the blob otherwise than b. The bytes returned are the ones
+// verified: a caller decrypting them reads what the ID commits to.
+func (h *Hub) Verified(b content.Blob, i uint32) ([]byte, bool) {
+	if held, ok := h.blob(b.ID); !ok || held != b {
+		return nil, false
+	}
+	data, _, ok := h.servable(b.ID, i)
+	return data, ok
+}
+
+// Progress counts the fetched pieces stored, ever: a fetch's caller can
+// tell from it whether its peers are bringing anything.
+func (h *Hub) Progress() uint64 { return h.progress.Load() }
+
+// Wait returns once the store holds piece i of blob b intact (verifying
+// against its stored proof, if it has one: a corrupt copy a resumed fetch
+// is replacing doesn't count), fetched or put there otherwise before Wait
+// looks, or ctx ends.
+func (h *Hub) Wait(ctx context.Context, b content.Blob, i uint32) error {
+	for {
+		h.storedMu.Lock()
+		if h.stored == nil {
+			h.stored = make(chan struct{})
+		}
+		stored := h.stored // taken before looking, so a store after can't be missed
+		h.storedMu.Unlock()
+		if h.intact(b, i) {
+			return nil
+		}
+		select {
+		case <-stored:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // SetPlayhead streams blob id's fetch from piece i (swarm.Fetch.SetPlayhead).

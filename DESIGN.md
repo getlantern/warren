@@ -1106,9 +1106,22 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          (`hy2.Options.SingleConn`) with at most 8 streams
          (`MaxStreams`): it can live as long as a transfer. The caller
          side (`openContent`) is unexported until 7.3 uses it;
-   3. the node: `Node.Fetch` and a streaming reader moving the playhead,
-      serving on or off with a rate cap, the storage budget (least
-      recently used evicted), and resuming from what's stored.
+   3. the node's fetching, in two parts:
+      1. `Node.Fetch` and `Node.Open` (built): `Fetch` fetches a blob from
+         its announcement (`Node.Announcement` finds one in the logs) into
+         `Config.Store`, resuming from what's stored; `Open` returns a
+         `BlobReader`, an `io.ReadSeekCloser` of the plaintext whose reads
+         wait for the piece they need (`transfer.Hub.Wait`) and move the
+         fetch's playhead to it. While any fetch runs, the node keeps
+         content streams open to up to 8 members, the most recently
+         reached first, redialing each with backoff (1s to 30s) when its
+         stream ends, since a refusal looks like an end. A member whose
+         dial fails, or every member picked once fetches have brought
+         nothing for 30s, goes to the back of the line, so in a larger
+         group each gets a turn before any has another. A reader refuses a blob held under another
+         description (`transfer.ErrConflict`);
+      2. serving on or off with a rate cap, and the storage budget (least
+         recently used evicted, never what it published or is fetching).
 8. **Removal's runtime parts** (removal and rekey themselves are in the
    roster), in parts:
    1. following `G` (built): a running node moves to the roster's current

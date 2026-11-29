@@ -102,6 +102,15 @@ func (l *Log) Entries() []*Entry {
 	return out
 }
 
+// Entry returns a copy of entry seq if the app may see it, or nil: one at
+// a time, where Entries copies them all.
+func (l *Log) Entry(seq uint64) *Entry {
+	if seq == 0 || seq > l.top {
+		return nil
+	}
+	return l.bySeq[seq].clone()
+}
+
 // Head returns a copy of the last entry the app may see, or nil.
 func (l *Log) Head() *Entry {
 	if l.top == 0 {
