@@ -226,34 +226,43 @@ func (h *Hub) SetServing(on bool) {
 func (h *Hub) SetRate(bytesPerSecond int64) { h.rate.set(bytesPerSecond) }
 
 // limiter paces bytes to a rate: a token bucket in bytes, filled at the
-// rate up to a second's worth, that may go into debt. A send goes once the
-// bucket isn't in debt, taking all its bytes, so every send, large or
-// small, waits for the same thing and none starves; the debt is repaid at
-// the rate. Nothing is reserved ahead, so a send given up holds no one up,
-// and a rate change applies to the bucket at once.
+// rate up to a second's worth, that may go into debt, at most maxPace's
+// worth. A send goes once the bucket isn't in debt, taking all its bytes,
+// so every send, large or small, waits for the same thing and none
+// starves. Debt past maxPace's worth (a piece too big for the cap) is
+// forgiven: no send waits on another's debt more than maxPace, however
+// large the pieces or many the sessions, and what goes past the cap is at
+// most a piece every maxPace. Nothing is reserved ahead, so a send given
+// up holds no one up, and a rate change applies to the bucket at once.
 type limiter struct {
 	mu     sync.Mutex
 	rate   int64 // bytes a second; 0 is no cap
 	tokens float64
 	last   time.Time // when tokens was last filled
-	// changed is closed (and replaced) when the rate changes: waiters look
-	// again.
+	// changed is closed (and replaced) when the rate changes or bytes are
+	// given back: waiters look again.
 	changed chan struct{}
-	// forcedAt is when a send last went on maxPace, in debt: at most one
-	// does a maxPace across all sessions, so many waiting at once can't
-	// multiply what goes past the cap.
-	forcedAt time.Time
 }
+
+// maxPace bounds the debt, so the wait behind any one send: a fetcher's
+// request (15s by default, a couple queued) needn't time out on a piece
+// too big for the cap (pieces go up to 4 MiB).
+const maxPace = 5 * time.Second
 
 func (l *limiter) set(rate int64) {
 	l.mu.Lock()
 	l.fill(time.Now())
 	l.rate = rate
+	l.wake()
+	l.mu.Unlock()
+}
+
+// wake has waiters look again. mu held.
+func (l *limiter) wake() {
 	if l.changed != nil {
 		close(l.changed)
 	}
 	l.changed = make(chan struct{})
-	l.mu.Unlock()
 }
 
 // fill adds the bytes the rate gave since last. mu held.
@@ -271,26 +280,13 @@ func (l *limiter) refund(n int) {
 	if l.rate > 0 {
 		l.tokens = min(l.tokens+float64(n), float64(l.rate))
 	}
-	if l.changed != nil {
-		close(l.changed)
-	}
-	l.changed = make(chan struct{})
+	l.wake()
 	l.mu.Unlock()
 }
-
-// maxPace is how long a send waits on the rate before it may go in debt.
-// A piece too big to go within it at the cap (a 4 MiB piece under a low
-// one), or one behind such a piece's debt, goes when it's up, its bytes
-// still counted, so a fetcher's request (15s by default) needn't time out
-// on it. One such send goes a maxPace across all sessions, so the most
-// that goes past the cap is a piece every maxPace however many wait: the
-// cap holds exactly whenever it can be kept within that.
-const maxPace = 5 * time.Second
 
 // wait returns once n bytes may go (true), taking them, or gone or wake is
 // closed first (false).
 func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
-	deadline := time.Now().Add(maxPace)
 	for {
 		select { // given up already: nothing taken for a frame that won't go
 		case <-gone:
@@ -308,21 +304,15 @@ func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
 		if most := float64(l.rate); l.tokens > most {
 			l.tokens = most // a second's burst at most
 		}
-		now := time.Now()
-		forced := !now.Before(deadline) && !now.Before(l.forcedAt.Add(maxPace))
-		if l.tokens >= 0 || forced { // its turn, or waited maxPace and none forced lately
-			if forced && l.tokens < 0 {
-				l.forcedAt = now
-			}
+		if l.tokens >= 0 {
 			l.tokens -= float64(n) // into debt, if it's bigger than what's there
+			if floor := -float64(l.rate) * maxPace.Seconds(); l.tokens < floor {
+				l.tokens = floor // past maxPace's worth, forgiven
+			}
 			l.mu.Unlock()
 			return true
 		}
-		next := deadline
-		if f := l.forcedAt.Add(maxPace); f.After(next) {
-			next = f
-		}
-		need := min(time.Duration(-l.tokens/float64(l.rate)*float64(time.Second)), next.Sub(now))
+		need := time.Duration(-l.tokens / float64(l.rate) * float64(time.Second))
 		changed := l.changed
 		l.mu.Unlock()
 		t := time.NewTimer(need)

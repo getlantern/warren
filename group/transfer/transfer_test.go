@@ -2484,26 +2484,27 @@ func TestLimiterMaxPace(t *testing.T) {
 	}
 }
 
-// TestLimiterMaxPaceShared: sends waiting at once on a debt each go on
-// maxPace one at a time, a maxPace apart, not all together: many sessions
-// can't multiply what goes past the cap.
-func TestLimiterMaxPaceShared(t *testing.T) {
+// TestLimiterDebtBounded: many sends behind a piece too big for the cap
+// all go within about maxPace: its debt past that is forgiven, so no one
+// waits on it longer, however many wait.
+func TestLimiterDebtBounded(t *testing.T) {
 	never := make(chan struct{})
 	var l limiter
 	l.set(64 << 10)
-	if !l.wait(4<<20, never, never) { // a minute of debt
-		t.Fatal("the big piece wasn't allowed")
+	if !l.wait(4<<20, never, never) { // a 4 MiB piece: a minute of debt, but for the bound
+		t.Fatal("a big piece wasn't allowed")
 	}
 	start := time.Now()
-	done := make(chan time.Duration, 2)
-	for range 2 {
+	done := make(chan time.Duration, 4)
+	for range 4 {
 		go func() {
 			l.wait(1000, never, never)
 			done <- time.Since(start)
 		}()
 	}
-	first, second := <-done, <-done
-	if second-first < maxPace-time.Second {
-		t.Fatalf("two sends behind a debt went %v and %v: together, not a maxPace apart", first, second)
+	for range 4 {
+		if d := <-done; d > maxPace+time.Second {
+			t.Fatalf("a small send behind a big piece waited %v", d)
+		}
 	}
 }
