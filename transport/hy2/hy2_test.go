@@ -188,6 +188,17 @@ func TestReceiveWindowCaps(t *testing.T) {
 	}
 }
 
+// MaxStreams reaches QUIC as its incoming stream limit; unset, hysteria2's
+// own (effectively unbounded) stands.
+func TestMaxStreams(t *testing.T) {
+	if q := (&Options{}).quic(nil, true); q.MaxConcurrentStreams != 0 {
+		t.Fatalf("default stream limit %d, want hysteria2's", q.MaxConcurrentStreams)
+	}
+	if q := (&Options{MaxStreams: 8}).quic(nil, true); q.MaxConcurrentStreams != 8 {
+		t.Fatalf("stream limit %d, want 8", q.MaxConcurrentStreams)
+	}
+}
+
 type bigShaper struct{ UTP }
 
 func (bigShaper) Overhead() int { return 64 }

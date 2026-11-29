@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"io"
 	"testing"
 	"time"
 
@@ -113,13 +112,42 @@ func TestContentNeedsMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stream.Close()
-	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if _, err := io.ReadFull(stream, make([]byte, 1)); err == nil {
-		t.Fatal("a sync-key caller's content stream was served")
+	// Writing sends the stream's request (hysteria2 streams are lazy).
+	if _, err := stream.Write([]byte{0, 0, 0, 1, 9}); err != nil {
+		t.Fatal(err)
 	}
-	if n := len(b.contents); n != 0 {
+	// Refused, the callee ends the connection at once; kept, it would
+	// stay until it went idle (2×CallTimeout, 6s here).
+	start := time.Now()
+	eventually(t, "the callee kept the connection", func() bool { return b.h.serving.Load() == 0 })
+	if d := time.Since(start); d > b.cfg.CallTimeout {
+		t.Fatalf("the connection lasted %v, as if its stream were kept", d)
+	}
+	b.cmu.Lock()
+	n := len(b.contents)
+	b.cmu.Unlock()
+	if n != 0 {
 		t.Fatalf("%d members with content streams", n)
 	}
+}
+
+// TestContentFallsBackToSuperseded: a member still on the secret a rekey
+// superseded is reached for content under it, as a call reaches it.
+func TestContentFallsBackToSuperseded(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	owner := x.join(t, host(t, seed), x.owner, x.r)
+	m1 := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rekey(t, ctx, owner) // m1 hasn't heard: it listens under the old secret only
+	if m1.Group() == owner.Group() {
+		t.Fatal("the member followed the rekey (the test needs it not to)")
+	}
+	go func() { _ = owner.openContent(ctx, x.m1.Public()) }()
+	eventually(t, "no content stream to a member on the superseded secret", func() bool {
+		return contentWith(m1, x.owner.Public()) == 1
+	})
 }
 
 // TestRemovedMemberContentClosed: removing a member closes its content

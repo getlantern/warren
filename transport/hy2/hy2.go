@@ -80,6 +80,11 @@ type Options struct {
 	// Receive windows. hysteria2 defaults to 8 MiB per stream and 20 MiB
 	// per connection, too much for an iOS network extension.
 	StreamWindow, ConnWindow uint64
+	// MaxStreams caps the streams the peer may have open at once on a
+	// connection; zero leaves hysteria2's default, effectively unbounded. A
+	// stream counts from its opening, before its request is read, so this
+	// is what bounds streams a peer opens and never finishes asking on.
+	MaxStreams int
 	// SendBPS and ReceiveBPS select Brutal congestion control with these
 	// rates; zero leaves BBR, the safer choice between phones.
 	SendBPS, ReceiveBPS uint64
@@ -101,6 +106,7 @@ func (o *Options) quic(shaped net.PacketConn, df bool) qtls.QUICOptions {
 	if q.ConnectionReceiveWindow == 0 {
 		q.ConnectionReceiveWindow = 5 << 19 // 2.5 MiB
 	}
+	q.MaxConcurrentStreams = o.MaxStreams
 	if s := o.shaper(); s != nil && s.Overhead() > 0 {
 		// Start at QUIC's 1200-byte minimum, which plus the (validated)
 		// overhead fits the 1232-byte IPv6 minimum path MTU; MTU discovery

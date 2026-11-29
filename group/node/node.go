@@ -41,6 +41,13 @@ const streamName = "warren-group:1"
 // end.
 const contentStreamName = "warren-content:1"
 
+// maxStreams caps the streams a caller may have open at once on a served
+// connection: its session tries (busyTries) and content streams, with
+// room for a replaced one closing. The connection can live as long as a
+// content stream does, so without it a member could open streams it never
+// finishes asking on, each held below the stream handler.
+const maxStreams = 8
+
 // Grace is how long after a node first sees the group secret replaced (a
 // remove or rekey) it keeps listening under, and admitting members' keys
 // from, the superseded secret: a member that missed the change reaches it
@@ -845,7 +852,9 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 		returned bool
 		handlers sync.WaitGroup
 	)
-	srv, err := hy2.Serve(cctx, c, keys.CryptoSigner(signer), hy2.FromSecret(c.Secret, hy2.ObfsUTP), func(stream net.Conn, dest string) {
+	opts := hy2.FromSecret(c.Secret, hy2.ObfsUTP)
+	opts.MaxStreams = maxStreams
+	srv, err := hy2.Serve(cctx, c, keys.CryptoSigner(signer), opts, func(stream net.Conn, dest string) {
 		hmu.Lock()
 		if returned {
 			hmu.Unlock()
@@ -1140,45 +1149,48 @@ func (n *Node) openContent(ctx context.Context, member keys.PublicKey) error {
 		if err != nil {
 			return err
 		}
-		stream, closeAll, err := n.dialContent(ctx, n.cfg.Me.Rendezvous(g, p), callee)
+		stream, closeAll, connected, err := n.dialContent(ctx, n.cfg.Me.Rendezvous(g, p), callee)
 		if err == nil {
 			defer closeAll()
 			return n.content(ctx, member, stream)
 		}
 		errs = append(errs, err)
-		if !n.silent(ctx, err) {
-			return errors.Join(errs...) // it answered, or ctx ended
+		if connected || ctx.Err() != nil {
+			return errors.Join(errs...) // it answered, and the stream failed
 		}
+		// Not reached under this secret (it may not have moved to it yet,
+		// or be silent to us under it): the next.
 	}
 	return errors.Join(errs...)
 }
 
-// dialContent connects to callee as as and opens a content stream; close
-// releases the stream and its connection.
-func (n *Node) dialContent(ctx context.Context, as keys.Signer, callee keys.PublicKey) (net.Conn, func(), error) {
+// dialContent connects to callee as as and opens a content stream; release
+// releases the stream and its connection. connected reports whether the
+// callee answered, so an error is past the connection.
+func (n *Node) dialContent(ctx context.Context, as keys.Signer, callee keys.PublicKey) (stream net.Conn, release func(), connected bool, err error) {
 	cctx, cancel := context.WithTimeout(ctx, n.cfg.CallTimeout)
 	defer cancel()
 	c, err := n.h.ep.Connect(cctx, keys.CryptoSigner(as), callee)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	// The client keeps its context for its life, so ctx, not the dial's.
 	cl, err := hy2.Dial(ctx, c, c.Remote, c.PeerKey, hy2.FromSecret(c.Secret, hy2.ObfsUTP))
 	if err != nil {
 		_ = c.Close()
-		return nil, nil, err
+		return nil, nil, true, err
 	}
-	stream, err := cl.DialConn(cctx, contentStreamName)
+	stream, err = cl.DialConn(cctx, contentStreamName)
 	if err != nil {
 		_ = cl.Close()
 		_ = c.Close()
-		return nil, nil, err
+		return nil, nil, true, err
 	}
 	return stream, func() {
 		_ = stream.Close()
 		_ = cl.Close()
 		_ = c.Close()
-	}, nil
+	}, true, nil
 }
 
 // silent reports whether a failed Connect means the callee didn't answer
