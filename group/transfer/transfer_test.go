@@ -2458,4 +2458,17 @@ func TestLimiterRefund(t *testing.T) {
 	if tokens < 0 {
 		t.Fatalf("a refunded send left %v tokens", tokens)
 	}
+	// A waiter behind a send that's then refunded goes at once.
+	if !l.wait(100000, never, never) { // 100 seconds of debt
+		t.Fatal("the big send wasn't allowed")
+	}
+	freed := make(chan bool, 1)
+	go func() { freed <- l.wait(10, never, never) }()
+	time.Sleep(50 * time.Millisecond)
+	l.refund(100000)
+	select {
+	case <-freed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a refund didn't wake the send waiting behind it")
+	}
 }

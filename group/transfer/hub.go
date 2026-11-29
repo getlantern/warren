@@ -274,12 +274,17 @@ func (l *limiter) fill(now time.Time) {
 	l.last = now
 }
 
-// refund gives back n bytes a send took but didn't send.
+// refund gives back n bytes a send took but didn't send, and wakes the
+// waiters to look again: their wait was for those bytes too.
 func (l *limiter) refund(n int) {
 	l.mu.Lock()
 	if l.rate > 0 {
 		l.tokens = min(l.tokens+float64(n), float64(l.rate))
 	}
+	if l.changed != nil {
+		close(l.changed)
+	}
+	l.changed = make(chan struct{})
 	l.mu.Unlock()
 }
 
