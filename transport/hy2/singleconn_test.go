@@ -18,7 +18,8 @@ func longHeader(v uint32, typ byte, dcid, scid string) []byte {
 
 // TestSingleConnFilter: the first client Initial fixes the connection;
 // later Initials pass only with its IDs (its first destination ID, or an ID
-// the server sent), and nothing else is filtered.
+// the server sent), and none once the server has sent 1-RTT. Nothing else
+// is filtered.
 func TestSingleConnFilter(t *testing.T) {
 	c := newSingleConn(discard{})
 	if !c.allow(longHeader(quicV1, 0, "first", "client")) {
@@ -46,6 +47,19 @@ func TestSingleConnFilter(t *testing.T) {
 	}
 	if !c.allow(longHeader(0, 0, "vn", "x")) {
 		t.Fatal("a version negotiation packet was dropped")
+	}
+	// The server's first 1-RTT packet: its handshake is done, and the
+	// client has no use for Initials. Even the first connection's original
+	// ID (which quic-go retires, and could be reused) no longer passes.
+	_, _ = c.WriteTo([]byte{0x40, 's', 'e', 'r', 'v', 'e', 'r', 1, 2, 3}, nil)
+	if c.allow(longHeader(quicV1, 0, "first", "fresh")) {
+		t.Fatal("an Initial reusing the first connection's ID passed after the handshake")
+	}
+	if c.allow(longHeader(quicV1, 0, "server", "client")) {
+		t.Fatal("an Initial passed after the handshake")
+	}
+	if !c.allow([]byte{0x40, 1, 2, 3, 4, 5, 6}) || !c.allow(longHeader(quicV1, 2, "server", "client")) {
+		t.Fatal("other packets were dropped after the handshake")
 	}
 }
 

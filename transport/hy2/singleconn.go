@@ -12,18 +12,28 @@ const (
 	quicV2 = 0x6b3343cf
 )
 
-// singleConn passes quic-go only the first QUIC connection on a socket.
-// The first client Initial fixes it; later Initials pass only when they
-// name one of its connection IDs (the client's first destination ID, or a
-// source ID the server gave in its own long-header packets), so no second
-// connection can be started on the socket. It reads plaintext QUIC, so it
-// sits beneath any shaper and can't be used with Salamander, which
-// hysteria2 applies itself above it.
+// singleConn passes quic-go only the first QUIC connection on a socket,
+// by filtering client Initials, the only packets that start one:
+//   - Before the server's handshake completes, the first Initial fixes the
+//     connection, and later ones pass only when they name its IDs (the
+//     client's first destination ID, or a source ID the server gave in its
+//     own long-header packets): retransmits, not new connections.
+//   - From the server's first short-header (1-RTT) packet on, its handshake
+//     is complete, so the client has sent its Handshake Finished and
+//     discarded its Initial keys (RFC 9001, 4.9.1): any Initial then could
+//     only start another connection, and none pass. This keys off what the
+//     server sends, which a client can't steer, and comes before quic-go
+//     retires the client's first destination ID (three PTOs after the
+//     handshake), which could otherwise be reused to start one.
+//
+// It reads plaintext QUIC, so it sits beneath any shaper and can't be used
+// with Salamander, which hysteria2 applies itself above it.
 type singleConn struct {
 	net.PacketConn
-	mu    sync.Mutex
-	ids   map[string]bool // the connection's IDs
-	first bool            // a client Initial has been seen
+	mu     sync.Mutex
+	ids    map[string]bool // the connection's IDs
+	first  bool            // a client Initial has been seen
+	closed bool            // the server has sent 1-RTT: no Initial passes
 }
 
 func newSingleConn(pc net.PacketConn) *singleConn {
@@ -40,9 +50,13 @@ func (c *singleConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (c *singleConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if _, scid, ok := longHeaderIDs(p); ok {
+	if len(p) > 0 {
 		c.mu.Lock()
-		c.ids[string(scid)] = true
+		if p[0]&0x80 == 0 { // a short header: the server's handshake is done
+			c.closed = true
+		} else if _, scid, ok := longHeaderIDs(p); ok {
+			c.ids[string(scid)] = true
+		}
 		c.mu.Unlock()
 	}
 	return c.PacketConn.WriteTo(p, addr)
@@ -57,6 +71,9 @@ func (c *singleConn) allow(b []byte) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
 	if !c.first {
 		c.first = true
 		c.ids[string(dcid)] = true
