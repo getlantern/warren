@@ -89,6 +89,7 @@ func (n *Node) mirror() {
 				}
 				err := n.mirrorFetch(b)
 				unclaim()
+				n.evictSoon() // the fetch's own pass ran while the claim still pinned b
 				st.ended = content.Blob{}
 				if errors.Is(err, errTurn) {
 					st.ended = b // another blob first, if any: by any peer listing it, it'd take every turn
