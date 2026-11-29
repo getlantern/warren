@@ -219,18 +219,24 @@ func (h *Hub) SetServing(on bool) {
 // zero is no cap.
 func (h *Hub) SetRate(bytesPerSecond int64) { h.rate.set(bytesPerSecond) }
 
-// limiter paces bytes to a rate, allowing a burst of a second's worth.
+// limiter paces bytes to a rate: a token bucket in bytes, filled at the
+// rate up to a second's worth (or one frame, if larger). A send takes its
+// bytes once they're there; nothing is reserved ahead, so a send given up
+// holds no one up, and a rate change applies to what's in the bucket at
+// once.
 type limiter struct {
-	mu   sync.Mutex
-	rate int64     // bytes a second; 0 is no cap
-	at   time.Time // when the bytes given so far are done
-	// changed is closed (and replaced) when the rate changes: waits
-	// recompute at the new one.
+	mu     sync.Mutex
+	rate   int64 // bytes a second; 0 is no cap
+	tokens float64
+	last   time.Time // when tokens was last filled
+	// changed is closed (and replaced) when the rate changes: waiters look
+	// again.
 	changed chan struct{}
 }
 
 func (l *limiter) set(rate int64) {
 	l.mu.Lock()
+	l.fill(time.Now())
 	l.rate = rate
 	if l.changed != nil {
 		close(l.changed)
@@ -239,11 +245,16 @@ func (l *limiter) set(rate int64) {
 	l.mu.Unlock()
 }
 
-// wait returns once n bytes may go (true), or gone or wake is closed
-// first (false), when the time reserved is given back: bytes not sent
-// don't hold others up. It's the generic cell rate algorithm: at is when
-// the bytes given so far are done at the rate; a send may run up to a
-// second ahead of it.
+// fill adds the bytes the rate gave since last. mu held.
+func (l *limiter) fill(now time.Time) {
+	if !l.last.IsZero() && l.rate > 0 {
+		l.tokens += now.Sub(l.last).Seconds() * float64(l.rate)
+	}
+	l.last = now
+}
+
+// wait returns once n bytes may go (true), taking them, or gone or wake is
+// closed first (false).
 func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
 	for {
 		l.mu.Lock()
@@ -251,39 +262,30 @@ func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
 			l.mu.Unlock()
 			return true
 		}
-		now := time.Now()
-		if l.at.Before(now) {
-			l.at = now // idle time isn't saved up past now
+		l.fill(time.Now())
+		if most := max(float64(l.rate), float64(n)); l.tokens > most {
+			l.tokens = most // a second's burst (or one frame) at most
 		}
-		until := l.at.Add(-time.Second)
-		cost := time.Duration(float64(n) / float64(l.rate) * float64(time.Second))
-		l.at = l.at.Add(cost)
+		if l.tokens >= float64(n) {
+			l.tokens -= float64(n)
+			l.mu.Unlock()
+			return true
+		}
+		need := time.Duration((float64(n) - l.tokens) / float64(l.rate) * float64(time.Second))
 		changed := l.changed
 		l.mu.Unlock()
-		d := time.Until(until)
-		if d <= 0 {
-			return true
-		}
-		t := time.NewTimer(d)
-		ok, again := false, false
+		t := time.NewTimer(need)
 		select {
 		case <-t.C:
-			ok = true
 		case <-changed:
-			again = true // the rate changed: recomputed at the new one
 		case <-gone:
+			t.Stop()
+			return false
 		case <-wake:
-		}
-		t.Stop()
-		if ok {
-			return true
-		}
-		l.mu.Lock()
-		l.at = l.at.Add(-cost)
-		l.mu.Unlock()
-		if !again {
+			t.Stop()
 			return false
 		}
+		t.Stop()
 	}
 }
 
@@ -964,11 +966,12 @@ func (s *session) serve() {
 		s.queue = s.queue[1:]
 		delete(s.queued, r.req)
 		s.cmu.Unlock()
+		wake := *s.h.offWake.Load() // before answer: serving turned off during it wakes the wait
 		if data, proof, ok := s.h.answer(s, r); ok {
 			frame := encodePiece(r.req, r.id, r.i, proof, data)
 			// Paced in this goroutine, never the reader; serving turned off
 			// meanwhile, the piece is refused rather than sent.
-			if !s.h.rate.wait(len(frame), s.gone, *s.h.offWake.Load()) || s.h.off.Load() {
+			if !s.h.rate.wait(len(frame), s.gone, wake) || s.h.off.Load() {
 				select {
 				case <-s.gone:
 					return

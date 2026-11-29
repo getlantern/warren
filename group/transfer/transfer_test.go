@@ -2298,44 +2298,61 @@ func TestRateCap(t *testing.T) {
 	}
 }
 
-// TestLimiterRefundsAndWakes: a wait cut short gives its time back, and a
-// rate change releases waiters to recompute (lifting the cap, at once).
-func TestLimiterRefundsAndWakes(t *testing.T) {
+// TestLimiter: sends are paced to the rate after a second's burst; one
+// given up holds no one up; a rate change applies at once, up or off.
+func TestLimiter(t *testing.T) {
+	never := make(chan struct{})
 	var l limiter
 	l.set(1000) // 1000 bytes a second
-	never := make(chan struct{})
-	if !l.wait(2000, never, never) { // within the second's burst; two seconds reserved
+	if !l.wait(1000, never, never) { // the burst
 		t.Fatal("the burst wasn't allowed")
 	}
+	start := time.Now()
+	if !l.wait(500, never, never) {
+		t.Fatal("a paced send failed")
+	}
+	if d := time.Since(start); d < 400*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("500 bytes past the burst at 1000/s took %v", d)
+	}
+	// A big send given up doesn't hold a small one behind it.
 	gone := make(chan struct{})
-	done := make(chan bool, 1)
-	go func() { done <- l.wait(5000, gone, never) }() // five seconds out
-	time.Sleep(50 * time.Millisecond)
-	close(gone)
-	if <-done {
-		t.Fatal("a wait whose session went reported sent")
-	}
-	l.mu.Lock()
-	ahead := time.Until(l.at)
-	l.mu.Unlock()
-	if ahead > 2500*time.Millisecond { // the two seconds before it, not its five
-		t.Fatalf("the cut-short wait kept its time reserved: %v ahead", ahead)
-	}
-	// A wait's delay is what was reserved before it: one reserving 100
-	// seconds, then one behind it, which only lifting the cap frees.
-	go l.wait(100000, never, never)
+	big := make(chan bool, 1)
+	go func() { big <- l.wait(100000, gone, never) }()
 	time.Sleep(20 * time.Millisecond)
-	released := make(chan bool, 1)
-	go func() { released <- l.wait(1000, never, never) }()
+	close(gone)
+	if <-big {
+		t.Fatal("a send whose session went reported sent")
+	}
+	start = time.Now()
+	if !l.wait(200, never, never) {
+		t.Fatal("a small send failed")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("a small send behind one given up took %v", d)
+	}
+	// Raised, the rate applies to a waiter at once.
+	raised := make(chan bool, 1)
+	go func() { raised <- l.wait(256<<10, never, never) }() // 256 KiB: minutes at 1000/s
 	time.Sleep(50 * time.Millisecond)
-	l.set(0) // no cap
+	l.set(1 << 20)
 	select {
-	case ok := <-released:
+	case ok := <-raised:
 		if !ok {
-			t.Fatal("a wait released by lifting the cap reported not sent")
+			t.Fatal("a waiter freed by a raised rate reported not sent")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("lifting the cap didn't release a waiter")
+		t.Fatal("raising the rate didn't free a waiter")
+	}
+	// Lifted, at once too.
+	l.set(1)
+	lifted := make(chan bool, 1)
+	go func() { lifted <- l.wait(1<<20, never, never) }()
+	time.Sleep(50 * time.Millisecond)
+	l.set(0)
+	select {
+	case <-lifted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lifting the cap didn't free a waiter")
 	}
 }
 
