@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/getlantern/warren/group/content"
@@ -28,9 +29,10 @@ const (
 	// listed but served by no one, or falsely described, holds the others
 	// up no longer.
 	mirrorStall = 30 * time.Second
-	// mirrorMinRate is the slowest a piece may arrive without the fetch
-	// counting as stalled, in bytes a second: a large piece on a slow link
-	// isn't given up on.
+	// mirrorMinRate is the slowest a piece may arrive without the mirror's
+	// watchdog counting the fetch as stalled, in bytes a second, so the
+	// watchdog isn't what gives up on a large piece on a slow link. (The
+	// swarm's request timeout still applies, as to every fetch.)
 	mirrorMinRate = 32 << 10
 	// mirrorTurn bounds one turn's fetch (at least twice its stall): a
 	// blob trickled out slowly is left for the next peer's turn, and
@@ -79,7 +81,12 @@ func (n *Node) mirror() {
 				if !ok {
 					break
 				}
+				unclaim, ok := n.mirrorClaim(b)
+				if !ok {
+					continue // evicted since it was picked, with no room: the next pick sees that
+				}
 				err := n.mirrorFetch(b)
+				unclaim()
 				if err != nil && !errors.Is(err, errTurn) && !errors.Is(err, errNotMirror) && n.life.Err() == nil {
 					remember(st.failed, b, time.Now(), mirrorSkip, maxFailed) // a turn ended while it progressed isn't a failure
 				}
@@ -137,13 +144,7 @@ func (n *Node) mirrorNext(st *mirroring, now time.Time) (content.Blob, bool) {
 			if !freeKnown {
 				free, freeKnown = n.cfg.Budget-n.storedBytes(), true
 			}
-			missing := int64(stored)
-			if held, ok := n.cfg.Store.Info(b.ID); ok && held == b {
-				for _, i := range n.cfg.Store.Pieces(b.ID) {
-					missing -= int64(content.PieceLen(b.Size, b.PieceSize, i))
-				}
-			}
-			if missing > free {
+			if n.missing(b, stored) > free {
 				continue // fetching it back would only evict another
 			}
 		}
@@ -168,6 +169,48 @@ func (n *Node) mirrorNext(st *mirroring, now time.Time) (content.Blob, bool) {
 	}
 	st.last = next
 	return slices.MinFunc(byPeer[next], func(a, b content.Blob) int { return cmp.Compare(a.Size, b.Size) }), true
+}
+
+// missing is what's left to store of b, stored bytes in all, given the
+// pieces held.
+func (n *Node) missing(b content.Blob, stored uint64) int64 {
+	left := int64(stored)
+	if held, ok := n.cfg.Store.Info(b.ID); ok && held == b {
+		for _, i := range n.cfg.Store.Pieces(b.ID) {
+			left -= int64(content.PieceLen(b.Size, b.PieceSize, i))
+		}
+	}
+	return left
+}
+
+// mirrorClaim pins b for a mirror's fetch, unless it has been evicted
+// (since it was picked, perhaps) and what's free of the budget can't hold
+// what's missing of it. Checked and pinned under usage.mu, which eviction
+// deletes under, so no eviction comes between the check and the pin.
+func (n *Node) mirrorClaim(b content.Blob) (func(), bool) {
+	u := &n.usage
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if _, evicted := u.evicted[b.ID]; evicted && n.cfg.Budget > 0 {
+		stored, err := content.StoredLen(b.Size, b.PieceSize)
+		if err != nil || n.missing(b, stored) > n.cfg.Budget-n.storedBytes() {
+			return nil, false
+		}
+	}
+	if u.active == nil {
+		u.active = map[content.ID]int{}
+	}
+	u.active[b.ID]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u.mu.Lock()
+			if u.active[b.ID]--; u.active[b.ID] <= 0 {
+				delete(u.active, b.ID)
+			}
+			u.mu.Unlock()
+		})
+	}, true
 }
 
 // whole reports whether the store holds every piece of b: a partial one

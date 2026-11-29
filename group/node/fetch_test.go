@@ -875,7 +875,12 @@ func TestMirrorBudget(t *testing.T) {
 		defer m.usage.mu.Unlock()
 		return len(m.usage.evicted) > 0
 	})
-	time.Sleep(2 * time.Second) // rounds enough to fetch the evicted one back, if it would
+	time.Sleep(time.Second)      // the eviction pass settles
+	progress := m.hub.Progress() // pieces stored: a fetch back would add some, whatever state it leaves
+	time.Sleep(2 * time.Second)  // rounds enough to fetch the evicted one back, if it would
+	if got := m.hub.Progress(); got != progress {
+		t.Fatalf("the mirror stored %d pieces after settling: it fetched an evicted blob back", got-progress)
+	}
 	m.usage.mu.Lock()
 	evictions := len(m.usage.evicted)
 	m.usage.mu.Unlock()
@@ -1223,5 +1228,34 @@ func TestMirrorFetchEndsOnFailedRefresh(t *testing.T) {
 			t.Fatal("a fetch outlived a failed refresh")
 		case <-time.After(50 * time.Millisecond):
 		}
+	}
+}
+
+// TestMirrorClaim: a mirror's claim on a blob refuses one evicted that
+// what's free of the budget can't hold, and pins one it can.
+func TestMirrorClaim(t *testing.T) {
+	store := content.NewMemStore()
+	const ps = content.MinPieceSize
+	held := content.Blob{ID: content.ID{1}, Size: ps, PieceSize: ps}
+	if err := store.Put(held, 0, make([]byte, ps), nil); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{cfg: Config{Store: store, Budget: 2*ps + 32}}
+	b := content.Blob{ID: content.ID{2}, Size: 2 * ps, PieceSize: ps}
+	n.usage.evicted = map[content.ID]time.Time{b.ID: time.Now()}
+	if _, ok := n.mirrorClaim(b); ok {
+		t.Fatal("claimed an evicted blob with no room for it")
+	}
+	n.cfg.Budget = 4*ps + 64
+	unclaim, ok := n.mirrorClaim(b)
+	if !ok {
+		t.Fatal("refused an evicted blob with room for it")
+	}
+	if n.usage.active[b.ID] != 1 {
+		t.Fatal("a claim didn't pin the blob")
+	}
+	unclaim()
+	if n.usage.active[b.ID] != 0 {
+		t.Fatal("an unclaim left the blob pinned")
 	}
 }
