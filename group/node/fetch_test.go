@@ -1036,7 +1036,8 @@ func TestMirrorFetchStalls(t *testing.T) {
 }
 
 // TestIsMirrorKeepsRoleOnFailedRefresh: a refresh that failed leaves the
-// role as last read, for mirrorGrace; a role read since is what's kept.
+// role as last read, for mirrorGrace from the first failure seen (however
+// long since the role was read); a role read since is what's kept.
 func TestIsMirrorKeepsRoleOnFailedRefresh(t *testing.T) {
 	n := &Node{cfg: Config{Me: me(6)}}
 	now := time.Now()
@@ -1047,10 +1048,14 @@ func TestIsMirrorKeepsRoleOnFailedRefresh(t *testing.T) {
 		t.Fatal("a mirror not read as one")
 	}
 	n.roles.Store(failed)
-	if !n.isMirror(st, now.Add(time.Second)) {
-		t.Fatal("a failed refresh dropped the role")
+	seen := now.Add(2 * mirrorGrace) // first seen long after the read: a long turn
+	if !n.isMirror(st, seen) {
+		t.Fatal("a failed refresh first seen after a long turn dropped the role")
 	}
-	if n.isMirror(st, now.Add(mirrorGrace)) {
+	if !n.isMirror(st, seen.Add(mirrorGrace-time.Second)) {
+		t.Fatal("refreshes failing within the grace dropped the role")
+	}
+	if n.isMirror(st, seen.Add(mirrorGrace)) {
 		t.Fatal("refreshes failing past the grace kept the role")
 	}
 	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Member}})
@@ -1110,34 +1115,47 @@ func TestFetchedBackForgetsEviction(t *testing.T) {
 }
 
 // TestRemember: past its bound, what's expired goes first, then the
-// oldest eighth; what was recorded last stays.
+// oldest down to the bound less a 64th, exactly, ties or not; what was
+// recorded last stays.
 func TestRemember(t *testing.T) {
 	now := time.Now()
-	fill := func() map[int]time.Time {
+	keep := maxFailed - maxFailed/64
+	fill := func(same bool) map[int]time.Time {
 		m := map[int]time.Time{}
 		for k := range maxFailed {
-			m[k] = now.Add(time.Duration(k) * time.Millisecond)
+			if same {
+				m[k] = now
+			} else {
+				m[k] = now.Add(time.Duration(k) * time.Millisecond)
+			}
 		}
 		return m
 	}
-	m := fill()
+	m := fill(false)
 	remember(m, -1, now.Add(time.Hour), 0, maxFailed)
-	eighth := maxFailed / 8
-	_, lastGone := m[eighth-1]
-	_, nextKept := m[eighth]
+	cut := maxFailed - keep
+	_, lastGone := m[cut-1]
+	_, nextKept := m[cut]
 	_, added := m[-1]
-	if lastGone || !nextKept || !added || len(m) != maxFailed-eighth+1 {
-		t.Fatalf("past the bound: oldest eighth gone %v, next kept %v, added %v, len %d", !lastGone, nextKept, added, len(m))
+	if lastGone || !nextKept || !added || len(m) != keep+1 {
+		t.Fatalf("past the bound: oldest gone %v, next kept %v, added %v, len %d", !lastGone, nextKept, added, len(m))
 	}
-	m = fill()
+	m = fill(true)
+	remember(m, -1, now.Add(time.Hour), 0, maxFailed)
+	if len(m) != keep+1 {
+		t.Fatalf("with every time the same, %d kept, want %d", len(m), keep+1)
+	}
+	m = fill(false)
 	m[2], m[3] = now.Add(-mirrorSkip), now.Add(-mirrorSkip)
-	delete(m, 4)
-	m[-9] = now // at the bound
 	remember(m, -2, now.Add(time.Second), mirrorSkip, maxFailed)
-	_, kept1 := m[1]
 	_, kept2 := m[2]
-	if !kept1 || kept2 || len(m) != maxFailed-1 {
-		t.Fatalf("expired entries didn't go first: kept1 %v kept2 %v len %d", kept1, kept2, len(m))
+	if kept2 || len(m) != keep+1 {
+		t.Fatalf("expired entries kept %v, len %d", kept2, len(m))
+	}
+	// Below the bound, nothing is scanned or dropped.
+	remember(m, -3, now.Add(time.Second), mirrorSkip, maxFailed)
+	if len(m) != keep+2 {
+		t.Fatalf("below the bound, len %d, want %d", len(m), keep+2)
 	}
 }
 

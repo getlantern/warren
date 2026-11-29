@@ -41,9 +41,10 @@ const (
 )
 
 // remember records k at now in m, which holds at most bound: past that,
-// those older than expire (if it's set) go, then the oldest eighth, in one
-// pass (so a full map isn't scanned on every call), and what was recorded
-// last is kept longest.
+// those older than expire (if it's set) go, and then, if it's still near
+// the bound, the oldest down to bound less a 64th, so a full map is
+// scanned once in that many calls, not on each, and only a 64th is
+// forgotten at once. What was recorded last is kept longest.
 func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.Duration, bound int) {
 	if _, ok := m[k]; !ok && len(m) >= bound {
 		if expire > 0 {
@@ -53,17 +54,18 @@ func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.D
 				}
 			}
 		}
-		if len(m) >= bound {
-			times := make([]time.Time, 0, len(m))
-			for _, at := range m {
-				times = append(times, at)
+		if keep := bound - max(bound/64, 1); len(m) > keep {
+			type entry struct {
+				k  K
+				at time.Time
 			}
-			slices.SortFunc(times, time.Time.Compare)
-			cut := times[max(len(m)/8, 1)-1]
+			all := make([]entry, 0, len(m))
 			for j, at := range m {
-				if !at.After(cut) {
-					delete(m, j)
-				}
+				all = append(all, entry{j, at})
+			}
+			slices.SortFunc(all, func(a, b entry) int { return a.at.Compare(b.at) })
+			for _, e := range all[:len(all)-keep] {
+				delete(m, e.k)
 			}
 		}
 	}

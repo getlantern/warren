@@ -32,10 +32,11 @@ const (
 	// counting as stalled, in bytes a second: a large piece on a slow link
 	// isn't given up on.
 	mirrorMinRate = 32 << 10
-	// mirrorGrace is how long a mirror keeps the role as last read while
-	// refreshes fail: a passing failure doesn't drop its streams, one that
-	// lasts stops it.
-	mirrorGrace = time.Minute
+	// mirrorGrace is how long, from the first it sees, a mirror keeps the
+	// role as last read while refreshes fail: past a refresh's cadence
+	// (Tick's, every few minutes), so a passing failure doesn't drop its
+	// streams, while one that lasts stops it.
+	mirrorGrace = 10 * time.Minute
 	// mirrorTurn bounds one turn's fetch (at least twice its stall): a
 	// blob trickled out slowly is left for the next peer's turn, and
 	// resumed from what's held on its own peer's next.
@@ -50,10 +51,10 @@ var (
 
 // mirroring is a mirror's state between fetches.
 type mirroring struct {
-	failed map[content.Blob]time.Time // fetches given up, by description
-	last   keys.PublicKey             // the peer whose listing was fetched last
-	role   bool                       // a mirror, as last read
-	read   time.Time                  // when the role was last read
+	failed  map[content.Blob]time.Time // fetches given up, by description
+	last    keys.PublicKey             // the peer whose listing was fetched last
+	role    bool                       // a mirror, as last read
+	failing time.Time                  // when refreshes began failing, if they are
 }
 
 // mirror runs while the node lives: whenever its member is a mirror, it
@@ -104,13 +105,16 @@ func (n *Node) mirror() {
 
 // isMirror reports whether this node's member is a mirror, as of the last
 // refresh, recording it in st; if that failed, it's the role st last
-// read, for mirrorGrace.
+// read, for mirrorGrace from the first failure seen.
 func (n *Node) isMirror(st *mirroring, now time.Time) bool {
 	roles, err := n.view()
 	if err != nil {
-		return st.role && now.Sub(st.read) < mirrorGrace
+		if st.failing.IsZero() {
+			st.failing = now
+		}
+		return st.role && now.Sub(st.failing) < mirrorGrace
 	}
-	st.role, st.read = roles[n.cfg.Me.Public()] == roster.Mirror, now
+	st.role, st.failing = roles[n.cfg.Me.Public()] == roster.Mirror, time.Time{}
 	return st.role
 }
 
