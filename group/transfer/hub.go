@@ -719,6 +719,12 @@ func (s *session) handle(kind byte, body []byte) error {
 		bf, err := swarm.DecodeBitfield(rest, ft.f.Have().Len())
 		if err != nil {
 			h.mu.Unlock()
+			if !had {
+				// Unlisted (asked past its inventory's cap, or a withdrawal
+				// sent to all): a wrong length is a description other than
+				// the one fetched, not a bad frame.
+				return nil
+			}
 			return ErrFrame
 		}
 		if ft.f.Unchanged(s.peer, bf) { // a repeat buys no whole-blob work under mu

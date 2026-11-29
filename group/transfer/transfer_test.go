@@ -2752,3 +2752,61 @@ func TestWithdrawalOfAnotherDescription(t *testing.T) {
 		t.Fatal("the session's inventory was lost")
 	}
 }
+
+// TestUnlistedBitfieldOfAnotherDescription: from a peer at the inventory
+// cap that didn't list the blob, a bitfield of another length (its own
+// description) is ignored, not taken for a bad frame; from one that listed
+// the blob as fetched, it ends the session.
+func TestUnlistedBitfieldOfAnotherDescription(t *testing.T) {
+	for _, listed := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		me := hub(content.NewMemStore(), Config{})
+		ca, cb := net.Pipe()
+		served := make(chan error, 1)
+		go func() { served <- me.Serve(ctx, peer(5), ca) }()
+		go func() {
+			for {
+				if _, _, err := readFrame(cb); err != nil {
+					return
+				}
+			}
+		}()
+		b := content.Blob{ID: content.ID{7}, Size: 9 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+		for ready := false; !ready; {
+			me.mu.Lock()
+			if sess := me.peers[peer(5)]; sess != nil {
+				for k := range maxInventory {
+					var id content.ID
+					binary.BigEndian.PutUint32(id[:], uint32(k)+1)
+					sess.inventory[id] = content.Blob{ID: id, Size: 1, PieceSize: content.MinPieceSize}
+				}
+				if listed {
+					delete(sess.inventory, content.ID{0, 0, 0, 1})
+					sess.inventory[b.ID] = b
+				}
+				ready = true
+			}
+			me.mu.Unlock()
+		}
+		go func() { _ = me.Fetch(ctx, b) }()
+		for fetching := false; !fetching; {
+			me.mu.Lock()
+			fetching = me.fetch[b.ID] != nil
+			me.mu.Unlock()
+		}
+		if err := writeFrame(cb, kindBitfield, append(b.ID[:], swarm.NewBitfield(1).Encode()...)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-served:
+			if !listed {
+				t.Fatalf("an unlisted peer's bitfield of another description ended the session: %v", err)
+			}
+		case <-time.After(time.Second):
+			if listed {
+				t.Fatal("a listed peer's malformed bitfield didn't end the session")
+			}
+		}
+		cancel()
+	}
+}
