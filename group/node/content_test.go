@@ -388,3 +388,22 @@ func TestReplacementWaitsThroughCancel(t *testing.T) {
 		t.Fatalf("the cancelled replacement: %v", err)
 	}
 }
+
+// TestContentOpenOnce: openContent with a stream kept with the member
+// already doesn't dial another.
+func TestContentOpenOnce(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	go func() { _ = a.openContent(ctx, x.m2.Public()) }()
+	eventually(t, "the content stream never opened", func() bool { return contentWith(a, x.m2.Public()) == 1 })
+	if err := a.openContent(ctx, x.m2.Public()); !errors.Is(err, errContentOpen) {
+		t.Fatalf("a second openContent with a stream kept: %v", err)
+	}
+	if n := b.h.serving.Load(); n != 1 {
+		t.Fatalf("the member serves %d connections from us", n)
+	}
+}

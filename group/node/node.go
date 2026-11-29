@@ -54,6 +54,10 @@ const maxStreams = 8
 // outranks this one (Node.addContent).
 var errContentRefused = errors.New("node: content stream refused")
 
+// errContentOpen means openContent found a content stream with the member
+// kept already.
+var errContentOpen = errors.New("node: a content stream with the member is open")
+
 // Grace is how long after a node first sees the group secret replaced (a
 // remove or rekey) it keeps listening under, and admitting members' keys
 // from, the superseded secret: a member that missed the change reaches it
@@ -942,7 +946,10 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 			if contents--; contents == 0 {
 				if ending {
 					finish()
-				} else { // the connection may yet carry a try, or go idle
+				} else {
+					// Not torn down at once: the stream's close must reach the
+					// peer first, which tearing the connection down would
+					// lose. It goes idle.
 					lastStream.Store(time.Now().UnixNano())
 					idle.Reset(idleFor)
 				}
@@ -1197,6 +1204,12 @@ func (n *Node) openContent(ctx context.Context, member keys.PublicKey) error {
 		return err
 	} else if roles[member] == roster.None || member == n.cfg.Me.Public() {
 		return ErrNotMember
+	}
+	n.cmu.Lock()
+	open := n.contents[member] != nil
+	n.cmu.Unlock()
+	if open {
+		return errContentOpen // a new connection would spend the member's budget for callers, to be outranked or to outrank this
 	}
 	now := n.now()
 	p := keys.PeriodOf(now)

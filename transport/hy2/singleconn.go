@@ -39,8 +39,9 @@ const (
 //
 // Datagrams are walked packet by packet as quic-go splits coalesced ones,
 // by their Length fields, so a Handshake packet behind an Initial is seen.
-// It reads plaintext QUIC, so it sits beneath any shaper and can't be used
-// with Salamander, which hysteria2 applies itself above it.
+// It reads plaintext QUIC, so it sits between any shaper and quic-go (over
+// the socket the shaper unwraps), and can't be used with Salamander, which
+// hysteria2 applies itself, above it.
 type singleConn struct {
 	net.PacketConn
 	mu     sync.Mutex
