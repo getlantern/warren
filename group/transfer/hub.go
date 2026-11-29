@@ -590,6 +590,16 @@ func (s *session) piece(p piece) error {
 	stored := false // newly held: only then does it go out as a Have
 	if ok {
 		h.put.Lock()
+		// A fetch registered since with another description isn't this
+		// reply's: it's neither stored nor counted. (Registering needs the
+		// put lock, so none can be registered from here until it's stored.)
+		h.mu.Lock()
+		other := h.fetch[p.id]
+		h.mu.Unlock()
+		if other != nil && other.blob != b {
+			h.put.Unlock()
+			return nil
+		}
 		// Stored unless these very bytes already are, intact: a replay is a
 		// no-op, but a verified piece replaces bad bytes, or good bytes
 		// held with a bad proof.
@@ -633,7 +643,7 @@ func (s *session) piece(p piece) error {
 	// session brought it, and only the fetch we asked for strikes a
 	// failure.
 	cur := h.fetch[p.id]
-	if cur == nil || (cur != ft && !ok) {
+	if cur == nil || (cur != ft && (!ok || cur.blob != b)) {
 		h.send(msgs) // under mu: frames go in the order of the changes they carry
 		h.mu.Unlock()
 		return nil
