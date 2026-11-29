@@ -1204,14 +1204,24 @@ func TestMirrorFetchEndsOnFailedRefresh(t *testing.T) {
 	go func() {
 		done <- m.mirrorFetch(content.Blob{ID: content.ID{2}, Size: 10, PieceSize: content.MinPieceSize})
 	}()
-	time.Sleep(200 * time.Millisecond)
-	m.roles.Store(&rolesView{err: errors.New("refresh failed")})
-	select {
-	case err := <-done:
-		if !errors.Is(err, errNotMirror) {
-			t.Fatalf("a fetch through a failed refresh ended with %v", err)
+	eventually(t, "the fetch never started", func() bool {
+		m.fetcher.mu.Lock()
+		defer m.fetcher.mu.Unlock()
+		return m.fetcher.running > 0
+	})
+	failed := &rolesView{err: errors.New("refresh failed")}
+	deadline := time.After(10 * time.Second)
+	for {
+		m.roles.Store(failed) // again each time: a real refresh may restore the role meanwhile
+		select {
+		case err := <-done:
+			if !errors.Is(err, errNotMirror) {
+				t.Fatalf("a fetch through a failed refresh ended with %v", err)
+			}
+			return
+		case <-deadline:
+			t.Fatal("a fetch outlived a failed refresh")
+		case <-time.After(50 * time.Millisecond):
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("a fetch outlived a failed refresh")
 	}
 }
