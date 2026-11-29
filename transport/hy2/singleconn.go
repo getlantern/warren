@@ -25,9 +25,11 @@ const (
 // by filtering client Initials, the only packets that start one:
 //   - The first Initial fixes the connection. Until the handshake ends,
 //     later ones pass only when they name its IDs (the client's first
-//     destination ID, or a source ID the server gave in its own
-//     long-header packets): retransmits, not new connections.
-//   - Once a Handshake packet to one of its IDs arrives, none pass: a
+//     destination ID, or a source ID the server gave in its own Initial,
+//     Handshake or Retry packets, which it sends only in answer to
+//     Initials that passed): retransmits, not new connections. A Version
+//     Negotiation reply echoes the sender's ID, so it teaches nothing.
+//   - Once a Handshake packet to a server-given ID arrives, none pass: a
 //     client discards its Initial keys when it first sends a Handshake
 //     packet (RFC 9001, 4.9.1), so any Initial after could only start
 //     another connection. The client must send one to finish its
@@ -42,13 +44,14 @@ const (
 type singleConn struct {
 	net.PacketConn
 	mu     sync.Mutex
-	ids    map[string]bool // the connection's IDs
+	ids    map[string]bool // the connection's IDs: the first Initial's, and the server's
+	server map[string]bool // the IDs the server gave
 	first  bool            // a client Initial has been seen
 	closed bool            // the client has sent a Handshake packet: no Initial passes
 }
 
 func newSingleConn(pc net.PacketConn) *singleConn {
-	return &singleConn{PacketConn: pc, ids: map[string]bool{}}
+	return &singleConn{PacketConn: pc, ids: map[string]bool{}, server: map[string]bool{}}
 }
 
 func (c *singleConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -62,7 +65,12 @@ func (c *singleConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 func (c *singleConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	c.mu.Lock()
-	walk(p, func(_ int, _, scid []byte) { c.ids[string(scid)] = true })
+	walk(p, func(kind int, _, scid []byte) {
+		if kind == pktInitial || kind == pktHandshake || kind == pktRetry {
+			c.ids[string(scid)] = true
+			c.server[string(scid)] = true
+		}
+	})
 	c.mu.Unlock()
 	return c.PacketConn.WriteTo(p, addr)
 }
@@ -77,7 +85,7 @@ func (c *singleConn) allow(b []byte) bool {
 	n := 0
 	walk(b, func(kind int, dcid, _ []byte) {
 		switch {
-		case kind == pktHandshake && c.ids[string(dcid)]:
+		case kind == pktHandshake && c.server[string(dcid)]:
 			handshake = true
 		case kind != pktInitial:
 		case c.closed:

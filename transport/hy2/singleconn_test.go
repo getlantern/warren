@@ -54,10 +54,20 @@ func TestSingleConnFilter(t *testing.T) {
 	if !c.allow([]byte{0x40, 1, 2, 3, 4, 5, 6}) || !c.allow(packet(0, 0, "vn", "x")) {
 		t.Fatal("a short-header or version negotiation packet was dropped")
 	}
-	// A Handshake packet to another ID (not this connection's) closes
-	// nothing.
-	if !c.allow(packet(quicV1, v1Handshake, "stranger", "")) || !c.allow(packet(quicV1, v1Initial, "first", "")) {
+	// A Handshake packet to an ID the server didn't give (a stranger's, or
+	// the client's own first destination ID) closes nothing.
+	if !c.allow(packet(quicV1, v1Handshake, "stranger", "")) || !c.allow(packet(quicV1, v1Handshake, "first", "")) ||
+		!c.allow(packet(quicV1, v1Initial, "first", "")) {
 		t.Fatal("a stray Handshake packet cut the connection's Initials off")
+	}
+	// A Version Negotiation reply echoes the sender's ID as its source: it
+	// neither admits Initials to it nor lets a Handshake to it close.
+	_, _ = c.WriteTo(packet(0, 0, "", "seeded"), nil)
+	if c.allow(packet(quicV1, v1Initial, "seeded", "")) {
+		t.Fatal("an Initial to an ID echoed by Version Negotiation passed")
+	}
+	if !c.allow(packet(quicV1, v1Handshake, "seeded", "")) || !c.allow(packet(quicV1, v1Initial, "first", "")) {
+		t.Fatal("a Handshake to an echoed ID cut the connection's Initials off")
 	}
 	// The client's last flight: an Initial with its Handshake packet behind
 	// it. It passes; from then on, no Initial does, not even one reusing the
