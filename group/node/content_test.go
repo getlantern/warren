@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
+	"net"
 	"runtime"
 	"strings"
 	"testing"
@@ -350,5 +352,39 @@ func TestHeldBlobAdvertised(t *testing.T) {
 	blob, _ := m.cfg.Store.Info(id)
 	if err := owner.hub.Fetch(ctx, blob); err != nil {
 		t.Fatalf("a held announcement's blob: %v", err)
+	}
+}
+
+// TestReplacementWaitsThroughCancel: a stream that replaced another keeps
+// its place until that one is done, even once its context ends, so a
+// stream after it can't reach the hub while the first still might.
+func TestReplacementWaitsThroughCancel(t *testing.T) {
+	m := me(3)
+	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}}
+	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
+	first := &contentSlot{c: &closeRecorder{}, rank: []byte("c"), done: make(chan struct{})}
+	if _, ok := n.addContent(m.Public(), first); !ok {
+		t.Fatal("the first stream wasn't kept")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a, b := net.Pipe()
+	defer b.Close()
+	returned := make(chan error, 1)
+	go func() { returned <- n.content(ctx, m.Public(), a, []byte("b")) }()
+	select {
+	case err := <-returned:
+		t.Fatalf("the cancelled replacement left before the one it replaced was done: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	n.cmu.Lock()
+	kept := n.contents[m.Public()]
+	n.cmu.Unlock()
+	if kept == nil || string(kept.rank) != "b" {
+		t.Fatal("the cancelled replacement gave up its place early")
+	}
+	close(first.done)
+	if err := <-returned; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the cancelled replacement: %v", err)
 	}
 }

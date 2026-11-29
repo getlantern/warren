@@ -805,11 +805,13 @@ func (n *Node) content(ctx context.Context, member keys.PublicKey, stream net.Co
 	}
 	defer n.removeContent(member, slot)
 	if prev != nil {
-		select {
-		case <-prev.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		// Even if ctx ends: until the one this replaced is done, this slot
+		// must stay, or a stream after it could reach the hub while that one
+		// still might. Its stream is closed, so it's done soon.
+		<-prev.done
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return n.hub.Serve(ctx, member, stream)
 }
