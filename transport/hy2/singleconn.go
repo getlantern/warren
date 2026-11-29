@@ -57,15 +57,18 @@ func newSingleConn(pc net.PacketConn) *singleConn {
 func (c *singleConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		n, addr, err := c.PacketConn.ReadFrom(p)
-		if err != nil || c.allow(p[:n]) {
+		if err != nil {
 			return n, addr, err
+		}
+		if n = c.filter(p[:n]); n > 0 {
+			return n, addr, nil
 		}
 	}
 }
 
 func (c *singleConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	c.mu.Lock()
-	walk(p, func(kind int, _, scid []byte) {
+	walk(p, func(kind int, _, scid []byte, _ int) {
 		if kind == pktInitial || kind == pktHandshake || kind == pktRetry {
 			c.ids[string(scid)] = true
 			c.server[string(scid)] = true
@@ -75,40 +78,51 @@ func (c *singleConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return c.PacketConn.WriteTo(p, addr)
 }
 
-// allow reports whether datagram b may reach quic-go: anything but an
-// Initial naming another connection, or any Initial once the handshake
-// has moved past them.
-func (c *singleConn) allow(b []byte) bool {
+// filter is how much of datagram b, moved to its front, may reach quic-go
+// (zero for none): all of it but an Initial naming another connection, and
+// once the handshake has moved past Initials, all but the Initials it
+// leads with. Those are cut rather than the datagram dropped: a client's
+// last Initial can carry Handshake data behind it, and reordering can
+// bring it after the cut-off.
+func (c *singleConn) filter(b []byte) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	ok, handshake := true, false
-	n := 0
-	walk(b, func(kind int, dcid, _ []byte) {
+	ok, handshake, leading := true, false, true
+	skip, i := 0, 0
+	walk(b, func(kind int, dcid, _ []byte, end int) {
+		initial := kind == pktInitial
 		switch {
 		case kind == pktHandshake && c.server[string(dcid)]:
 			handshake = true
-		case kind != pktInitial:
+		case !initial:
+		case c.closed && leading:
+			skip = end
 		case c.closed:
-			ok = false
+			ok = false // an Initial behind other packets: quic-go routes by the first anyway
 		case !c.first:
 			c.first = true
 			c.ids[string(dcid)] = true
-		case n == 0 && !c.ids[string(dcid)]:
+		case i == 0 && !c.ids[string(dcid)]:
 			ok = false
 		}
-		n++
+		leading = leading && initial && c.closed
+		i++
 	})
 	if handshake {
 		c.closed = true // after this datagram, which may carry the client's last Initial
 	}
-	return ok
+	if !ok {
+		return 0
+	}
+	return copy(b, b[skip:])
 }
 
 // walk calls f with each long-header packet in datagram b, in order: its
-// kind and connection IDs. It stops at a short header, a Retry or version
-// negotiation (each runs to the datagram's end), or anything malformed,
-// which quic-go drops too.
-func walk(b []byte, f func(kind int, dcid, scid []byte)) {
+// kind, connection IDs, and where in b it ends. It stops at a short header,
+// a Retry or version negotiation (each runs to the datagram's end), or
+// anything malformed, which quic-go drops too.
+func walk(b []byte, f func(kind int, dcid, scid []byte, end int)) {
+	total := len(b)
 	for len(b) >= 7 && b[0]&0x80 != 0 {
 		v := binary.BigEndian.Uint32(b[1:5])
 		kind := pktOther
@@ -128,24 +142,27 @@ func walk(b []byte, f func(kind int, dcid, scid []byte)) {
 			return
 		}
 		dcid, scid := b[6:6+dl], b[7+dl:7+dl+sl]
-		f(kind, dcid, scid)
 		rest := b[7+dl+sl:]
 		switch kind {
 		case pktInitial:
 			tl, n := varint(rest)
 			if n == 0 || uint64(len(rest)-n) < tl {
+				f(kind, dcid, scid, total)
 				return
 			}
 			rest = rest[n+int(tl):]
 		case pkt0RTT, pktHandshake:
 		default:
+			f(kind, dcid, scid, total)
 			return
 		}
 		length, n := varint(rest)
 		if n == 0 || uint64(len(rest)-n) < length {
+			f(kind, dcid, scid, total)
 			return
 		}
 		b = rest[n+int(length):]
+		f(kind, dcid, scid, total-len(b))
 	}
 }
 

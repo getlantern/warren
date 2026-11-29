@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"io"
 	"runtime"
 	"strings"
 	"testing"
@@ -228,4 +229,91 @@ func TestServedConnectionsLeaveNothing(t *testing.T) {
 		}
 		return true
 	})
+}
+
+// TestContentTieBreak: with streams both ways between two members, the one
+// the member with the smaller key dialed is kept on both sides.
+func TestContentTieBreak(t *testing.T) {
+	lo, hi := me(2), me(3)
+	if l, h := lo.Public(), hi.Public(); bytes.Compare(l[:], h[:]) > 0 {
+		lo, hi = hi, lo
+	}
+	node := func(id *keys.Identity, other *keys.Identity) *Node {
+		n := &Node{cfg: Config{Me: id}, contents: map[keys.PublicKey]map[io.Closer]bool{}}
+		n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{other.Public(): roster.Member}})
+		return n
+	}
+	type closer struct{ io.Closer }
+	// The smaller key's side: its own dialed stream beats an incoming one.
+	l := node(lo, hi)
+	if !l.addContent(hi.Public(), &closer{}, true) {
+		t.Fatal("the dialed stream was refused")
+	}
+	if l.addContent(hi.Public(), &closer{}, false) {
+		t.Fatal("the smaller key's side took the other member's stream over its own")
+	}
+	// The larger key's side: an incoming stream (dialed by the smaller key)
+	// is taken over its own, and its own is refused over an incoming one.
+	h := node(hi, lo)
+	if !h.addContent(lo.Public(), &closer{}, true) || !h.addContent(lo.Public(), &closer{}, false) {
+		t.Fatal("the larger key's side refused the smaller key's stream")
+	}
+	h2 := node(hi, lo)
+	if !h2.addContent(lo.Public(), &closer{}, false) {
+		t.Fatal("the incoming stream was refused")
+	}
+	if h2.addContent(lo.Public(), &closer{}, true) {
+		t.Fatal("the larger key's side kept its own stream over the smaller key's")
+	}
+}
+
+// TestNoContentAfterLeave: once the group has left the host (a failed Join
+// included), no content stream is recorded.
+func TestNoContentAfterLeave(t *testing.T) {
+	m := me(3)
+	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]map[io.Closer]bool{}}
+	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
+	n.closeContent()
+	if n.addContent(m.Public(), io.NopCloser(nil), false) {
+		t.Fatal("a content stream was recorded after the group left")
+	}
+}
+
+// TestHeldBlobAdvertised: a blob published while publishing is paused (its
+// announcement held) is advertised to open content streams all the same:
+// a stream can outlast the pause.
+func TestHeldBlobAdvertised(t *testing.T) {
+	x := newGroup(t)
+	x.admins(t)
+	f, err := x.r.Fold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.g = x.r.Keyring(x.owner).Secrets[f.Current]
+	seed := network(t, 10)
+	owner := x.join(t, host(t, seed), x.owner, x.r)
+	m := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	go func() { _ = owner.openContent(ctx, x.m1.Public()) }()
+	eventually(t, "the content stream never opened", func() bool { return contentWith(m, x.owner.Public()) == 1 })
+	// Concurrent removals call for a rekey m can't make: it pauses.
+	if err := m.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error { return x.expose(r) }); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Paused() {
+		t.Fatal("the member's publishing didn't pause (the test needs it to)")
+	}
+	d := make([]byte, content.DefaultPieceSize)
+	if _, err := rand.Read(d); err != nil {
+		t.Fatal(err)
+	}
+	id, queued, err := m.PublishBlob(ctx, bytes.NewReader(d), nil)
+	if err != nil || !queued {
+		t.Fatalf("publishing while paused: queued %v, %v", queued, err)
+	}
+	blob, _ := m.cfg.Store.Info(id)
+	if err := owner.hub.Fetch(ctx, blob); err != nil {
+		t.Fatalf("a held announcement's blob: %v", err)
+	}
 }

@@ -1093,11 +1093,15 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          (a sync-key caller names no member and is refused), and the
          callee's listener key names the callee. It isn't a session try,
          isn't bounded by `SessionTimeout`, and keeps its connection open
-         until it ends. A member's content streams are closed when it
-         leaves the roster, and all of them when the group leaves the
-         host. `PublishBlob` advertises the blob to open streams; a held
-         announcement's blob is listed when the next stream begins. The
-         caller side (`openContent`) is unexported until 7.3 uses it;
+         until it ends. Between two members opening streams to each other
+         at once, the one the smaller key dialed is kept on both sides. A
+         member's content streams are closed when it leaves the roster,
+         and all of them when the group leaves the host. `PublishBlob`
+         advertises the blob to open streams, a held announcement's too.
+         A served connection takes one QUIC connection
+         (`hy2.Options.SingleConn`) with at most 8 streams
+         (`MaxStreams`): it can live as long as a transfer. The caller
+         side (`openContent`) is unexported until 7.3 uses it;
    3. the node: `Node.Fetch` and a streaming reader moving the playhead,
       serving on or off with a rate cap, the storage budget (least
       recently used evicted), and resuming from what's stored.

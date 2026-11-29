@@ -1,6 +1,7 @@
 package hy2
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"testing"
@@ -22,6 +23,12 @@ func packet(v uint32, typ byte, dcid, scid string) []byte {
 	return append(b, make([]byte, 20)...)
 }
 
+// allows reports whether c passes datagram b whole.
+func allows(c *singleConn, b []byte) bool {
+	b = append([]byte(nil), b...)
+	return c.filter(b) == len(b)
+}
+
 // Wire types of version 1 packets.
 const (
 	v1Initial   = 0
@@ -34,56 +41,63 @@ const (
 // even behind an Initial in the same datagram. Nothing else is filtered.
 func TestSingleConnFilter(t *testing.T) {
 	c := newSingleConn(discard{})
-	if !c.allow(packet(quicV1, v1Initial, "first", "")) {
+	if !allows(c, packet(quicV1, v1Initial, "first", "")) {
 		t.Fatal("the first Initial was dropped")
 	}
-	if !c.allow(packet(quicV1, v1Initial, "first", "")) {
+	if !allows(c, packet(quicV1, v1Initial, "first", "")) {
 		t.Fatal("a retransmitted first Initial was dropped")
 	}
-	if c.allow(packet(quicV1, v1Initial, "second", "")) {
+	if allows(c, packet(quicV1, v1Initial, "second", "")) {
 		t.Fatal("another connection's Initial passed")
 	}
-	if c.allow(packet(quicV2, 1, "second", "")) {
+	if allows(c, packet(quicV2, 1, "second", "")) {
 		t.Fatal("another connection's v2 Initial passed")
 	}
 	// The server's Initial gives the ID the client then addresses.
 	_, _ = c.WriteTo(packet(quicV1, v1Initial, "", "server"), nil)
-	if !c.allow(packet(quicV1, v1Initial, "server", "")) {
+	if !allows(c, packet(quicV1, v1Initial, "server", "")) {
 		t.Fatal("an Initial to the server's ID was dropped")
 	}
-	if !c.allow([]byte{0x40, 1, 2, 3, 4, 5, 6}) || !c.allow(packet(0, 0, "vn", "x")) {
+	if !allows(c, []byte{0x40, 1, 2, 3, 4, 5, 6}) || !allows(c, packet(0, 0, "vn", "x")) {
 		t.Fatal("a short-header or version negotiation packet was dropped")
 	}
 	// A Handshake packet to an ID the server didn't give (a stranger's, or
 	// the client's own first destination ID) closes nothing.
-	if !c.allow(packet(quicV1, v1Handshake, "stranger", "")) || !c.allow(packet(quicV1, v1Handshake, "first", "")) ||
-		!c.allow(packet(quicV1, v1Initial, "first", "")) {
+	if !allows(c, packet(quicV1, v1Handshake, "stranger", "")) || !allows(c, packet(quicV1, v1Handshake, "first", "")) ||
+		!allows(c, packet(quicV1, v1Initial, "first", "")) {
 		t.Fatal("a stray Handshake packet cut the connection's Initials off")
 	}
 	// A Version Negotiation reply echoes the sender's ID as its source: it
 	// neither admits Initials to it nor lets a Handshake to it close.
 	_, _ = c.WriteTo(packet(0, 0, "", "seeded"), nil)
-	if c.allow(packet(quicV1, v1Initial, "seeded", "")) {
+	if allows(c, packet(quicV1, v1Initial, "seeded", "")) {
 		t.Fatal("an Initial to an ID echoed by Version Negotiation passed")
 	}
-	if !c.allow(packet(quicV1, v1Handshake, "seeded", "")) || !c.allow(packet(quicV1, v1Initial, "first", "")) {
+	if !allows(c, packet(quicV1, v1Handshake, "seeded", "")) || !allows(c, packet(quicV1, v1Initial, "first", "")) {
 		t.Fatal("a Handshake to an echoed ID cut the connection's Initials off")
 	}
 	// The client's last flight: an Initial with its Handshake packet behind
 	// it. It passes; from then on, no Initial does, not even one reusing the
 	// first connection's ID (which quic-go retires, and could be reused).
 	last := append(packet(quicV1, v1Initial, "server", ""), packet(quicV1, v1Handshake, "server", "")...)
-	if !c.allow(last) {
+	if !allows(c, last) {
 		t.Fatal("the client's last handshake flight was dropped")
 	}
-	if c.allow(packet(quicV1, v1Initial, "first", "fresh")) {
+	if allows(c, packet(quicV1, v1Initial, "first", "fresh")) {
 		t.Fatal("an Initial reusing the first connection's ID passed after the handshake")
 	}
-	if c.allow(packet(quicV1, v1Initial, "server", "")) {
+	if allows(c, packet(quicV1, v1Initial, "server", "")) {
 		t.Fatal("an Initial passed after the handshake")
 	}
-	if !c.allow([]byte{0x40, 1, 2, 3, 4, 5, 6}) || !c.allow(packet(quicV1, v1Handshake, "server", "")) {
+	if !allows(c, []byte{0x40, 1, 2, 3, 4, 5, 6}) || !allows(c, packet(quicV1, v1Handshake, "server", "")) {
 		t.Fatal("other packets were dropped after the handshake")
+	}
+	// The client's last flight, reordered after the cut-off: its Initial is
+	// cut, and the Handshake data behind it still arrives.
+	hs := packet(quicV1, v1Handshake, "server", "")
+	late := append(packet(quicV1, v1Initial, "server", ""), hs...)
+	if n := c.filter(late); n != len(hs) || !bytes.Equal(late[:n], hs) {
+		t.Fatalf("a late Initial with Handshake data behind it passed %d bytes, want the Handshake packet's %d", n, len(hs))
 	}
 }
 
@@ -92,7 +106,7 @@ func TestSingleConnFilter(t *testing.T) {
 func TestSingleConnV2Kinds(t *testing.T) {
 	for typ, want := range map[byte]int{0: pktRetry, 1: pktInitial, 2: pkt0RTT, 3: pktHandshake} {
 		got := -1
-		walk(packet(quicV2, typ, "d", "s"), func(kind int, _, _ []byte) {
+		walk(packet(quicV2, typ, "d", "s"), func(kind int, _, _ []byte, _ int) {
 			if got < 0 {
 				got = kind
 			}
