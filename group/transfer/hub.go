@@ -253,8 +253,16 @@ func (l *limiter) set(rate int64) {
 	l.mu.Lock()
 	l.fill(time.Now())
 	l.rate = rate
+	l.clamp() // a lower rate: the debt bounded at its maxPace's worth
 	l.wake()
 	l.mu.Unlock()
+}
+
+// clamp forgives debt past maxPace's worth at the rate. mu held.
+func (l *limiter) clamp() {
+	if floor := -float64(l.rate) * maxPace.Seconds(); l.rate > 0 && l.tokens < floor {
+		l.tokens = floor
+	}
 }
 
 // wake has waiters look again. mu held.
@@ -273,12 +281,12 @@ func (l *limiter) fill(now time.Time) {
 	l.last = now
 }
 
-// refund gives back n bytes a send took but didn't send, and wakes the
-// waiters to look again: their wait was for those bytes too.
-func (l *limiter) refund(n int) {
+// refund gives back what a send was charged (take's) but didn't send,
+// and wakes the waiters to look again: their wait was for those bytes too.
+func (l *limiter) refund(charged float64) {
 	l.mu.Lock()
 	if l.rate > 0 {
-		l.tokens = min(l.tokens+float64(n), float64(l.rate))
+		l.tokens = min(l.tokens+charged, float64(l.rate))
 	}
 	l.wake()
 	l.mu.Unlock()
@@ -287,30 +295,37 @@ func (l *limiter) refund(n int) {
 // wait returns once n bytes may go (true), taking them, or gone or wake is
 // closed first (false).
 func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
+	ok, _ := l.take(n, gone, wake)
+	return ok
+}
+
+// take is wait, saying what it charged (n, less any debt forgiven), for
+// refund.
+func (l *limiter) take(n int, gone, wake <-chan struct{}) (bool, float64) {
 	for {
 		select { // given up already: nothing taken for a frame that won't go
 		case <-gone:
-			return false
+			return false, 0
 		case <-wake:
-			return false
+			return false, 0
 		default:
 		}
 		l.mu.Lock()
 		if l.rate <= 0 {
 			l.mu.Unlock()
-			return true
+			return true, 0
 		}
 		l.fill(time.Now())
 		if most := float64(l.rate); l.tokens > most {
 			l.tokens = most // a second's burst at most
 		}
 		if l.tokens >= 0 {
+			before := l.tokens
 			l.tokens -= float64(n) // into debt, if it's bigger than what's there
-			if floor := -float64(l.rate) * maxPace.Seconds(); l.tokens < floor {
-				l.tokens = floor // past maxPace's worth, forgiven
-			}
+			l.clamp()              // past maxPace's worth, forgiven
+			charged := before - l.tokens
 			l.mu.Unlock()
-			return true
+			return true, charged
 		}
 		need := time.Duration(-l.tokens / float64(l.rate) * float64(time.Second))
 		changed := l.changed
@@ -321,10 +336,10 @@ func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
 		case <-changed:
 		case <-gone:
 			t.Stop()
-			return false
+			return false, 0
 		case <-wake:
 			t.Stop()
-			return false
+			return false, 0
 		}
 		t.Stop()
 	}
@@ -1021,14 +1036,14 @@ func (s *session) serve() {
 			// Paced in this goroutine, never the reader. Woken (serving off,
 			// or a blob withdrawn) it's refused if serving is off, else looked
 			// at again: the piece may be gone.
-			if s.h.rate.wait(len(frame), s.gone, wake) {
+			if ok, charged := s.h.rate.take(len(frame), s.gone, wake); ok {
 				if !s.h.off.Load() && s.sendPiece(frame) {
 					if served := s.h.cfg.Served; served != nil {
 						served(r.id)
 					}
 					break
 				}
-				s.h.rate.refund(len(frame)) // taken, not sent
+				s.h.rate.refund(charged) // taken, not sent: what it was charged back
 			}
 			select {
 			case <-s.gone:

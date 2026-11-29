@@ -2508,3 +2508,35 @@ func TestLimiterDebtBounded(t *testing.T) {
 		}
 	}
 }
+
+// TestLimiterClampAndRefundExact: lowering the rate bounds the debt to the
+// new rate's maxPace, and a refund gives back only what was charged (not
+// debt the bound forgave).
+func TestLimiterClampAndRefundExact(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(1 << 20)
+	if !l.wait(4<<20, never, never) { // 4 s of debt at 1 MiB/s
+		t.Fatal("the big piece wasn't allowed")
+	}
+	l.set(64 << 10) // a minute's debt at the new rate, but for the bound
+	l.mu.Lock()
+	tokens := l.tokens
+	l.mu.Unlock()
+	if floor := -float64(64<<10) * maxPace.Seconds(); tokens < floor-1 {
+		t.Fatalf("lowering the rate left %v tokens, under the bound %v", tokens, floor)
+	}
+	var m limiter
+	m.set(64 << 10)
+	ok, charged := m.take(4<<20, never, never) // charged only up to the bound
+	if !ok || charged >= 4<<20 {
+		t.Fatalf("a piece past the bound: ok %v, charged %v", ok, charged)
+	}
+	m.refund(charged)
+	m.mu.Lock()
+	after := m.tokens
+	m.mu.Unlock()
+	if after > 1 { // back to (about) where it started: empty, not ahead
+		t.Fatalf("refunding what was charged left %v tokens: more than was taken", after)
+	}
+}
