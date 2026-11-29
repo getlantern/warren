@@ -2545,7 +2545,8 @@ func TestLimiterClampAndRefundExact(t *testing.T) {
 }
 
 // TestKnown: Known lists each description peers' inventories hold once,
-// and keeps a false description of an ID beside the true one.
+// with the peers listing it, and keeps a false description of an ID beside
+// the true one.
 func TestKnown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -2562,11 +2563,7 @@ func TestKnown(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		known := h.Known()
-		got := map[content.Blob]int{}
-		for _, b := range known {
-			got[b]++
-		}
-		if len(known) == 2 && got[blobOf(s)] == 1 && got[falseBlob] == 1 {
+		if len(known) == 2 && len(known[blobOf(s)]) == 2 && len(known[falseBlob]) == 1 {
 			return
 		}
 		if time.Now().After(deadline) {

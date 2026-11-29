@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -901,5 +902,137 @@ func TestMembersDontMirror(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	if _, ok := b.cfg.Store.Info(id); ok {
 		t.Fatal("a member fetched a blob unasked")
+	}
+}
+
+// listing is a hub whose inventory lists blobs of the given sizes, a piece
+// of each held (with no proof, as if sealed there), linked to h as p.
+func listing(t *testing.T, ctx context.Context, h *transfer.Hub, me, p keys.PublicKey, sizes ...uint64) []content.Blob {
+	t.Helper()
+	store := content.NewMemStore()
+	var out []content.Blob
+	for _, size := range sizes {
+		b := content.Blob{Size: size, PieceSize: content.MinPieceSize}
+		if _, err := rand.Read(b.ID[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(b, 0, []byte{1}, nil); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, b)
+	}
+	ph := transfer.New(transfer.Config{Store: store})
+	ca, cb := net.Pipe()
+	go func() { _ = ph.Serve(ctx, me, ca) }()
+	go func() { _ = h.Serve(ctx, p, cb) }()
+	return out
+}
+
+// TestMirrorNext: a mirror's peers take turns, the smallest of each one's
+// first; blobs held whole, evicted or failed lately, or too big for the
+// budget as stored, are left; a partial one isn't.
+func TestMirrorNext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := content.NewMemStore()
+	n := &Node{cfg: Config{Store: store, Me: me(6)}}
+	n.hub = transfer.New(transfer.Config{Store: store})
+	p1, p2 := me(20).Public(), me(21).Public()
+	if bytes.Compare(p1[:], p2[:]) > 0 {
+		p1, p2 = p2, p1
+	}
+	const ps = content.MinPieceSize
+	small := listing(t, ctx, n.hub, n.cfg.Me.Public(), p1, 10, 20, 30)
+	big := listing(t, ctx, n.hub, n.cfg.Me.Public(), p2, 3*ps)
+	eventually(t, "the inventories never arrived", func() bool { return len(n.hub.Known()) == 4 })
+	st := &mirroring{failed: map[content.Blob]time.Time{}}
+	now := time.Now()
+	pick := func() content.Blob {
+		t.Helper()
+		b, ok := n.mirrorNext(st, now)
+		if !ok {
+			t.Fatal("nothing picked")
+		}
+		return b
+	}
+	if b := pick(); b != small[0] {
+		t.Fatalf("first pick %v, want the first peer's smallest", b)
+	}
+	if b := pick(); b != big[0] {
+		t.Fatalf("second pick %v, want the second peer's turn", b)
+	}
+	// The first two are held whole, the third evicted, the big one failed.
+	if err := store.Put(small[0], 0, make([]byte, 10), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(small[1], 0, make([]byte, 20), nil); err != nil {
+		t.Fatal(err)
+	}
+	n.usage.evicted = map[content.ID]time.Time{}
+	remember(n.usage.evicted, small[2].ID, now)
+	remember(st.failed, big[0], now)
+	if b, ok := n.mirrorNext(st, now); ok {
+		t.Fatalf("picked %v: every one is held, evicted or failed", b)
+	}
+	delete(st.failed, big[0])
+	if err := store.Put(big[0], 0, make([]byte, ps), nil); err != nil {
+		t.Fatal(err)
+	}
+	if b := pick(); b != big[0] {
+		t.Fatalf("pick %v, want the partly held one", b)
+	}
+	// Budget exactly the big one's plaintext: as stored it doesn't fit.
+	n.cfg.Budget = int64(big[0].Size)
+	if b, ok := n.mirrorNext(st, now); ok {
+		t.Fatalf("picked %v past the budget as stored", b)
+	}
+	// An hour on, the evicted one is fetched again.
+	if b, ok := n.mirrorNext(st, now.Add(mirrorSkip)); !ok || b != small[2] {
+		t.Fatalf("an hour on, picked %v %v, want the evicted one", b, ok)
+	}
+}
+
+// TestMirrorFetchStalls: a mirror's fetch of a blob no one serves gives up
+// once nothing new is stored for the stall time.
+func TestMirrorFetchStalls(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) { c.mirrorStall = 500 * time.Millisecond })
+	done := make(chan error, 1)
+	go func() {
+		done <- m.mirrorFetch(content.Blob{ID: content.ID{1}, Size: 10, PieceSize: content.MinPieceSize})
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a fetch no one served succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a fetch no one served didn't stall out")
+	}
+}
+
+// TestRemember: past its bound, what's expired goes first, then the
+// oldest; what was recorded last stays.
+func TestRemember(t *testing.T) {
+	now := time.Now()
+	m := map[int]time.Time{}
+	for k := range maxRemembered {
+		m[k] = now.Add(time.Duration(k) * time.Millisecond)
+	}
+	remember(m, -1, now.Add(time.Second))
+	if _, ok := m[0]; ok || len(m) != maxRemembered {
+		t.Fatalf("the oldest stayed, or the bound didn't hold: %d", len(m))
+	}
+	if _, ok := m[1]; !ok {
+		t.Fatal("more than the oldest went")
+	}
+	m[2] = now.Add(-mirrorSkip)
+	m[3] = now.Add(-mirrorSkip)
+	remember(m, -2, now.Add(time.Second))
+	_, kept1 := m[1]
+	_, kept2 := m[2]
+	if !kept1 || kept2 || len(m) != maxRemembered-1 {
+		t.Fatalf("expired entries didn't go first: kept1 %v kept2 %v len %d", kept1, kept2, len(m))
 	}
 }

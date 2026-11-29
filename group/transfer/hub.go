@@ -943,20 +943,17 @@ func (h *Hub) haves(id content.ID, i uint32) []out {
 	return msgs
 }
 
-// Known is the blobs the peers' inventories list, each description once
-// (peers may describe one ID differently, and only the true one fetches):
-// what a blind mirror, which reads no announcements, learns to fetch from.
-func (h *Hub) Known() []content.Blob {
+// Known is the blobs the peers' inventories list, by description (peers
+// may describe one ID differently, and only the true one fetches), each
+// with the peers listing it: what a blind mirror, which reads no
+// announcements, learns to fetch from.
+func (h *Hub) Known() map[content.Blob][]Peer {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	seen := map[content.Blob]bool{}
-	var out []content.Blob
-	for _, s := range h.peers {
+	out := map[content.Blob][]Peer{}
+	for p, s := range h.peers {
 		for _, b := range s.inventory {
-			if !seen[b] {
-				seen[b] = true
-				out = append(out, b)
-			}
+			out[b] = append(out[b], p)
 		}
 	}
 	return out

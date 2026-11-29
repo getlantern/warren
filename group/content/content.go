@@ -108,6 +108,16 @@ func Pieces(size uint64, pieceSize uint32) (uint32, error) {
 	return uint32(n), nil
 }
 
+// StoredLen returns how many bytes of ciphertext a blob of size bytes in
+// pieces of pieceSize is stored as: its pieces' PieceLens added up.
+func StoredLen(size uint64, pieceSize uint32) (uint64, error) {
+	n, err := Pieces(size, pieceSize)
+	if err != nil {
+		return 0, err
+	}
+	return size + uint64(n)*chacha20poly1305.Overhead, nil
+}
+
 // PieceLen returns the length of piece i's ciphertext in a blob of size
 // bytes in pieces of pieceSize, which must be valid for it.
 func PieceLen(size uint64, pieceSize uint32, i uint32) int {

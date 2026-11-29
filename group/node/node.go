@@ -271,9 +271,9 @@ type Config struct {
 	// and on Tick, never one in use, nor one this member published. Zero is
 	// no cap. A mirror fetches every blob its members hold that fits.
 	Budget int64
-	// mirrorEvery is how often a mirror looks for blobs to fetch; zero
-	// means the mirrorEvery constant. For tests.
-	mirrorEvery time.Duration
+	// mirrorEvery and mirrorStall, for tests, replace the constants of
+	// those names when set.
+	mirrorEvery, mirrorStall time.Duration
 }
 
 func withDefaults(cfg Config) Config {

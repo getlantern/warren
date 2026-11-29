@@ -1191,12 +1191,16 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       there doesn't fail the join). Content blobs join the queue in step 6;
    4. mirrors (built): a node whose member has the `mirror` role (it holds
       `G` but no epoch keys) keeps its content streams open while it is
-      one, and every 5 s fetches, one at a time and smallest first, each
-      blob the members' inventories list (`transfer.Hub.Known`) that it
-      doesn't hold and that fits `Config.Budget`, verified against the
-      blob's ID; it serves them as any member does. A blob it evicted, or
-      failed to fetch (each fetch is bounded at 10 minutes), is left for an
-      hour, so a budget smaller than what the group holds doesn't churn.
+      one, and fetches, one at a time, the blobs the members' inventories
+      list (`transfer.Hub.Known`) that it doesn't hold whole and that fit
+      `Config.Budget` as stored, verified against each blob's ID; it serves
+      them as any member does. Each pick is from the inventories as they
+      are then: listing peers take turns, the smallest of each one's first,
+      and a fetch that stores no new piece for 30 s gives up, so a peer
+      listing blobs no one serves holds the others' up by at most that a
+      turn. A blob it evicted, or a description it failed to fetch, is left
+      for an hour, so a budget smaller than what the group holds doesn't
+      churn. With nothing to fetch it looks again every 5 s.
       Members fetch only what they're asked to.
 
 **B. DHT speed** (*Performance against libtorrent*): the hit median is

@@ -27,12 +27,36 @@ type usage struct {
 	publishing int
 	published  uint64
 	// evicted is when blobs were last evicted, for a mirror not to fetch
-	// them straight back (mirrorSkip); kept for at most maxEvicted.
+	// them straight back (mirrorSkip); kept for at most maxRemembered.
 	evicted map[content.ID]time.Time
 }
 
-// maxEvicted bounds usage.evicted.
-const maxEvicted = 4096
+// maxRemembered bounds usage.evicted and a mirror's failed fetches.
+const maxRemembered = 4096
+
+// remember records k at now in m, which holds at most maxRemembered: past
+// that, those older than mirrorSkip go, then the oldest, so what was
+// recorded last is skipped longest.
+func remember[K comparable](m map[K]time.Time, k K, now time.Time) {
+	if _, ok := m[k]; !ok && len(m) >= maxRemembered {
+		for j, at := range m {
+			if now.Sub(at) >= mirrorSkip {
+				delete(m, j)
+			}
+		}
+		if len(m) >= maxRemembered {
+			var oldest K
+			var first time.Time
+			for j, at := range m {
+				if first.IsZero() || at.Before(first) {
+					oldest, first = j, at
+				}
+			}
+			delete(m, oldest)
+		}
+	}
+	m[k] = now
+}
 
 // publish marks a PublishBlob running until the returned func is called.
 func (n *Node) publish() func() {
@@ -200,10 +224,10 @@ func (n *Node) evict(ctx context.Context) error {
 		}
 		if err == nil {
 			delete(u.last, h.b.ID)
-			if u.evicted == nil || len(u.evicted) >= maxEvicted {
-				u.evicted = map[content.ID]time.Time{} // the oldest go with the rest: skipped less long
+			if u.evicted == nil {
+				u.evicted = map[content.ID]time.Time{}
 			}
-			u.evicted[h.b.ID] = time.Now()
+			remember(u.evicted, h.b.ID, time.Now())
 		}
 		u.mu.Unlock()
 		if err != nil {
