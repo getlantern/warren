@@ -50,6 +50,7 @@ var (
 type mirroring struct {
 	failed map[content.Blob]time.Time // fetches given up, by description
 	last   keys.PublicKey             // the peer whose listing was fetched last
+	ended  content.Blob               // the blob whose turn just ended, if one did: not picked straight again
 }
 
 // mirror runs while the node lives: whenever its member is a mirror, it
@@ -87,6 +88,10 @@ func (n *Node) mirror() {
 				}
 				err := n.mirrorFetch(b)
 				unclaim()
+				st.ended = content.Blob{}
+				if errors.Is(err, errTurn) {
+					st.ended = b // another blob first, if any: by any peer listing it, it'd take every turn
+				}
 				if err != nil && !errors.Is(err, errTurn) && !errors.Is(err, errNotMirror) && n.life.Err() == nil {
 					remember(st.failed, b, time.Now(), mirrorSkip, maxFailed) // a turn ended while it progressed isn't a failure
 				}
@@ -154,6 +159,20 @@ func (n *Node) mirrorNext(st *mirroring, now time.Time) (content.Blob, bool) {
 	}
 	if len(byPeer) == 0 {
 		return content.Blob{}, false
+	}
+	if st.ended != (content.Blob{}) {
+		// The blob whose turn just ended waits a pick, if there's another.
+		others := map[keys.PublicKey][]content.Blob{}
+		for p, bs := range byPeer {
+			for _, b := range bs {
+				if b != st.ended {
+					others[p] = append(others[p], b)
+				}
+			}
+		}
+		if len(others) > 0 {
+			byPeer = others
+		}
 	}
 	peers := make([]keys.PublicKey, 0, len(byPeer))
 	for p := range byPeer {

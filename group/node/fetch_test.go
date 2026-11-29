@@ -1259,3 +1259,31 @@ func TestMirrorClaim(t *testing.T) {
 		t.Fatal("an unclaim left the blob pinned")
 	}
 }
+
+// TestMirrorNextAfterTurn: a blob whose turn just ended isn't picked
+// straight again while another can be, even listed by every peer; with
+// nothing else, it is.
+func TestMirrorNextAfterTurn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := content.NewMemStore()
+	n := &Node{cfg: Config{Store: store, Me: me(6)}}
+	n.hub = transfer.New(transfer.Config{Store: store})
+	p1, p2 := me(20).Public(), me(21).Public()
+	if bytes.Compare(p1[:], p2[:]) > 0 {
+		p1, p2 = p2, p1
+	}
+	slow := listing(t, ctx, n.hub, n.cfg.Me.Public(), p1, 10)[0]
+	other := listing(t, ctx, n.hub, n.cfg.Me.Public(), p2, 1000)[0]
+	eventually(t, "the inventories never arrived", func() bool { return len(n.hub.Known()) == 2 })
+	st := &mirroring{failed: map[content.Blob]time.Time{}, last: p2, ended: slow}
+	if b, ok := n.mirrorNext(st, time.Now()); !ok || b != other {
+		t.Fatalf("after its turn ended, picked %v, want the other", b)
+	}
+	if err := store.Put(other, 0, make([]byte, 1000), nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := n.mirrorNext(st, time.Now()); !ok || b != slow {
+		t.Fatalf("with nothing else, picked %v %v, want the turn-ended one", b, ok)
+	}
+}

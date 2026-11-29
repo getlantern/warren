@@ -551,9 +551,17 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 		defer close(written)
 		s.write()
 	}()
-	for _, page := range inventoryPages(h.cfg.Store.Blobs()) {
-		s.send(kindInventory, page)
-	}
+	// Snapshot and queue under put, as a bitfield is: a Withdraw is either
+	// queued after these pages (so the peer drops the blob) or deletes it
+	// before the snapshot. Apart from reading, so a store call holding put
+	// (a piece being stored) doesn't hold the session's frames up too.
+	go func() {
+		h.put.Lock()
+		defer h.put.Unlock()
+		for _, page := range inventoryPages(h.cfg.Store.Blobs()) {
+			s.send(kindInventory, page)
+		}
+	}()
 	err := s.read()
 	_ = conn.Close()
 	close(s.gone)

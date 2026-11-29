@@ -1756,9 +1756,11 @@ func newDownstream(ctx context.Context, t *testing.T, h *Hub, p Peer) *downstrea
 	go func() { _ = h.Serve(ctx, p, ca) }()
 	d := &downstream{conn: cb, frames: make(chan [2][]byte, 256)}
 	exited := make(chan struct{})
+	started := make(chan struct{}) // the hub's inventory (always a page) arrived: it's past queueing it under put
 	t.Cleanup(func() { _ = cb.Close(); <-exited })
 	go func() {
 		defer close(exited)
+		first := true
 		for {
 			kind, body, err := readFrame(cb)
 			if err != nil {
@@ -1769,8 +1771,17 @@ func newDownstream(ctx context.Context, t *testing.T, h *Hub, p Peer) *downstrea
 			case <-ctx.Done():
 				return
 			}
+			if first {
+				first = false
+				close(started)
+			}
 		}
 	}()
+	select {
+	case <-started:
+	case <-exited:
+	case <-ctx.Done():
+	}
 	return d
 }
 
