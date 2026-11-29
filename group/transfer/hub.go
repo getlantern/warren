@@ -1129,6 +1129,16 @@ func (h *Hub) wake() {
 	h.storedMu.Unlock()
 }
 
+// Verified returns piece i of blob id as stored, verified against the
+// blob's ID (with its stored proof, or the blob's tree once whole, as a
+// piece is before it's served), or false if it isn't held so. The bytes
+// returned are the ones verified: a caller decrypting them reads what the
+// ID commits to.
+func (h *Hub) Verified(id content.ID, i uint32) ([]byte, bool) {
+	data, _, ok := h.servable(id, i)
+	return data, ok
+}
+
 // Progress counts the fetched pieces stored, ever: a fetch's caller can
 // tell from it whether its peers are bringing anything.
 func (h *Hub) Progress() uint64 { return h.progress.Load() }

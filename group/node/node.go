@@ -474,6 +474,7 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	for _, g := range h.groups {
 		if g.cfg.Roster.Group() == cfg.Roster.Group() && g.cfg.Me.Public() == cfg.Me.Public() {
 			h.mu.Unlock()
+			n.endLife()
 			return nil, ErrJoined
 		}
 	}

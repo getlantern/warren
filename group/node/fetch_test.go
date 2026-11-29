@@ -480,3 +480,63 @@ func TestDialingRotatesThroughAll(t *testing.T) {
 		t.Fatalf("the blob fetched after rotating through every member reads back wrong: %v", err)
 	}
 }
+
+// TestOpenZeroSize: an announcement giving a held blob's ID and key with
+// size 0 is refused rather than read as empty; a blob that is empty reads
+// as empty.
+func TestOpenZeroSize(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, id := publishData(t, a, content.DefaultPieceSize)
+	zero := *ownAnnouncement(t, ctx, a, id)
+	zero.Size = 0
+	rctx, rcancel := context.WithCancelCause(ctx)
+	defer rcancel(nil)
+	bare := &BlobReader{n: a, a: &zero, ctx: rctx, cancel: rcancel, stop: func() {}, fetched: make(chan struct{}), idx: -1}
+	if _, err := io.ReadAll(bare); !errors.Is(err, transfer.ErrConflict) {
+		t.Fatalf("a held blob announced with size 0: %v", err)
+	}
+	_, emptyID := publishData(t, a, 0)
+	r, err := a.Open(ctx, ownAnnouncement(t, ctx, a, emptyID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if got, err := io.ReadAll(r); err != nil || len(got) != 0 {
+		t.Fatalf("an empty blob read %d bytes: %v", len(got), err)
+	}
+}
+
+// TestReadGoneAfterFetch: a piece gone from the store after the reader's
+// fetch finished fails the read, rather than leaving it waiting for a
+// fetch that has ended.
+func TestReadGoneAfterFetch(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, id := publishData(t, a, 2*content.DefaultPieceSize)
+	r, err := a.Open(ctx, ownAnnouncement(t, ctx, a, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	<-r.fetched
+	if err := a.cfg.Store.Delete(id); err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan error, 1)
+	go func() { _, err := io.ReadAll(r); read <- err }()
+	select {
+	case err := <-read:
+		if err == nil {
+			t.Fatal("a deleted blob read")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a read of a piece gone after the fetch waited on")
+	}
+}

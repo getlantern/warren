@@ -372,6 +372,16 @@ func (r *BlobReader) Read(p []byte) (int, error) {
 	if r.ctx.Err() != nil { // closed, or its fetch failed: nothing more, cached or not
 		return 0, context.Cause(r.ctx)
 	}
+	if r.idx < 0 {
+		// The first read checks piece 0 whatever the offset, so even an empty
+		// blob (whose one piece is empty) is checked against its
+		// announcement before it reads as such.
+		pt, err := r.piece(0)
+		if err != nil {
+			return 0, err
+		}
+		r.idx, r.plain = 0, pt
+	}
 	size := int64(r.a.Size)
 	if r.off >= size {
 		return 0, io.EOF
@@ -393,6 +403,7 @@ func (r *BlobReader) Read(p []byte) (int, error) {
 // piece is piece i's plaintext, once the store holds it.
 func (r *BlobReader) piece(i uint32) ([]byte, error) {
 	hub, store := r.n.hub, r.n.cfg.Store
+	var ct []byte
 	for {
 		// The store's description of the blob must be the announcement's:
 		// the ID commits to the size, and a smaller one would read a held
@@ -401,22 +412,30 @@ func (r *BlobReader) piece(i uint32) ([]byte, error) {
 		if b, held := store.Info(r.a.ID); held && b != blobOf(r.a) {
 			return nil, fmt.Errorf("%w: %x", transfer.ErrConflict, r.a.ID[:8])
 		}
+		// The bytes decrypted are the ones verified against the ID, not a
+		// second read of the store.
+		if v, ok := hub.Verified(r.a.ID, i); ok {
+			ct = v
+			break
+		}
+		select {
+		case <-r.fetched:
+			// The fetch finished, so the piece was held whole; it's gone or
+			// corrupt since, and nothing is coming to replace it.
+			if r.ctx.Err() == nil {
+				return nil, fmt.Errorf("node: piece %d of %x, gone since its fetch: %w", i, r.a.ID[:8], content.ErrPiece)
+			}
+		default:
+		}
 		// Asked again each time round: the fetch may not have begun when
 		// the first read came.
 		hub.SetPlayhead(r.a.ID, i)
 		wctx, cancel := context.WithTimeout(r.ctx, 500*time.Millisecond)
-		err := hub.Wait(wctx, blobOf(r.a), i) // a corrupt copy awaits its repair
+		_ = hub.Wait(wctx, blobOf(r.a), i) // woken by a store; a corrupt copy awaits its repair
 		cancel()
-		if err == nil {
-			break
-		}
 		if r.ctx.Err() != nil {
 			return nil, context.Cause(r.ctx)
 		}
-	}
-	ct, err := store.Get(r.a.ID, i)
-	if err != nil {
-		return nil, err
 	}
 	if len(ct) != content.PieceLen(r.a.Size, r.a.PieceSize, i) {
 		return nil, content.ErrPiece
