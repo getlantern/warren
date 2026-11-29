@@ -497,3 +497,40 @@ func TestReplacedWhileWaitingStaysOff(t *testing.T) {
 		})
 	}
 }
+
+// TestRefusalsDontKeepConnection: content streams refused one after another
+// on a connection don't put off its end: it's fixed when first asked for.
+func TestRefusalsDontKeepConnection(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p := keys.PeriodOf(time.Now())
+	callee := x.m2.Rendezvous(x.g, p).Public()
+	c, err := a.h.ep.Connect(ctx, keys.CryptoSigner(x.g.SyncKey(p, callee)), callee)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cl, err := hy2.Dial(ctx, c, c.Remote, c.PeerKey, hy2.FromSecret(c.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	start := time.Now()
+	for b.h.serving.Load() != 0 || time.Since(start) < 100*time.Millisecond {
+		if time.Since(start) > 4*b.cfg.CallTimeout {
+			t.Fatal("refused streams kept the connection")
+		}
+		if stream, err := cl.DialConn(ctx, contentStreamName); err == nil {
+			_, _ = stream.Write([]byte{0, 0, 0, 1, 9}) // sends the request: refused
+			_ = stream.Close()
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if d := time.Since(start); d > b.cfg.CallTimeout*2 {
+		t.Fatalf("the connection lasted %v under a stream of refusals", d)
+	}
+}

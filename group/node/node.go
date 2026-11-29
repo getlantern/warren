@@ -876,27 +876,38 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 		cmu      sync.Mutex   // started, finished and contents, so none undoes another
 		started  bool         // a session has begun on c
 		finished bool
-		contents int       // content streams open
-		ending   bool      // finish was called with contents open
-		lastEnd  time.Time // when a content stream last ended (or was refused)
+		contents int         // content streams open
+		ending   bool        // finish was called with contents open
+		lastEnd  time.Time   // when a content stream last ended (or was refused)
+		endBy    time.Time   // set at the first end asked for with no content: fixed then
+		lingerT  *time.Timer // the one timer finishing at endBy
 	)
 	// Tearing the connection down loses what it hasn't sent, a stream's
 	// close among them, so it waits lingerFor after a content stream ends:
 	// whatever asks for the end.
 	lingerFor := n.cfg.CallTimeout
+	// The end is fixed when first asked for, so streams after it (each
+	// refused) can't put it off.
 	var finish func()
 	finish = func() { // cmu held
 		switch {
 		case finished:
 		case contents > 0:
 			ending = true
-		case time.Since(lastEnd) < lingerFor:
-			time.AfterFunc(lingerFor-time.Since(lastEnd), func() {
-				cmu.Lock()
-				finish() // and again, if a stream ended since
-				cmu.Unlock()
-			})
 		default:
+			if endBy.IsZero() {
+				endBy = lastEnd.Add(lingerFor)
+			}
+			if wait := time.Until(endBy); wait > 0 {
+				if lingerT == nil {
+					lingerT = time.AfterFunc(wait, func() {
+						cmu.Lock()
+						finish()
+						cmu.Unlock()
+					})
+				}
+				return
+			}
 			finished = true
 			close(done)
 		}
@@ -963,7 +974,7 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 				return
 			}
 			cmu.Lock()
-			if finished {
+			if finished || ending || !endBy.IsZero() { // ending: nothing new on it
 				cmu.Unlock()
 				return
 			}
