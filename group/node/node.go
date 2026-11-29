@@ -2,7 +2,8 @@
 // *Sessions*, *Discovery*): a Host owns the warren endpoint, and each group
 // it joins is a Node that listens under its member's rendezvous keys,
 // admits callers the roster lets in, calls members, runs group/session
-// over hysteria2 on each connection, keeps when it last reached each
+// over hysteria2 on each connection, moves blobs' pieces with members over
+// content streams (group/transfer), keeps when it last reached each
 // member, and publishes its liveness to the group directory.
 package node
 
@@ -27,11 +28,18 @@ import (
 	"github.com/getlantern/warren/group/memberlog"
 	"github.com/getlantern/warren/group/roster"
 	"github.com/getlantern/warren/group/session"
+	"github.com/getlantern/warren/group/transfer"
 	"github.com/getlantern/warren/transport/hy2"
 )
 
 // streamName is the hysteria2 destination a session stream asks for.
 const streamName = "warren-group:1"
+
+// contentStreamName is the hysteria2 destination of a stream carrying
+// blobs' pieces (group/transfer). It needs no session: the connection's
+// verified caller key, a member's rendezvous key, says who's at the other
+// end.
+const contentStreamName = "warren-content:1"
 
 // Grace is how long after a node first sees the group secret replaced (a
 // remove or rekey) it keeps listening under, and admitting members' keys
@@ -230,8 +238,10 @@ type Config struct {
 	// SessionTimeout), should return when that ends, and nothing is
 	// committed once it has. A retry after a lost answer isn't put to it.
 	Approve func(context.Context, join.Request) bool
-	// Store holds blobs' pieces: those this member publishes (PublishBlob).
-	// Without one, PublishBlob refuses (ErrNoStore).
+	// Store holds blobs' pieces: those this member publishes (PublishBlob),
+	// and those it fetches and serves to other members over content
+	// streams. Without one, PublishBlob refuses (ErrNoStore) and content
+	// streams are refused.
 	Store content.Store
 }
 
@@ -308,6 +318,17 @@ type Node struct {
 	// last gave the logs its fold, so an unchanged roster isn't applied
 	// again: Set.Update re-walks every log. mu held.
 	logsAt int
+
+	// hub moves blobs' pieces over content streams; nil without a Store.
+	hub *transfer.Hub
+	// byRendezvous is, as of the last refresh, the member each admitted
+	// rendezvous key belongs to (sync keys name no member): who a content
+	// stream's caller is.
+	byRendezvous atomic.Pointer[map[keys.PublicKey]keys.PublicKey]
+	// contents is the content streams open, by member, both ways: closed
+	// when the member leaves the roster, or the group the host.
+	cmu      sync.Mutex
+	contents map[keys.PublicKey]map[io.Closer]bool
 }
 
 // sighting is a session with a member: when, and under which group secret.
@@ -403,7 +424,11 @@ func (n *Node) follow(g keys.Secret, cands []supersededSecret, now time.Time) bo
 func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	cfg = withDefaults(cfg)
 	n := &Node{h: h, cfg: cfg, listening: map[listenKey]keys.Signer{}, invites: map[keys.PublicKey]*invite{},
-		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group}
+		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
+		contents: map[keys.PublicKey]map[io.Closer]bool{}}
+	if cfg.Store != nil {
+		n.hub = transfer.New(transfer.Config{Store: cfg.Store})
+	}
 	n.mu.Lock()
 	n.refresh()
 	n.mu.Unlock()
@@ -436,6 +461,7 @@ func (n *Node) leave() {
 		}
 	}
 	n.h.mu.Unlock()
+	n.dropContent(nil)
 	n.lmu.Lock()
 	defer n.lmu.Unlock()
 	for q, s := range n.listening {
@@ -650,6 +676,7 @@ func (n *Node) refresh() {
 		n.flush() // after Leave, held posts are the caller's (TakeHeld)
 	}
 	admit := map[keys.PublicKey]bool{}
+	byRendezvous := map[keys.PublicKey]keys.PublicKey{}
 	p := keys.PeriodOf(now)
 	for _, g := range n.secrets(now) {
 		for _, q := range []uint64{p - 1, p, p + 1} {
@@ -659,6 +686,7 @@ func (n *Node) refresh() {
 				}
 				if r, err := keys.Rendezvous(g, q, m); err == nil {
 					admit[r] = true
+					byRendezvous[r] = m
 				}
 			}
 			ours := n.cfg.Me.Rendezvous(g, q).Public()
@@ -666,6 +694,71 @@ func (n *Node) refresh() {
 		}
 	}
 	n.admit.Store(&admit)
+	n.byRendezvous.Store(&byRendezvous)
+	n.dropContent(roles) // after roles is stored: see addContent
+}
+
+// memberBy is the member whose rendezvous key r is, if it's admitted.
+func (n *Node) memberBy(r keys.PublicKey) (keys.PublicKey, bool) {
+	m := n.byRendezvous.Load()
+	if m == nil {
+		return keys.PublicKey{}, false
+	}
+	member, ok := (*m)[r]
+	return member, ok
+}
+
+// addContent records a content stream with member, unless member is no
+// longer in the roster. It checks the roster under cmu, which refresh
+// takes (in dropContent) only after storing the roles it checks against:
+// a stream either sees the new roles and is refused, or is recorded in
+// time to be closed.
+func (n *Node) addContent(member keys.PublicKey, c io.Closer) bool {
+	n.cmu.Lock()
+	defer n.cmu.Unlock()
+	if roles, err := n.view(); err != nil || roles[member] == roster.None || n.left.Load() {
+		return false
+	}
+	if n.contents[member] == nil {
+		n.contents[member] = map[io.Closer]bool{}
+	}
+	n.contents[member][c] = true
+	return true
+}
+
+func (n *Node) removeContent(member keys.PublicKey, c io.Closer) {
+	n.cmu.Lock()
+	defer n.cmu.Unlock()
+	delete(n.contents[member], c)
+	if len(n.contents[member]) == 0 {
+		delete(n.contents, member)
+	}
+}
+
+// dropContent closes the content streams of members not in roles (all of
+// them, for nil).
+func (n *Node) dropContent(roles map[keys.PublicKey]roster.Role) {
+	n.cmu.Lock()
+	defer n.cmu.Unlock()
+	for m, cs := range n.contents {
+		if roles[m] != roster.None {
+			continue
+		}
+		for c := range cs {
+			_ = c.Close()
+		}
+		delete(n.contents, m)
+	}
+}
+
+// content runs the transfer protocol with member on stream until either
+// side ends it, or member leaves the roster.
+func (n *Node) content(ctx context.Context, member keys.PublicKey, stream net.Conn) error {
+	if !n.addContent(member, stream) {
+		return ErrNotMember
+	}
+	defer n.removeContent(member, stream)
+	return n.hub.Serve(ctx, member, stream)
 }
 
 func (n *Node) admits(caller keys.PublicKey) bool {
@@ -687,21 +780,32 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 	if signer == nil {
 		return
 	}
+	// cctx is the connection's; ctx, bounded by SessionTimeout, its
+	// session's and its tries'. Content streams run on cctx: a transfer
+	// can outlast a session.
+	cctx := ctx
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.SessionTimeout)
 	defer cancel()
 	// The connection ends when its session does, or, with no session
 	// begun, when the caller has used its tries, sends something else, or
 	// goes idle: no stream for idleFor (its tries come at most CallTimeout
-	// apart, and some never reach us, so a count alone can't tell).
+	// apart, and some never reach us, so a count alone can't tell). Any of
+	// these waits for its content streams to end.
 	done := make(chan struct{})
 	var (
 		streams  atomic.Int32 // tries the caller has made
-		cmu      sync.Mutex   // started and finished, so neither undoes the other
+		cmu      sync.Mutex   // started, finished and contents, so none undoes another
 		started  bool         // a session has begun on c
 		finished bool
+		contents int  // content streams open
+		ending   bool // finish was called with contents open
 	)
-	finish := func() {
-		if !finished {
+	finish := func() { // cmu held
+		switch {
+		case finished:
+		case contents > 0:
+			ending = true
+		default:
 			finished = true
 			close(done)
 		}
@@ -718,6 +822,13 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 	idleFor := 2 * n.cfg.CallTimeout
 	var lastStream atomic.Int64 // UnixNano
 	lastStream.Store(time.Now().UnixNano())
+	// SessionTimeout still ends a connection with no content streams.
+	stopEnd := context.AfterFunc(ctx, func() {
+		cmu.Lock()
+		finish()
+		cmu.Unlock()
+	})
+	defer stopEnd()
 	var idle *time.Timer
 	idle = time.AfterFunc(idleFor, func() {
 		if left := idleFor - time.Since(time.Unix(0, lastStream.Load())); left > 0 {
@@ -734,7 +845,7 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 		returned bool
 		handlers sync.WaitGroup
 	)
-	srv, err := hy2.Serve(ctx, c, keys.CryptoSigner(signer), hy2.FromSecret(c.Secret, hy2.ObfsUTP), func(stream net.Conn, dest string) {
+	srv, err := hy2.Serve(cctx, c, keys.CryptoSigner(signer), hy2.FromSecret(c.Secret, hy2.ObfsUTP), func(stream net.Conn, dest string) {
 		hmu.Lock()
 		if returned {
 			hmu.Unlock()
@@ -745,11 +856,41 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 		hmu.Unlock()
 		defer handlers.Done()
 		defer stream.Close()
+		lastStream.Store(time.Now().UnixNano())
+		idle.Reset(idleFor)
+		if dest == contentStreamName {
+			// Not a try: it needs no session, only a member's key.
+			member, ok := n.memberBy(c.PeerKey)
+			if !ok || n.hub == nil {
+				giveUp()
+				return
+			}
+			cmu.Lock()
+			if finished {
+				cmu.Unlock()
+				return
+			}
+			contents++
+			cmu.Unlock()
+			idle.Stop()
+			stop := context.AfterFunc(cctx, func() { _ = stream.Close() })
+			_ = n.content(cctx, member, stream)
+			stop()
+			cmu.Lock()
+			if contents--; contents == 0 {
+				if ending {
+					finish()
+				} else { // the connection may yet carry a try, or go idle
+					lastStream.Store(time.Now().UnixNano())
+					idle.Reset(idleFor)
+				}
+			}
+			cmu.Unlock()
+			return
+		}
 		stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
 		defer stop()
 		// Each try is a stream; one session per connection.
-		lastStream.Store(time.Now().UnixNano())
-		idle.Reset(idleFor)
 		try := streams.Add(1)
 		if dest != streamName || try > busyTries {
 			giveUp() // keeps a connection whose session has started
@@ -798,7 +939,7 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 	}
 	select {
 	case <-done:
-	case <-ctx.Done():
+	case <-cctx.Done():
 	}
 	cancel()
 	_ = srv.Close()
@@ -965,6 +1106,79 @@ func (n *Node) Call(ctx context.Context, member keys.PublicKey) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// openContent opens a content stream to member and runs the transfer
+// protocol on it (Node's hub: fetches ask it, and it serves what the store
+// holds) until either side ends it, ctx ends, or member leaves the roster.
+// It calls under this period's rendezvous key, as Call does, under the
+// current secret and then those superseded within Grace; there's no sync
+// key fallback, since a member that doesn't know us yet won't take the
+// stream.
+func (n *Node) openContent(ctx context.Context, member keys.PublicKey) error {
+	if n.hub == nil {
+		return ErrNoStore
+	}
+	if n.left.Load() {
+		return ErrLeft
+	}
+	ctx, finished, err := n.h.call(ctx)
+	if err != nil {
+		return err
+	}
+	defer finished()
+	if roles, err := n.view(); err != nil {
+		return err
+	} else if roles[member] == roster.None || member == n.cfg.Me.Public() {
+		return ErrNotMember
+	}
+	now := n.now()
+	p := keys.PeriodOf(now)
+	var errs []error
+	for _, g := range n.secrets(now) {
+		callee, err := keys.Rendezvous(g, p, member)
+		if err != nil {
+			return err
+		}
+		stream, closeAll, err := n.dialContent(ctx, n.cfg.Me.Rendezvous(g, p), callee)
+		if err == nil {
+			defer closeAll()
+			return n.content(ctx, member, stream)
+		}
+		errs = append(errs, err)
+		if !n.silent(ctx, err) {
+			return errors.Join(errs...) // it answered, or ctx ended
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// dialContent connects to callee as as and opens a content stream; close
+// releases the stream and its connection.
+func (n *Node) dialContent(ctx context.Context, as keys.Signer, callee keys.PublicKey) (net.Conn, func(), error) {
+	cctx, cancel := context.WithTimeout(ctx, n.cfg.CallTimeout)
+	defer cancel()
+	c, err := n.h.ep.Connect(cctx, keys.CryptoSigner(as), callee)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The client keeps its context for its life, so ctx, not the dial's.
+	cl, err := hy2.Dial(ctx, c, c.Remote, c.PeerKey, hy2.FromSecret(c.Secret, hy2.ObfsUTP))
+	if err != nil {
+		_ = c.Close()
+		return nil, nil, err
+	}
+	stream, err := cl.DialConn(cctx, contentStreamName)
+	if err != nil {
+		_ = cl.Close()
+		_ = c.Close()
+		return nil, nil, err
+	}
+	return stream, func() {
+		_ = stream.Close()
+		_ = cl.Close()
+		_ = c.Close()
+	}, nil
 }
 
 // silent reports whether a failed Connect means the callee didn't answer

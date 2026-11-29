@@ -1,0 +1,175 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"io"
+	"testing"
+	"time"
+
+	"github.com/getlantern/warren/group/content"
+	"github.com/getlantern/warren/group/keys"
+	"github.com/getlantern/warren/group/memberlog"
+	"github.com/getlantern/warren/group/roster"
+	"github.com/getlantern/warren/transport/hy2"
+)
+
+// contentWith is how many content streams n has open with member.
+func contentWith(n *Node, member keys.PublicKey) int {
+	n.cmu.Lock()
+	defer n.cmu.Unlock()
+	return len(n.contents[member])
+}
+
+// publish seals size random bytes on n and returns the blob's description.
+func publish(t *testing.T, n *Node, size int) content.Blob {
+	t.Helper()
+	d := make([]byte, size)
+	if _, err := rand.Read(d); err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := n.PublishBlob(context.Background(), bytes.NewReader(d), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, ok := n.cfg.Store.Info(id)
+	if !ok {
+		t.Fatal("the published blob isn't described")
+	}
+	return b
+}
+
+// sameBlob reports whether b's pieces are the same in both stores.
+func sameBlob(t *testing.T, a, b content.Store, blob content.Blob) bool {
+	t.Helper()
+	n, err := content.Pieces(blob.Size, blob.PieceSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range n {
+		pa, errA := a.Get(blob.ID, i)
+		pb, errB := b.Get(blob.ID, i)
+		if errA != nil || errB != nil || !bytes.Equal(pa, pb) {
+			return false
+		}
+	}
+	return true
+}
+
+// TestContentFetch: a member fetches another's blob over a content stream,
+// published after the stream opened: the publisher's Advertise is how it
+// learns of it.
+func TestContentFetch(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	opened := make(chan error, 1)
+	go func() { opened <- b.openContent(ctx, x.m1.Public()) }()
+	eventually(t, "the content stream never opened", func() bool {
+		return contentWith(a, x.m2.Public()) == 1 && contentWith(b, x.m1.Public()) == 1
+	})
+	blob := publish(t, a, 3*content.DefaultPieceSize+5)
+	if err := b.hub.Fetch(ctx, blob); err != nil {
+		t.Fatal(err)
+	}
+	if !sameBlob(t, a.cfg.Store, b.cfg.Store, blob) {
+		t.Fatal("the fetched blob differs")
+	}
+	cancel()
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the content stream outlived its context")
+	}
+}
+
+// TestContentNeedsMember: a content stream from a caller known only by a
+// sync key (no member's key) is refused.
+func TestContentNeedsMember(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p := keys.PeriodOf(time.Now())
+	callee := x.m2.Rendezvous(x.g, p).Public()
+	c, err := a.h.ep.Connect(ctx, keys.CryptoSigner(x.g.SyncKey(p, callee)), callee)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cl, err := hy2.Dial(ctx, c, c.Remote, c.PeerKey, hy2.FromSecret(c.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	stream, err := cl.DialConn(ctx, contentStreamName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.ReadFull(stream, make([]byte, 1)); err == nil {
+		t.Fatal("a sync-key caller's content stream was served")
+	}
+	if n := len(b.contents); n != 0 {
+		t.Fatalf("%d members with content streams", n)
+	}
+}
+
+// TestRemovedMemberContentClosed: removing a member closes its content
+// streams.
+func TestRemovedMemberContentClosed(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	owner := x.join(t, host(t, seed), x.owner, x.r)
+	m := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	opened := make(chan error, 1)
+	go func() { opened <- m.openContent(ctx, x.owner.Public()) }()
+	eventually(t, "the content stream never opened", func() bool { return contentWith(owner, x.m2.Public()) == 1 })
+	if err := owner.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		_, err := (&roster.Writer{R: r, Me: x.owner}).Remove(x.m2.Public(), 0, [32]byte{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := contentWith(owner, x.m2.Public()); n != 0 {
+		t.Fatalf("the removed member still has %d content streams", n)
+	}
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the removed member's side of the stream stayed open")
+	}
+}
+
+// TestContentOutlastsSession: a content stream isn't ended by the session
+// timeout, and a group session runs alongside it.
+func TestContentOutlastsSession(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.SessionTimeout = time.Second })
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	go func() { _ = b.openContent(ctx, x.m1.Public()) }()
+	eventually(t, "the content stream never opened", func() bool { return contentWith(a, x.m2.Public()) == 1 })
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatalf("a session alongside the content stream: %v", err)
+	}
+	time.Sleep(2500 * time.Millisecond) // past a's session timeout
+	if contentWith(a, x.m2.Public()) != 1 {
+		t.Fatal("the session timeout ended the content stream")
+	}
+	blob := publish(t, a, content.DefaultPieceSize)
+	if err := b.hub.Fetch(ctx, blob); err != nil {
+		t.Fatal(err)
+	}
+}

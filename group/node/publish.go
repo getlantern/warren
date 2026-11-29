@@ -47,6 +47,11 @@ func (n *Node) PublishBlob(ctx context.Context, r io.Reader, meta []byte) (id co
 		}
 		return id, false, err
 	}
+	if n.hub != nil && !queued {
+		// Members with a content stream open learn of it now; a held
+		// announcement's blob is listed when their next stream begins.
+		n.hub.Advertise(content.Blob{ID: s.ID, Size: s.Size, PieceSize: s.PieceSize})
+	}
 	return s.ID, queued, nil
 }
 
