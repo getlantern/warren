@@ -827,6 +827,14 @@ func (n *Node) content(ctx context.Context, member keys.PublicKey, stream net.Co
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Still the one kept? It may have been replaced, dropped or closed by
+	// Leave while it waited, and then mustn't reach the hub (or the store).
+	n.cmu.Lock()
+	kept := n.contents[member] == slot && !n.contentDone
+	n.cmu.Unlock()
+	if !kept {
+		return errContentRefused
+	}
 	return n.hub.Serve(ctx, member, stream)
 }
 
@@ -870,6 +878,7 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 		finished bool
 		contents int  // content streams open
 		ending   bool // finish was called with contents open
+		lingers  int  // linger timers armed: only the latest may finish
 	)
 	finish := func() { // cmu held
 		switch {
@@ -955,17 +964,24 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 				// time: closed first, then given up once its close has had
 				// time to reach the caller.
 				_ = stream.Close()
-				time.AfterFunc(lingerFor, giveUp)
+				time.AfterFunc(lingerFor, func() {
+					if streams.Load() == 0 { // a try since keeps it
+						giveUp()
+					}
+				})
 			}
 			cmu.Lock()
 			if contents--; contents == 0 {
 				// Not torn down at once: the stream's close must reach the
 				// peer first, which tearing the connection down would lose.
 				if ending {
-					ending = false
+					lingers++
+					gen := lingers
 					time.AfterFunc(lingerFor, func() {
 						cmu.Lock()
-						finish() // unless another content stream began
+						if gen == lingers {
+							finish() // unless another content stream began
+						}
 						cmu.Unlock()
 					})
 				} else {
@@ -1245,7 +1261,10 @@ func (n *Node) openContent(ctx context.Context, member keys.PublicKey) error {
 		stream, rank, closeAll, connected, err := n.dialContent(ctx, n.cfg.Me.Rendezvous(g, p), callee)
 		if err == nil {
 			defer closeAll()
-			return n.content(ctx, member, stream, rank)
+			if err := n.content(ctx, member, stream, rank); !errors.Is(err, errContentRefused) {
+				return err
+			}
+			return nil // refused here (a stream the member opened outranks it): as if it ended
 		}
 		errs = append(errs, err)
 		if connected || ctx.Err() != nil {
@@ -1274,7 +1293,11 @@ func (n *Node) dialContent(ctx context.Context, as keys.Signer, callee keys.Publ
 		_ = c.Close()
 		return nil, nil, nil, true, err
 	}
-	stream, err = cl.DialConn(cctx, contentStreamName)
+	// The handshake gets a call's time of its own, as a try's does: a slow
+	// punch mustn't leave it none.
+	dctx, dcancel := context.WithTimeout(ctx, n.cfg.CallTimeout)
+	defer dcancel()
+	stream, err = cl.DialConn(dctx, contentStreamName)
 	if err != nil {
 		_ = cl.Close()
 		_ = c.Close()

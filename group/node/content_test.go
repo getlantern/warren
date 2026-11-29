@@ -457,3 +457,42 @@ func TestRemovedPastSessionTimeout(t *testing.T) {
 		t.Fatal("the removed member's side stayed open: the stream's close was lost")
 	}
 }
+
+// TestReplacedWhileWaitingStaysOff: a stream replaced, or closed by Leave,
+// while it waited for the one before it doesn't reach the hub. (n has no
+// hub: reaching it panics.)
+func TestReplacedWhileWaitingStaysOff(t *testing.T) {
+	for _, how := range []string{"replaced", "left"} {
+		t.Run(how, func(t *testing.T) {
+			m := me(3)
+			n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
+			n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
+			first := &contentSlot{c: &closeRecorder{}, rank: []byte("c"), done: make(chan struct{})}
+			if _, ok := n.addContent(m.Public(), first); !ok {
+				t.Fatal("the first stream wasn't kept")
+			}
+			a, b := net.Pipe()
+			defer b.Close()
+			returned := make(chan error, 1)
+			go func() { returned <- n.content(context.Background(), m.Public(), a, []byte("b")) }()
+			eventually(t, "the second stream wasn't kept", func() bool {
+				n.cmu.Lock()
+				defer n.cmu.Unlock()
+				s := n.contents[m.Public()]
+				return s != nil && string(s.rank) == "b"
+			})
+			if how == "replaced" {
+				third := &contentSlot{c: &closeRecorder{}, rank: []byte("a"), done: make(chan struct{})}
+				if _, ok := n.addContent(m.Public(), third); !ok {
+					t.Fatal("the third stream wasn't kept")
+				}
+			} else {
+				n.closeContent()
+			}
+			close(first.done)
+			if err := <-returned; !errors.Is(err, errContentRefused) {
+				t.Fatalf("the stream %s while waiting: %v", how, err)
+			}
+		})
+	}
+}
