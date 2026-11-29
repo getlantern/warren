@@ -1134,9 +1134,10 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          its fetchers ask doesn't strike it out.
          `Node.SetRate` (and `Config.Rate`) caps serving in bytes a second
          across members, paced in each session's serving goroutine, never
-         its reader, by a token bucket that can go into debt; no send
-         waits on it more than 5s, so a cap too low for large pieces (up
-         to 4 MiB) is exceeded rather than have fetchers time out. `Config.Budget` caps what the store keeps: past it,
+         its reader, by a token bucket that can go into debt. A send that
+         has waited 5s may go in debt, one such a 5s across all sessions,
+         so a cap too low for large pieces (up to 4 MiB) is exceeded by at
+         most a piece every 5s rather than have fetchers time out. `Config.Budget` caps what the store keeps: past it,
          after a fetch and on `Tick`, the least recently used blobs
          (fetched, read or served) are deleted, never one in use, one this
          member published, or one held under a pending announcement;
