@@ -1163,8 +1163,8 @@ func (h *Hub) Withdraw(id content.ID, del func() error) error {
 		h.mu.Unlock()
 	}
 	err := del()
-	if b, held := h.blob(id); err != nil && held {
-		h.announce(b) // still held: peers told it's gone learn it isn't
+	if b, held := h.blob(id); err != nil && held && !h.off.Load() {
+		h.announce(b) // still held: peers told it's gone learn it isn't (serving on again re-sends it otherwise)
 	}
 	wake := make(chan struct{})
 	close(*h.offWake.Swap(&wake)) // sends waiting on the rate look again: this blob's are refused

@@ -144,9 +144,15 @@ func (n *Node) fetchBlob(ctx context.Context, b content.Blob) error {
 	unpin := n.pin(b.ID)
 	n.startFetching()
 	defer n.stopFetching()
+	before := len(n.cfg.Store.Pieces(b.ID))
 	err = n.hub.Fetch(ctx, b)
-	if _, held := n.cfg.Store.Info(b.ID); held {
+	if err == nil || len(n.cfg.Store.Pieces(b.ID)) > before {
 		n.used(b.ID) // just used, whole or in part (resumable): the last to go
+	}
+	if err == nil {
+		n.usage.mu.Lock()
+		delete(n.usage.evicted, b.ID) // held again: evicted afresh, if at all
+		n.usage.mu.Unlock()
 	}
 	unpin()
 	n.evictSoon() // unpinned first: a partial fetch counts too

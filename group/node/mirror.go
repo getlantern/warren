@@ -68,20 +68,21 @@ func (n *Node) mirror() {
 		}
 	}()
 	st := &mirroring{failed: map[content.Blob]time.Time{}}
+	is := false // the role as last read: a failed refresh keeps it
 	for {
-		if n.isMirror() {
+		if is = n.isMirror(is); is {
 			if !dialing {
 				n.startFetching() // streams open, whatever else is fetching
 				dialing = true
 			}
-			for n.life.Err() == nil && n.isMirror() {
+			for n.life.Err() == nil && n.isMirror(true) {
 				b, ok := n.mirrorNext(st, time.Now())
 				if !ok {
 					break
 				}
 				err := n.mirrorFetch(b)
 				if err != nil && !errors.Is(err, errTurn) && !errors.Is(err, errNotMirror) && n.life.Err() == nil {
-					remember(st.failed, b, time.Now(), mirrorSkip) // a turn ended while it progressed isn't a failure
+					remember(st.failed, b, time.Now(), mirrorSkip, maxFailed) // a turn ended while it progressed isn't a failure
 				}
 			}
 		} else if dialing {
@@ -97,10 +98,13 @@ func (n *Node) mirror() {
 }
 
 // isMirror reports whether this node's member is a mirror, as of the last
-// refresh.
-func (n *Node) isMirror() bool {
+// refresh; if that failed, it's was, the role as last read.
+func (n *Node) isMirror(was bool) bool {
 	roles, err := n.view()
-	return err == nil && roles[n.cfg.Me.Public()] == roster.Mirror
+	if err != nil {
+		return was
+	}
+	return roles[n.cfg.Me.Public()] == roster.Mirror
 }
 
 // mirrorNext picks the blob to fetch next: of those the inventories list

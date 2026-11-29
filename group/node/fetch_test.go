@@ -970,8 +970,8 @@ func TestMirrorNext(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.usage.evicted = map[content.ID]time.Time{}
-	remember(n.usage.evicted, small[2].ID, now, 0)
-	remember(st.failed, big[0], now, mirrorSkip)
+	remember(n.usage.evicted, small[2].ID, now, 0, maxEvicted)
+	remember(st.failed, big[0], now, mirrorSkip, maxFailed)
 	// Room for either as stored, but not, beside what's held, the evicted one.
 	n.cfg.Budget = 3*ps + 100
 	if b, ok := n.mirrorNext(st, now); ok {
@@ -991,7 +991,7 @@ func TestMirrorNext(t *testing.T) {
 	}
 	// With room for it, the evicted one is fetched again; partly fetched
 	// back, only what's missing needs room.
-	remember(st.failed, big[0], now, mirrorSkip)
+	remember(st.failed, big[0], now, mirrorSkip, maxFailed)
 	stored2, _ := content.StoredLen(small[2].Size, small[2].PieceSize)
 	n.cfg.Budget = n.storedBytes() + int64(stored2) + 10
 	if b := pick(); b != small[2] {
@@ -1011,10 +1011,14 @@ func TestMirrorFetchStalls(t *testing.T) {
 	seed := network(t, 10)
 	x, mk := mirrorGroup(t)
 	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) { c.mirrorStall = 500 * time.Millisecond })
+	// Partly held (sealed here, as far as the store says), the rest
+	// served by no one.
+	b := content.Blob{ID: content.ID{1}, Size: 2 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	if err := m.cfg.Store.Put(b, 0, make([]byte, content.MinPieceSize), nil); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
-	go func() {
-		done <- m.mirrorFetch(content.Blob{ID: content.ID{1}, Size: 10, PieceSize: content.MinPieceSize})
-	}()
+	go func() { done <- m.mirrorFetch(b) }()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -1023,6 +1027,51 @@ func TestMirrorFetchStalls(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("a fetch no one served didn't stall out")
 	}
+	m.usage.mu.Lock()
+	_, used := m.usage.last[b.ID]
+	m.usage.mu.Unlock()
+	if used {
+		t.Fatal("a fetch that stored nothing counted as a use: a dead partial would never age out")
+	}
+}
+
+// TestIsMirrorKeepsRoleOnFailedRefresh: a refresh that failed leaves the
+// role as last read.
+func TestIsMirrorKeepsRoleOnFailedRefresh(t *testing.T) {
+	n := &Node{cfg: Config{Me: me(6)}}
+	n.roles.Store(&rolesView{err: errors.New("refresh failed")})
+	if !n.isMirror(true) || n.isMirror(false) {
+		t.Fatal("a failed refresh changed the role")
+	}
+	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Member}})
+	if n.isMirror(true) {
+		t.Fatal("a refresh naming another role kept the mirror")
+	}
+}
+
+// TestFetchedBackForgetsEviction: a blob fetched whole again is no longer
+// counted evicted.
+func TestFetchedBackForgetsEviction(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	_, id := publishData(t, a, content.DefaultPieceSize)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ann := announced(t, ctx, b, x.m1.Public(), id)
+	b.usage.mu.Lock()
+	b.usage.evicted = map[content.ID]time.Time{id: time.Now()}
+	b.usage.mu.Unlock()
+	if err := b.Fetch(ctx, ann); err != nil {
+		t.Fatal(err)
+	}
+	b.usage.mu.Lock()
+	_, still := b.usage.evicted[id]
+	b.usage.mu.Unlock()
+	if still {
+		t.Fatal("a blob fetched whole again still counts as evicted")
+	}
 }
 
 // TestRemember: past its bound, what's expired goes first, then the
@@ -1030,11 +1079,11 @@ func TestMirrorFetchStalls(t *testing.T) {
 func TestRemember(t *testing.T) {
 	now := time.Now()
 	m := map[int]time.Time{}
-	for k := range maxRemembered {
+	for k := range maxFailed {
 		m[k] = now.Add(time.Duration(k) * time.Millisecond)
 	}
-	remember(m, -1, now.Add(time.Second), mirrorSkip)
-	if _, ok := m[0]; ok || len(m) != maxRemembered {
+	remember(m, -1, now.Add(time.Second), mirrorSkip, maxFailed)
+	if _, ok := m[0]; ok || len(m) != maxFailed {
 		t.Fatalf("the oldest stayed, or the bound didn't hold: %d", len(m))
 	}
 	if _, ok := m[1]; !ok {
@@ -1042,19 +1091,19 @@ func TestRemember(t *testing.T) {
 	}
 	m[2] = now.Add(-mirrorSkip)
 	m[3] = now.Add(-mirrorSkip)
-	remember(m, -2, now.Add(time.Second), mirrorSkip)
+	remember(m, -2, now.Add(time.Second), mirrorSkip, maxFailed)
 	_, kept1 := m[1]
 	_, kept2 := m[2]
-	if !kept1 || kept2 || len(m) != maxRemembered-1 {
+	if !kept1 || kept2 || len(m) != maxFailed-1 {
 		t.Fatalf("expired entries didn't go first: kept1 %v kept2 %v len %d", kept1, kept2, len(m))
 	}
 	// With no expiry, only the oldest goes.
 	m[-3], m[-4] = now.Add(-mirrorSkip), now.Add(-2*mirrorSkip)
 	delete(m, 5) // at the bound exactly
-	remember(m, -5, now.Add(time.Second), 0)
+	remember(m, -5, now.Add(time.Second), 0, maxFailed)
 	_, kept3 := m[-3]
 	_, kept4 := m[-4]
-	if !kept3 || kept4 || len(m) != maxRemembered {
+	if !kept3 || kept4 || len(m) != maxFailed {
 		t.Fatalf("with no expiry: kept3 %v kept4 %v len %d", kept3, kept4, len(m))
 	}
 }

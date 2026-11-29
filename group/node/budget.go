@@ -27,25 +27,32 @@ type usage struct {
 	publishing int
 	published  uint64
 	// evicted is when blobs were last evicted, for a mirror not to fetch
-	// them back while that would only evict others; kept for at most
-	// maxRemembered.
+	// them back while that would only evict others, until fetched whole
+	// again; kept for at most maxEvicted.
 	evicted map[content.ID]time.Time
 }
 
-// maxRemembered bounds usage.evicted and a mirror's failed fetches.
-const maxRemembered = 4096
+const (
+	// maxFailed bounds a mirror's failed fetches.
+	maxFailed = 4096
+	// maxEvicted bounds usage.evicted: as many blobs as a peer's inventory
+	// holds (transfer.MaxInventory's session cap).
+	maxEvicted = 65536
+)
 
-// remember records k at now in m, which holds at most maxRemembered: past
-// that, those older than expire (if it's set) go, then the oldest, so what
-// was recorded last is kept longest.
-func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.Duration) {
-	if _, ok := m[k]; !ok && len(m) >= maxRemembered {
-		for j, at := range m {
-			if expire > 0 && now.Sub(at) >= expire {
-				delete(m, j)
+// remember records k at now in m, which holds at most bound: past that,
+// those older than expire (if it's set) go, then the oldest, so what was
+// recorded last is kept longest.
+func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.Duration, bound int) {
+	if _, ok := m[k]; !ok && len(m) >= bound {
+		if expire > 0 {
+			for j, at := range m {
+				if now.Sub(at) >= expire {
+					delete(m, j)
+				}
 			}
 		}
-		if len(m) >= maxRemembered {
+		if len(m) >= bound {
 			var oldest K
 			var first time.Time
 			for j, at := range m {
@@ -228,7 +235,7 @@ func (n *Node) evict(ctx context.Context) error {
 			if u.evicted == nil {
 				u.evicted = map[content.ID]time.Time{}
 			}
-			remember(u.evicted, h.b.ID, time.Now(), 0) // no expiry: an evicted blob waits for room however long
+			remember(u.evicted, h.b.ID, time.Now(), 0, maxEvicted) // no expiry: an evicted blob waits for room
 		}
 		u.mu.Unlock()
 		if err != nil {

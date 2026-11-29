@@ -2614,10 +2614,20 @@ func TestWithdrawFailedReannounced(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if err := a.Withdraw(s.ID, func() error { return errors.New("disk") }); err == nil {
-		t.Fatal("a failed delete reported done")
+	// The delete fails only once the peer has dropped the blob, so its
+	// coming back is the re-announcement.
+	del := func() error {
+		for len(b.Known()) != 0 {
+			if time.Now().After(deadline) {
+				return errors.New("never dropped")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return errors.New("disk")
 	}
-	time.Sleep(200 * time.Millisecond)
+	if err := a.Withdraw(s.ID, del); err == nil || err.Error() != "disk" {
+		t.Fatalf("withdrawal: %v", err)
+	}
 	for len(b.Known()) != 1 {
 		if time.Now().After(deadline) {
 			t.Fatal("a blob still held is no longer known after a failed withdrawal")
