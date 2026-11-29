@@ -1117,8 +1117,8 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          reached first, redialing each with backoff (1s to 30s) when its
          stream ends, since a refusal looks like an end. A member whose
          dial fails, or every member picked once fetches have brought
-         nothing for 30s, sits out 30s, so the rest of a larger group get
-         their turn. A reader refuses a blob held under another
+         nothing for 30s, goes to the back of the line, so in a larger
+         group each gets a turn before any has another. A reader refuses a blob held under another
          description (`transfer.ErrConflict`);
       2. serving on or off with a rate cap, and the storage budget (least
          recently used evicted, never what it published or is fetching).

@@ -444,3 +444,39 @@ func TestDialingRotates(t *testing.T) {
 		t.Fatalf("the blob fetched after rotating reads back wrong: %v", err)
 	}
 }
+
+// TestDialingRotatesThroughAll: with picks for one at a time, stalls walk
+// the line through every member, so a holder reached last is reached.
+func TestDialingRotatesThroughAll(t *testing.T) {
+	x := newGroup(t)
+	x.admins(t) // me(4) and me(5) join the roster
+	f, err := x.r.Fold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.g = x.r.Keyring(x.owner).Secrets[f.Current]
+	seed := network(t, 12)
+	holder := x.join(t, host(t, seed), x.owner, x.r)
+	others := []*keys.Identity{x.m1, me(4), me(5)} // online, holding nothing
+	for _, id := range others {
+		x.join(t, host(t, seed), id, x.r)
+	}
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	b.fetcher.peers, b.fetcher.interval, b.fetcher.stall = 1, 200*time.Millisecond, time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	d, id := publishData(t, holder, content.DefaultPieceSize)
+	ann := announced(t, ctx, b, x.owner.Public(), id)
+	for _, o := range others { // each reached after the holder: picked before it
+		if err := b.Call(ctx, o.Public()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Fetch(ctx, ann); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := content.Read(b.cfg.Store, ann, &got); err != nil || !bytes.Equal(got.Bytes(), d) {
+		t.Fatalf("the blob fetched after rotating through every member reads back wrong: %v", err)
+	}
+}

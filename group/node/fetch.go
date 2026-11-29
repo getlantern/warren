@@ -25,8 +25,9 @@ const maxContentPeers = 8
 // Redialing a member backs off from contentBackoff to contentBackoffMax,
 // starting over after a stream that lasted contentBackoffMax. A member
 // whose dial fails, or every member picked when fetches have brought
-// nothing for contentStall, sits out contentBackoffMax, so with more
-// members than picks the rest get their turn: a holder may be among them.
+// nothing for contentStall, goes to the back of the line, so with more
+// members than picks each gets a turn before any has another: a holder
+// may be among them.
 const (
 	contentBackoff    = time.Second
 	contentBackoffMax = 30 * time.Second
@@ -50,7 +51,8 @@ type fetcher struct {
 	interval time.Duration                  // between looks for members to dial; zero means 2s
 	peers    int                            // members kept streams with; zero means maxContentPeers
 	stall    time.Duration                  // fetches bringing nothing this long rotate the picks; zero means contentStall
-	benched  map[keys.PublicKey]time.Time   // members sitting out, until when
+	turns    map[keys.PublicKey]uint64      // when each member was last sent to the back of the line
+	turn     uint64                         // the last turn given
 }
 
 // dialWorker keeps a content stream with one member (keepContent).
@@ -263,17 +265,19 @@ func (n *Node) keepContent(ctx context.Context, member keys.PublicKey, w *dialWo
 	}
 }
 
-// bench has member sit out contentBackoffMax. fetcher.mu held.
+// bench sends member to the back of the line. fetcher.mu held.
 func (n *Node) bench(member keys.PublicKey) {
-	if n.fetcher.benched == nil {
-		n.fetcher.benched = map[keys.PublicKey]time.Time{}
+	if n.fetcher.turns == nil {
+		n.fetcher.turns = map[keys.PublicKey]uint64{}
 	}
-	n.fetcher.benched[member] = time.Now().Add(contentBackoffMax)
+	n.fetcher.turn++
+	n.fetcher.turns[member] = n.fetcher.turn
 }
 
-// contentPeers is the members to keep content streams with: those reached
-// most recently first, then the rest of the roster, at most
-// maxContentPeers, those sitting out after them (if picks are left).
+// contentPeers is the members to keep content streams with, at most
+// maxContentPeers: those never sent to the back of the line first, then
+// those sent longest ago; within each, those reached most recently first,
+// then the rest of the roster.
 func (n *Node) contentPeers() []keys.PublicKey {
 	roles, err := n.view()
 	if err != nil {
@@ -286,23 +290,22 @@ func (n *Node) contentPeers() []keys.PublicKey {
 			members = append(members, m)
 		}
 	}
-	now := time.Now()
 	n.fetcher.mu.Lock()
-	benched := map[keys.PublicKey]bool{}
-	for m, until := range n.fetcher.benched {
-		if now.Before(until) {
-			benched[m] = true
-		} else {
-			delete(n.fetcher.benched, m)
+	turns := map[keys.PublicKey]uint64{}
+	for m, t := range n.fetcher.turns {
+		if roles[m] == roster.None {
+			delete(n.fetcher.turns, m) // left the roster: not kept
+			continue
 		}
+		turns[m] = t
 	}
 	n.fetcher.mu.Unlock()
 	slices.SortFunc(members, func(a, b keys.PublicKey) int {
-		if benched[a] != benched[b] {
-			if benched[a] {
-				return 1 // sitting out: last
+		if turns[a] != turns[b] {
+			if turns[a] < turns[b] {
+				return -1 // sent back longer ago (or never): first
 			}
-			return -1
+			return 1
 		}
 		if c := seen[b].Compare(seen[a]); c != 0 {
 			return c // the more recent first; never seen last
