@@ -36,12 +36,12 @@ type usage struct {
 const maxRemembered = 4096
 
 // remember records k at now in m, which holds at most maxRemembered: past
-// that, those older than mirrorSkip go, then the oldest, so what was
-// recorded last is skipped longest.
-func remember[K comparable](m map[K]time.Time, k K, now time.Time) {
+// that, those older than expire (if it's set) go, then the oldest, so what
+// was recorded last is kept longest.
+func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.Duration) {
 	if _, ok := m[k]; !ok && len(m) >= maxRemembered {
 		for j, at := range m {
-			if now.Sub(at) >= mirrorSkip {
+			if expire > 0 && now.Sub(at) >= expire {
 				delete(m, j)
 			}
 		}
@@ -228,7 +228,7 @@ func (n *Node) evict(ctx context.Context) error {
 			if u.evicted == nil {
 				u.evicted = map[content.ID]time.Time{}
 			}
-			remember(u.evicted, h.b.ID, time.Now())
+			remember(u.evicted, h.b.ID, time.Now(), 0) // no expiry: an evicted blob waits for room however long
 		}
 		u.mu.Unlock()
 		if err != nil {

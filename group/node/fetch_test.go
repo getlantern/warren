@@ -970,8 +970,8 @@ func TestMirrorNext(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.usage.evicted = map[content.ID]time.Time{}
-	remember(n.usage.evicted, small[2].ID, now)
-	remember(st.failed, big[0], now)
+	remember(n.usage.evicted, small[2].ID, now, 0)
+	remember(st.failed, big[0], now, mirrorSkip)
 	// Room for either as stored, but not, beside what's held, the evicted one.
 	n.cfg.Budget = 3*ps + 100
 	if b, ok := n.mirrorNext(st, now); ok {
@@ -989,10 +989,19 @@ func TestMirrorNext(t *testing.T) {
 	if b, ok := n.mirrorNext(st, now); ok {
 		t.Fatalf("picked %v past the budget as stored", b)
 	}
-	// With room for it, the evicted one is fetched again.
-	n.cfg.Budget = 1 << 30
+	// With room for it, the evicted one is fetched again; partly fetched
+	// back, only what's missing needs room.
+	remember(st.failed, big[0], now, mirrorSkip)
+	stored2, _ := content.StoredLen(small[2].Size, small[2].PieceSize)
+	n.cfg.Budget = n.storedBytes() + int64(stored2) + 10
 	if b := pick(); b != small[2] {
 		t.Fatalf("with room, picked %v, want the evicted one", b)
+	}
+	if err := store.Put(small[2], 0, make([]byte, ps), nil); err != nil {
+		t.Fatal(err)
+	}
+	if b := pick(); b != small[2] {
+		t.Fatalf("partly fetched back, picked %v, want it resumed", b)
 	}
 }
 
@@ -1024,7 +1033,7 @@ func TestRemember(t *testing.T) {
 	for k := range maxRemembered {
 		m[k] = now.Add(time.Duration(k) * time.Millisecond)
 	}
-	remember(m, -1, now.Add(time.Second))
+	remember(m, -1, now.Add(time.Second), mirrorSkip)
 	if _, ok := m[0]; ok || len(m) != maxRemembered {
 		t.Fatalf("the oldest stayed, or the bound didn't hold: %d", len(m))
 	}
@@ -1033,11 +1042,20 @@ func TestRemember(t *testing.T) {
 	}
 	m[2] = now.Add(-mirrorSkip)
 	m[3] = now.Add(-mirrorSkip)
-	remember(m, -2, now.Add(time.Second))
+	remember(m, -2, now.Add(time.Second), mirrorSkip)
 	_, kept1 := m[1]
 	_, kept2 := m[2]
 	if !kept1 || kept2 || len(m) != maxRemembered-1 {
 		t.Fatalf("expired entries didn't go first: kept1 %v kept2 %v len %d", kept1, kept2, len(m))
+	}
+	// With no expiry, only the oldest goes.
+	m[-3], m[-4] = now.Add(-mirrorSkip), now.Add(-2*mirrorSkip)
+	delete(m, 5) // at the bound exactly
+	remember(m, -5, now.Add(time.Second), 0)
+	_, kept3 := m[-3]
+	_, kept4 := m[-4]
+	if !kept3 || kept4 || len(m) != maxRemembered {
+		t.Fatalf("with no expiry: kept3 %v kept4 %v len %d", kept3, kept4, len(m))
 	}
 }
 
@@ -1070,5 +1088,11 @@ func TestMirrorTurnEnds(t *testing.T) {
 	}
 	if got := len(m.cfg.Store.Pieces(id)); got == 0 || got >= 12 {
 		t.Fatalf("the turn kept %d of 12 pieces", got)
+	}
+	m.usage.mu.Lock()
+	_, used := m.usage.last[id]
+	m.usage.mu.Unlock()
+	if !used {
+		t.Fatal("a partly fetched blob counts as never used: the first to be evicted")
 	}
 }

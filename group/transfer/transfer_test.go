@@ -2598,3 +2598,30 @@ func TestWithdrawForgotten(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestWithdrawFailedReannounced: a withdrawal whose delete fails leaves the
+// blob known to peers, as it's still held.
+func TestWithdrawFailedReannounced(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sa, s := sealed(t, data(t, 3*content.MinPieceSize))
+	a, b := hub(sa, Config{}), hub(content.NewMemStore(), Config{})
+	link(ctx, a, peer(1), b, peer(2))
+	deadline := time.Now().Add(5 * time.Second)
+	for len(b.Known()) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the inventory never arrived")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := a.Withdraw(s.ID, func() error { return errors.New("disk") }); err == nil {
+		t.Fatal("a failed delete reported done")
+	}
+	time.Sleep(200 * time.Millisecond)
+	for len(b.Known()) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("a blob still held is no longer known after a failed withdrawal")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

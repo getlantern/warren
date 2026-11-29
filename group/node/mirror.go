@@ -39,8 +39,9 @@ const (
 )
 
 var (
-	errStalled = errors.New("node: mirror fetch stalled")
-	errTurn    = errors.New("node: mirror fetch's turn ended")
+	errStalled   = errors.New("node: mirror fetch stalled")
+	errTurn      = errors.New("node: mirror fetch's turn ended")
+	errNotMirror = errors.New("node: no longer a mirror")
 )
 
 // mirroring is a mirror's state between fetches.
@@ -78,8 +79,9 @@ func (n *Node) mirror() {
 				if !ok {
 					break
 				}
-				if err := n.mirrorFetch(b); err != nil && !errors.Is(err, errTurn) && n.life.Err() == nil {
-					remember(st.failed, b, time.Now()) // a turn ended while it progressed isn't a failure
+				err := n.mirrorFetch(b)
+				if err != nil && !errors.Is(err, errTurn) && !errors.Is(err, errNotMirror) && n.life.Err() == nil {
+					remember(st.failed, b, time.Now(), mirrorSkip) // a turn ended while it progressed isn't a failure
 				}
 			}
 		} else if dialing {
@@ -115,7 +117,8 @@ func (n *Node) mirrorNext(st *mirroring, now time.Time) (content.Blob, bool) {
 		evicted[id] = true
 	}
 	n.usage.mu.Unlock()
-	free := int64(-1) // what's left of the budget, once needed
+	var free int64 // what's left of the budget, once needed
+	freeKnown := false
 	byPeer := map[keys.PublicKey][]content.Blob{}
 	for b, peers := range n.hub.Known() {
 		if n.whole(b) {
@@ -129,10 +132,16 @@ func (n *Node) mirrorNext(st *mirroring, now time.Time) (content.Blob, bool) {
 			continue // it couldn't be kept
 		}
 		if evicted[b.ID] && n.cfg.Budget > 0 {
-			if free < 0 {
-				free = n.cfg.Budget - n.storedBytes()
+			if !freeKnown {
+				free, freeKnown = n.cfg.Budget-n.storedBytes(), true
 			}
-			if int64(stored) > free {
+			missing := int64(stored)
+			if held, ok := n.cfg.Store.Info(b.ID); ok && held == b {
+				for _, i := range n.cfg.Store.Pieces(b.ID) {
+					missing -= int64(content.PieceLen(b.Size, b.PieceSize, i))
+				}
+			}
+			if missing > free {
 				continue // fetching it back would only evict another
 			}
 		}
@@ -209,8 +218,8 @@ func (n *Node) mirrorFetch(b content.Blob) error {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				if !n.isMirror() {
-					cancel(errors.New("node: no longer a mirror"))
+				if roles, err := n.view(); err == nil && roles[n.cfg.Me.Public()] != roster.Mirror {
+					cancel(errNotMirror) // a refresh that failed isn't taken for a change
 					return
 				}
 				if h := len(n.cfg.Store.Pieces(b.ID)); h != held {
