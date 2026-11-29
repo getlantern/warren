@@ -428,7 +428,8 @@ an admin that hasn't yet seen a change can seal an epoch key to a device the
 fold ends up treating as a mirror; the corrective rekey (*Removal*) keeps
 that from reaching the current key, but the earlier one stays readable to
 it. A mirror fetches every blob in the
-inventories it receives, up to its storage budget; it learns blob IDs and
+inventories it receives, up to its storage budget (leaving one it evicted
+for an hour, so a small budget doesn't churn); it learns blob IDs and
 sizes, which it would see by serving anyway. A rekey seals the new `G'` to
 mirrors as to members, and the new epoch key to members only.
 

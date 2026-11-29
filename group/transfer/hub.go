@@ -943,6 +943,25 @@ func (h *Hub) haves(id content.ID, i uint32) []out {
 	return msgs
 }
 
+// Known is the blobs the peers' inventories list, each description once
+// (peers may describe one ID differently, and only the true one fetches):
+// what a blind mirror, which reads no announcements, learns to fetch from.
+func (h *Hub) Known() []content.Blob {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := map[content.Blob]bool{}
+	var out []content.Blob
+	for _, s := range h.peers {
+		for _, b := range s.inventory {
+			if !seen[b] {
+				seen[b] = true
+				out = append(out, b)
+			}
+		}
+	}
+	return out
+}
+
 // Advertise tells every peer the store now holds blob b (sealed here, say,
 // rather than fetched), so a peer's fetch of it can ask us. Sessions begun
 // later list it in their inventory anyway.

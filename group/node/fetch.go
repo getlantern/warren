@@ -127,6 +127,12 @@ func (n *Node) Announcement(ctx context.Context, author keys.PublicKey, id conte
 // short resumes. While it runs, the node keeps content streams open to
 // members it can reach. Without a store, Fetch refuses (ErrNoStore).
 func (n *Node) Fetch(ctx context.Context, a *content.Announcement) error {
+	return n.fetchBlob(ctx, blobOf(a))
+}
+
+// fetchBlob is Fetch for a blob's description: what a mirror, which reads
+// no announcements, has from inventories.
+func (n *Node) fetchBlob(ctx context.Context, b content.Blob) error {
 	if n.hub == nil {
 		return ErrNoStore
 	}
@@ -135,12 +141,12 @@ func (n *Node) Fetch(ctx context.Context, a *content.Announcement) error {
 		return err
 	}
 	defer stop()
-	unpin := n.pin(a.ID)
+	unpin := n.pin(b.ID)
 	n.startFetching()
 	defer n.stopFetching()
-	err = n.hub.Fetch(ctx, blobOf(a))
+	err = n.hub.Fetch(ctx, b)
 	if err == nil {
-		n.used(a.ID) // just used: the last to go
+		n.used(b.ID) // just used: the last to go
 	}
 	unpin()
 	n.evictSoon() // unpinned first: a partial fetch counts too

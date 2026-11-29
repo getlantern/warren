@@ -2543,3 +2543,35 @@ func TestLimiterClampAndRefundExact(t *testing.T) {
 		t.Fatalf("refunding what was charged left %v tokens: more than was taken", after)
 	}
 }
+
+// TestKnown: Known lists each description peers' inventories hold once,
+// and keeps a false description of an ID beside the true one.
+func TestKnown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sa, s := sealed(t, data(t, 3*content.MinPieceSize))
+	falseBlob := content.Blob{ID: s.ID, Size: s.Size + 1, PieceSize: s.PieceSize}
+	sc := content.NewMemStore()
+	if err := sc.Put(falseBlob, 0, []byte{1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	h := hub(content.NewMemStore(), Config{})
+	link(ctx, hub(sa, Config{}), peer(1), h, peer(9))
+	link(ctx, hub(sa, Config{}), peer(2), h, peer(9)) // the same blob from two peers
+	link(ctx, hub(sc, Config{}), peer(3), h, peer(9))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		known := h.Known()
+		got := map[content.Blob]int{}
+		for _, b := range known {
+			got[b]++
+		}
+		if len(known) == 2 && got[blobOf(s)] == 1 && got[falseBlob] == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Known: %v", known)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

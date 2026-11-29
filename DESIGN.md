@@ -1189,7 +1189,15 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       corrective `rekey` itself on its next `Tick` (`Join` ticks, so
       straight away for one joining an exposed roster, though a failure
       there doesn't fail the join). Content blobs join the queue in step 6;
-   4. mirrors, once content and swarming exist.
+   4. mirrors (built): a node whose member has the `mirror` role (it holds
+      `G` but no epoch keys) keeps its content streams open while it is
+      one, and every 5 s fetches, one at a time and smallest first, each
+      blob the members' inventories list (`transfer.Hub.Known`) that it
+      doesn't hold and that fits `Config.Budget`, verified against the
+      blob's ID; it serves them as any member does. A blob it evicted, or
+      failed to fetch (each fetch is bounded at 10 minutes), is left for an
+      hour, so a budget smaller than what the group holds doesn't churn.
+      Members fetch only what they're asked to.
 
 **B. DHT speed** (*Performance against libtorrent*): the hit median is
 still about twice libtorrent's, which is routing-table work, not tuning:

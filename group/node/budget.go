@@ -26,7 +26,13 @@ type usage struct {
 	// member published may be missing the blob just sealed.
 	publishing int
 	published  uint64
+	// evicted is when blobs were last evicted, for a mirror not to fetch
+	// them straight back (mirrorSkip); kept for at most maxEvicted.
+	evicted map[content.ID]time.Time
 }
+
+// maxEvicted bounds usage.evicted.
+const maxEvicted = 4096
 
 // publish marks a PublishBlob running until the returned func is called.
 func (n *Node) publish() func() {
@@ -194,6 +200,10 @@ func (n *Node) evict(ctx context.Context) error {
 		}
 		if err == nil {
 			delete(u.last, h.b.ID)
+			if u.evicted == nil || len(u.evicted) >= maxEvicted {
+				u.evicted = map[content.ID]time.Time{} // the oldest go with the rest: skipped less long
+			}
+			u.evicted[h.b.ID] = time.Now()
 		}
 		u.mu.Unlock()
 		if err != nil {

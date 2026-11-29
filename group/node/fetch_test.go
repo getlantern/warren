@@ -813,3 +813,93 @@ func TestEvictWaitsOutUnknownOwn(t *testing.T) {
 		t.Fatalf("eviction with this member's own blobs untellable left %d of 2 blobs", n)
 	}
 }
+
+// mirrorGroup is newGroup with a mirror, me(6), added.
+func mirrorGroup(t *testing.T) (*group, *keys.Identity) {
+	t.Helper()
+	x := newGroup(t)
+	m := me(6)
+	if _, err := (&roster.Writer{R: x.r, Me: x.owner}).Add(m.Public(), "mirror", roster.Mirror, keys.PublicKey{}); err != nil {
+		t.Fatal(err)
+	}
+	return x, m
+}
+
+// TestMirror: a mirror fetches what members hold without being asked, and
+// serves it once its publisher has gone.
+func TestMirror(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) { c.mirrorEvery = 200 * time.Millisecond })
+	d, id := publishData(t, a, 2*content.DefaultPieceSize)
+	eventually(t, "the mirror never fetched the member's blob", func() bool {
+		b, ok := m.cfg.Store.Info(id)
+		n, _ := content.Pieces(b.Size, b.PieceSize)
+		return ok && len(m.cfg.Store.Pieces(id)) == int(n)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ann := ownAnnouncement(t, ctx, a, id)
+	if err := a.Leave(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	if err := b.Fetch(ctx, ann); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := content.Read(b.cfg.Store, ann, &got); err != nil || !bytes.Equal(got.Bytes(), d) {
+		t.Fatalf("the blob fetched from the mirror reads back wrong: %v", err)
+	}
+}
+
+// TestMirrorBudget: a mirror with room for one blob of two keeps one and
+// doesn't fetch back what it evicted.
+func TestMirrorBudget(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	stored := int64(content.PieceLen(content.DefaultPieceSize, content.DefaultPieceSize, 0))
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
+		c.mirrorEvery = 200 * time.Millisecond
+		c.Budget = stored
+	})
+	_, id1 := publishData(t, a, content.DefaultPieceSize)
+	_, id2 := publishData(t, a, content.DefaultPieceSize)
+	_, big := publishData(t, a, 2*content.DefaultPieceSize) // past the budget: never fetched
+	held := func(id content.ID) bool { _, ok := m.cfg.Store.Info(id); return ok }
+	eventually(t, "the mirror never evicted one of two blobs", func() bool {
+		m.usage.mu.Lock()
+		defer m.usage.mu.Unlock()
+		return len(m.usage.evicted) > 0
+	})
+	time.Sleep(2 * time.Second) // rounds enough to fetch the evicted one back, if it would
+	m.usage.mu.Lock()
+	evictions := len(m.usage.evicted)
+	m.usage.mu.Unlock()
+	if evictions != 1 || held(id1) == held(id2) {
+		t.Fatalf("the mirror churned: %d evictions, holds first %v, second %v", evictions, held(id1), held(id2))
+	}
+	if held(big) {
+		t.Fatal("the mirror fetched a blob larger than its budget")
+	}
+}
+
+// TestMembersDontMirror: a member fetches nothing it isn't asked to.
+func TestMembersDontMirror(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.mirrorEvery = 100 * time.Millisecond })
+	_, id := publishData(t, a, content.DefaultPieceSize)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+	if _, ok := b.cfg.Store.Info(id); ok {
+		t.Fatal("a member fetched a blob unasked")
+	}
+}

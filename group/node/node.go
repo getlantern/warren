@@ -269,8 +269,11 @@ type Config struct {
 	// Budget caps what Store keeps of blobs, in bytes: past it, the least
 	// recently used (fetched, read, or served) are deleted after a fetch
 	// and on Tick, never one in use, nor one this member published. Zero is
-	// no cap.
+	// no cap. A mirror fetches every blob its members hold that fits.
 	Budget int64
+	// mirrorEvery is how often a mirror looks for blobs to fetch; zero
+	// means the mirrorEvery constant. For tests.
+	mirrorEvery time.Duration
 }
 
 func withDefaults(cfg Config) Config {
@@ -499,6 +502,9 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 		return nil, err
 	}
 	n.ready.Store(true)
+	if n.hub != nil {
+		go n.mirror() // does nothing unless this member is a mirror
+	}
 	return n, nil
 }
 
