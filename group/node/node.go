@@ -337,7 +337,8 @@ type Node struct {
 	logsAt int
 
 	// hub moves blobs' pieces over content streams; nil without a Store.
-	hub *transfer.Hub
+	hub     *transfer.Hub
+	fetcher fetcher // fetches running, and the content streams kept for them
 	// byRendezvous is, as of the last refresh, the member each admitted
 	// rendezvous key belongs to (sync keys name no member): who a content
 	// stream's caller is.

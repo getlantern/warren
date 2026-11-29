@@ -2113,3 +2113,33 @@ func TestCancelFreesQueueSlot(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 }
+
+// TestWait: Wait returns once a fetched piece is stored, at once for one
+// held already, and when its context ends otherwise.
+func TestWait(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 3*content.MinPieceSize))
+	b := blobOf(s)
+	if err := hub(seedStore, Config{}).Wait(ctx, b.ID, 1); err != nil {
+		t.Fatalf("waiting for a piece held: %v", err)
+	}
+	me := hub(content.NewMemStore(), Config{})
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer stop()
+	if err := me.Wait(short, b.ID, 2); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting for a piece nobody brings: %v", err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- me.Wait(ctx, b.ID, 2) }()
+	link(ctx, hub(seedStore, Config{}), peer(1), me, peer(2))
+	go func() { _ = me.Fetch(ctx, b) }()
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Wait didn't return once the piece was fetched")
+	}
+}
