@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -18,7 +19,8 @@ type usage struct {
 	mu       sync.Mutex
 	last     map[content.ID]time.Time
 	active   map[content.ID]int
-	evicting bool // an eviction is running: another asked for is skipped
+	evicting bool // an eviction is running: one asked for meanwhile runs after it
+	again    bool // one was asked for while evicting
 	// publishing counts PublishBlobs running, and published counts those
 	// begun: an eviction overlapping one gives up, as its idea of what this
 	// member published may be missing the blob just sealed.
@@ -99,6 +101,7 @@ func (n *Node) evict(ctx context.Context) error {
 	u := &n.usage
 	u.mu.Lock()
 	if u.evicting {
+		u.again = true // the running pass may have looked before this change
 		u.mu.Unlock()
 		return nil
 	}
@@ -113,7 +116,12 @@ func (n *Node) evict(ctx context.Context) error {
 	defer func() {
 		u.mu.Lock()
 		u.evicting = false
+		again := u.again
+		u.again = false
 		u.mu.Unlock()
+		if again {
+			n.evictSoon()
+		}
 	}()
 	store := n.cfg.Store
 	type held struct {
@@ -134,6 +142,9 @@ func (n *Node) evict(ctx context.Context) error {
 		return nil
 	}
 	keep, err := n.ownBlobs(ctx)
+	if errors.Is(err, errOwnUnknown) {
+		return nil // what's this member's can't all be told: nothing deleted
+	}
 	if err != nil {
 		return err
 	}
@@ -184,8 +195,14 @@ func (n *Node) evict(ctx context.Context) error {
 	return nil
 }
 
+// errOwnUnknown means ownBlobs can't tell everything this member
+// published: some of its own log is hidden (an epoch that stopped
+// counting, a fork) or can't be opened. Eviction then waits.
+var errOwnUnknown = errors.New("node: this member's own blobs can't all be told")
+
 // ownBlobs is the blobs this member announced, in its log or held to go
-// out: never evicted.
+// out: never evicted. If its own log is hidden in part, or has an entry it
+// can't open, it can't tell, and says so (errOwnUnknown).
 func (n *Node) ownBlobs(ctx context.Context) (map[content.ID]bool, error) {
 	own := map[content.ID]bool{}
 	err := n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
@@ -201,6 +218,13 @@ func (n *Node) ownBlobs(ctx context.Context) (map[content.ID]bool, error) {
 		if l == nil {
 			return nil
 		}
+		var top uint64
+		if h := l.Head(); h != nil {
+			top = h.Seq
+		}
+		if l.Peak() > top {
+			return errOwnUnknown // entries held but hidden: blobs among them unknown
+		}
 		epochs := r.Keyring(n.cfg.Me).Epochs
 		for seq := uint64(1); ; seq++ {
 			if err := ctx.Err(); err != nil {
@@ -212,9 +236,13 @@ func (n *Node) ownBlobs(ctx context.Context) (map[content.ID]bool, error) {
 			}
 			key, ok := epochs[e.Epoch]
 			if !ok {
-				continue
+				return errOwnUnknown
 			}
-			if kind, body, err := e.Open(key); err == nil && kind == memberlog.Blob {
+			kind, body, err := e.Open(key)
+			if err != nil {
+				return errOwnUnknown
+			}
+			if kind == memberlog.Blob {
 				if a, err := content.DecodeAnnouncement(body); err == nil {
 					own[a.ID] = true
 				}

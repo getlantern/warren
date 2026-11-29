@@ -135,15 +135,16 @@ func (n *Node) Fetch(ctx context.Context, a *content.Announcement) error {
 		return err
 	}
 	defer stop()
-	defer n.pin(a.ID)()
+	unpin := n.pin(a.ID)
 	n.startFetching()
 	defer n.stopFetching()
-	if err := n.hub.Fetch(ctx, blobOf(a)); err != nil {
-		return err
+	err = n.hub.Fetch(ctx, blobOf(a))
+	if err == nil {
+		n.used(a.ID) // just used: the last to go
 	}
-	n.used(a.ID)
-	n.evictSoon() // this one just used: the last to go
-	return nil
+	unpin()
+	n.evictSoon() // unpinned first: a partial fetch counts too
+	return err
 }
 
 // lived is ctx ended also with the node's life; it refuses once that has
@@ -225,7 +226,12 @@ func (n *Node) dial(ctx context.Context) {
 	defer t.Stop()
 	progress, progressAt := n.hub.Progress(), time.Now()
 	for {
-		if p := n.hub.Progress(); p != progress {
+		f.mu.Lock()
+		idle := f.running == 0
+		f.mu.Unlock()
+		if p := n.hub.Progress(); p != progress || idle {
+			// Idle (streams kept for the next fetch) there's nothing to bring:
+			// no rotating, and the clock starts over when a fetch begins.
 			progress, progressAt = p, time.Now()
 		} else if time.Since(progressAt) >= stall {
 			// Nothing brought: bench the picks, so others get a turn.

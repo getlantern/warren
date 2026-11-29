@@ -80,8 +80,8 @@ type Config struct {
 	TreeCache int
 	// NoServe starts the hub not serving (SetServing).
 	NoServe bool
-	// Rate caps what the hub serves, in bytes a second, across its peers;
-	// zero is no cap (SetRate).
+	// Rate caps what the hub serves, in bytes a second, across its peers
+	// (at least MinRate); zero is no cap (SetRate).
 	Rate int64
 	// Served, if set, is told each blob a piece of is served, as it's
 	// sent: for a store keeping what's used.
@@ -149,7 +149,7 @@ func New(cfg Config) *Hub {
 	h := &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, bad: map[content.ID]map[uint32]bool{},
 		trees: treeCache{max: cfg.TreeCache, trees: map[content.ID]*content.Tree{}, bad: map[content.ID]bool{}}}
 	h.off.Store(cfg.NoServe)
-	h.rate.set(cfg.Rate)
+	h.rate.set(capRate(cfg.Rate))
 	wake := make(chan struct{})
 	h.offWake.Store(&wake)
 	return h
@@ -215,9 +215,24 @@ func (h *Hub) SetServing(on bool) {
 	h.send(msgs) // under mu: frames go in the order of the changes they carry
 }
 
-// SetRate caps what the hub serves, in bytes a second across its peers;
-// zero is no cap.
-func (h *Hub) SetRate(bytesPerSecond int64) { h.rate.set(bytesPerSecond) }
+// MinRate is the lowest cap SetRate (and Config.Rate) takes; one under it
+// is raised to it. Below about a piece per request timeout (17 KiB/s for
+// 256 KiB pieces and the default 15s), fetchers' requests time out before
+// a piece can arrive, and they strike the hub for it: to stop serving,
+// use SetServing(false).
+const MinRate = 32 << 10
+
+// SetRate caps what the hub serves, in bytes a second across its peers
+// (at least MinRate); zero is no cap.
+func (h *Hub) SetRate(bytesPerSecond int64) { h.rate.set(capRate(bytesPerSecond)) }
+
+// capRate raises a cap under MinRate to it; zero (no cap) stays.
+func capRate(r int64) int64 {
+	if r > 0 && r < MinRate {
+		return MinRate
+	}
+	return r
+}
 
 // limiter paces bytes to a rate: a token bucket in bytes, filled at the
 // rate up to a second's worth, that may go into debt. A send goes once the
@@ -258,6 +273,13 @@ func (l *limiter) fill(now time.Time) {
 // closed first (false).
 func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
 	for {
+		select { // given up already: nothing taken for a frame that won't go
+		case <-gone:
+			return false
+		case <-wake:
+			return false
+		default:
+		}
 		l.mu.Lock()
 		if l.rate <= 0 {
 			l.mu.Unlock()
@@ -967,23 +989,30 @@ func (s *session) serve() {
 		s.queue = s.queue[1:]
 		delete(s.queued, r.req)
 		s.cmu.Unlock()
-		wake := *s.h.offWake.Load() // before answer: serving turned off during it wakes the wait
-		if data, proof, ok := s.h.answer(s, r); ok {
-			frame := encodePiece(r.req, r.id, r.i, proof, data)
-			// Paced in this goroutine, never the reader; serving turned off
-			// meanwhile, the piece is refused rather than sent.
-			if !s.h.rate.wait(len(frame), s.gone, wake) || s.h.off.Load() {
-				select {
-				case <-s.gone:
-					return
-				default:
-				}
-				s.h.refuseOff(s, r)
-				continue
+		for { // until r is answered: sent, or refused
+			wake := *s.h.offWake.Load() // before answer: serving turned off during it wakes the wait
+			data, proof, ok := s.h.answer(s, r)
+			if !ok {
+				break // refused
 			}
-			s.sendPiece(frame)
-			if served := s.h.cfg.Served; served != nil {
-				served(r.id)
+			frame := encodePiece(r.req, r.id, r.i, proof, data)
+			// Paced in this goroutine, never the reader. Woken (serving off,
+			// or a blob withdrawn) it's refused if serving is off, else looked
+			// at again: the piece may be gone.
+			if s.h.rate.wait(len(frame), s.gone, wake) && !s.h.off.Load() {
+				s.sendPiece(frame)
+				if served := s.h.cfg.Served; served != nil {
+					served(r.id)
+				}
+				break
+			}
+			select {
+			case <-s.gone:
+				return
+			default:
+			}
+			if s.h.refuseOff(s, r) {
+				break
 			}
 		}
 	}
@@ -1070,6 +1099,8 @@ func (h *Hub) Withdraw(id content.ID, del func() error) error {
 		h.mu.Unlock()
 	}
 	err := del()
+	wake := make(chan struct{})
+	close(*h.offWake.Swap(&wake)) // sends waiting on the rate look again: this blob's are refused
 	h.trees.drop(id)
 	h.badMu.Lock()
 	h.nbad -= len(h.bad[id])

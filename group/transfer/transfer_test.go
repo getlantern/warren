@@ -2418,3 +2418,27 @@ func TestWithdrawStrikesNoOne(t *testing.T) {
 	case <-time.After(2 * time.Second):
 	}
 }
+
+// TestRateFloor: a cap under MinRate is raised to it; zero stays no cap.
+func TestRateFloor(t *testing.T) {
+	if capRate(1000) != MinRate || capRate(MinRate+1) != MinRate+1 || capRate(0) != 0 {
+		t.Fatalf("capRate: %d, %d, %d", capRate(1000), capRate(MinRate+1), capRate(0))
+	}
+}
+
+// TestLimiterGivenUpTakesNothing: a send already given up takes no tokens.
+func TestLimiterGivenUpTakesNothing(t *testing.T) {
+	var l limiter
+	l.set(1000)
+	gone := make(chan struct{})
+	close(gone)
+	if l.wait(500, gone, make(chan struct{})) {
+		t.Fatal("a send already given up went")
+	}
+	l.mu.Lock()
+	tokens := l.tokens
+	l.mu.Unlock()
+	if tokens < 0 {
+		t.Fatalf("a send already given up took tokens: %v left", tokens)
+	}
+}

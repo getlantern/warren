@@ -733,3 +733,43 @@ func TestReaderCloseEvicts(t *testing.T) {
 		return !ok
 	})
 }
+
+// TestEvictAskedWhileEvicting: an eviction asked for while one runs is
+// recorded, to run after it.
+func TestEvictAskedWhileEvicting(t *testing.T) {
+	n := &Node{cfg: Config{Budget: 1, Store: content.NewMemStore()}}
+	n.usage.evicting = true
+	if err := n.evict(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !n.usage.again {
+		t.Fatal("an eviction asked for during another wasn't recorded")
+	}
+}
+
+// TestIdleKeepsStreams: while no fetch runs, the streams kept for the next
+// aren't rotated away by the stall rule.
+func TestIdleKeepsStreams(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r) // the owner, offline, is the other candidate
+	b.fetcher.peers, b.fetcher.interval, b.fetcher.stall = 1, 100*time.Millisecond, 500*time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, id := publishData(t, a, content.DefaultPieceSize)
+	if err := b.Call(ctx, x.m1.Public()); err != nil { // a, most recently reached: picked
+		t.Fatal(err)
+	}
+	ann, err := b.Announcement(ctx, x.m1.Public(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Fetch(ctx, ann); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second) // four stalls' worth, idle
+	if contentWith(a, x.m2.Public()) != 1 {
+		t.Fatal("the stream kept for the next fetch was rotated away while idle")
+	}
+}
