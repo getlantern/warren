@@ -1086,8 +1086,26 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          gives its requests back; a bitfield is queued before any `Have`
          after it; a peer that disowns too many pieces (`NotHave`) is
          struck, as one that strikes out by stalls is cut off;
-      2. the node: the protocol on its own stream (`warren-content:1`) on
-         the member connection, outside the group lock;
+      2. the node (built): the protocol on its own stream
+         (`warren-content:1`), outside the group lock, with a hub over
+         `Config.Store`. The stream needs no session: the connection's
+         verified caller key must be an admitted member's rendezvous key
+         (a sync-key caller names no member and is refused), and the
+         callee's listener key names the callee. It isn't a session try,
+         isn't bounded by `SessionTimeout`, and keeps its connection open
+         until it ends. A node keeps one content stream per member, ranked
+         by its connection's secret, which both ends hold: of streams
+         opened at once, either way, both keep the same one, and one that
+         outranks the kept stream replaces it once its hub session ends.
+         A member whose kept stream died unseen may be refused until
+         QUIC's idle timeout ends it (each redial has a new rank). A
+         member's content streams are closed when it leaves the roster,
+         and all of them when the group leaves the host. `PublishBlob`
+         advertises the blob to open streams, a held announcement's too.
+         A served connection takes one QUIC connection
+         (`hy2.Options.SingleConn`) with at most 8 streams
+         (`MaxStreams`): it can live as long as a transfer. The caller
+         side (`openContent`) is unexported until 7.3 uses it;
    3. the node: `Node.Fetch` and a streaming reader moving the playhead,
       serving on or off with a rate cap, the storage budget (least
       recently used evicted), and resuming from what's stored.

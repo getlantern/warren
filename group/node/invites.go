@@ -414,7 +414,8 @@ func runJoin(ctx context.Context, c *endpoint.Conn, iv join.Invite, me *keys.Ide
 // Leave takes the group off its host: it waits for a running session or Do
 // to end (or ctx), then drops its listeners, invites included. The roster
 // and logs are the caller's again: no session or Do begins after, even one
-// already waiting (ErrLeft).
+// already waiting (ErrLeft). Its content streams are closed, but a content
+// session already in a Config.Store call may finish it after Leave returns.
 func (n *Node) Leave(ctx context.Context) error {
 	return n.Do(ctx, func(*roster.Roster, *memberlog.Set) error {
 		n.left.Store(true)

@@ -80,6 +80,18 @@ type Options struct {
 	// Receive windows. hysteria2 defaults to 8 MiB per stream and 20 MiB
 	// per connection, too much for an iOS network extension.
 	StreamWindow, ConnWindow uint64
+	// MaxStreams caps the streams the peer may have open at once on a
+	// connection; zero leaves hysteria2's default, effectively unbounded. A
+	// stream counts from its opening, before its request is read, so this
+	// is what bounds streams a peer opens and never finishes asking on.
+	MaxStreams int
+	// SingleConn makes a server take only the first QUIC connection on its
+	// socket, for a socket that carries one client's connection (an
+	// endpoint.Conn): a client starting more can't multiply what MaxStreams
+	// bounds. A client whose connection ends must take a new socket: one
+	// that dials again on this one isn't served. Not with ObfsSalamander,
+	// which hides the packets it reads.
+	SingleConn bool
 	// SendBPS and ReceiveBPS select Brutal congestion control with these
 	// rates; zero leaves BBR, the safer choice between phones.
 	SendBPS, ReceiveBPS uint64
@@ -101,6 +113,7 @@ func (o *Options) quic(shaped net.PacketConn, df bool) qtls.QUICOptions {
 	if q.ConnectionReceiveWindow == 0 {
 		q.ConnectionReceiveWindow = 5 << 19 // 2.5 MiB
 	}
+	q.MaxConcurrentStreams = o.MaxStreams
 	if s := o.shaper(); s != nil && s.Overhead() > 0 {
 		// Start at QUIC's 1200-byte minimum, which plus the (validated)
 		// overhead fits the 1232-byte IPv6 minimum path MTU; MTU discovery
@@ -140,6 +153,8 @@ func (o *Options) validate() error {
 	}
 	return nil
 }
+
+var errSingleConnSalamander = errors.New("hy2: SingleConn can't read packets hysteria2 scrambles itself (ObfsSalamander)")
 
 func (o *Options) shaper() Shaper {
 	if o.Shaper != nil {
@@ -208,6 +223,12 @@ func Serve(ctx context.Context, pc net.PacketConn, identity crypto.Signer, opts 
 		return nil, err
 	}
 	svc.UpdateUsers([]int{1}, []string{opts.Password})
+	if opts.SingleConn {
+		if salamander != "" { // a server option: a client ignores it
+			return nil, errSingleConnSalamander
+		}
+		shaped = newSingleConn(shaped)
+	}
 	if err := svc.Start(shaped); err != nil {
 		return nil, err
 	}

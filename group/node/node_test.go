@@ -130,6 +130,12 @@ func copyRoster(t *testing.T, r *roster.Roster) *roster.Roster {
 // for the current period is published (not just any on the host).
 func (x *group) join(t *testing.T, h *Host, id *keys.Identity, r *roster.Roster) *Node {
 	t.Helper()
+	return x.joinWith(t, h, id, r, nil)
+}
+
+// joinWith is join with cfg changed by with, if it's set.
+func (x *group) joinWith(t *testing.T, h *Host, id *keys.Identity, r *roster.Roster, with func(*Config)) *Node {
+	t.Helper()
 	c := copyRoster(t, r)
 	logs := memberlog.NewSet(c.Group())
 	f, err := c.Fold()
@@ -141,7 +147,11 @@ func (x *group) join(t *testing.T, h *Host, id *keys.Identity, r *roster.Roster)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	n, err := h.Join(ctx, Config{Me: id, Group: x.g, Roster: c, Logs: logs, Now: x.clock, CallTimeout: 3 * time.Second, SessionTimeout: 15 * time.Second, Store: content.NewMemStore()})
+	cfg := Config{Me: id, Group: x.g, Roster: c, Logs: logs, Now: x.clock, CallTimeout: 3 * time.Second, SessionTimeout: 15 * time.Second, Store: content.NewMemStore()}
+	if with != nil {
+		with(&cfg)
+	}
+	n, err := h.Join(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
