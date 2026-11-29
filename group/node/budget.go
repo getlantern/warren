@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -26,6 +27,21 @@ type usage struct {
 	// member published may be missing the blob just sealed.
 	publishing int
 	published  uint64
+	// fetched is the blobs this node fetched from members since it
+	// started: when what it published can't all be told, the only ones
+	// eviction may take (a member held each).
+	fetched map[content.ID]bool
+}
+
+// fetchedFrom records blob id fetched whole from members.
+func (n *Node) fetchedFrom(id content.ID) {
+	u := &n.usage
+	u.mu.Lock()
+	if u.fetched == nil {
+		u.fetched = map[content.ID]bool{}
+	}
+	u.fetched[id] = true
+	u.mu.Unlock()
 }
 
 // publish marks a PublishBlob running until the returned func is called.
@@ -144,12 +160,16 @@ func (n *Node) evict(ctx context.Context) error {
 	keep, err := n.ownBlobs(ctx)
 	var only map[content.ID]bool // when set, the only blobs that may go
 	if errors.Is(err, errOwnUnknown) {
-		// What's this member's can't all be told: only blobs other members
-		// announced may go, which aren't this member's to keep.
-		if only, err = n.othersBlobs(ctx); err != nil {
-			return err
+		// What's this member's can't all be told: only blobs it fetched from
+		// members may go (a member held each), and never one it can still
+		// tell is its own (keep holds those). Another member announcing an
+		// ID proves nothing: it could copy this member's announcement.
+		u.mu.Lock()
+		only = maps.Clone(u.fetched)
+		u.mu.Unlock()
+		if only == nil {
+			only = map[content.ID]bool{}
 		}
-		keep = map[content.ID]bool{}
 	} else if err != nil {
 		return err
 	}
@@ -205,45 +225,6 @@ func (n *Node) evict(ctx context.Context) error {
 	return nil
 }
 
-// othersBlobs is the blobs other members announced, in what of their logs
-// this member can read: when its own can't all be told, the only ones
-// eviction may take.
-func (n *Node) othersBlobs(ctx context.Context) (map[content.ID]bool, error) {
-	others := map[content.ID]bool{}
-	err := n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
-		epochs := r.Keyring(n.cfg.Me).Epochs
-		for _, author := range logs.Authors() {
-			if author == n.cfg.Me.Public() {
-				continue
-			}
-			l := logs.Log(author)
-			if l == nil {
-				continue
-			}
-			for seq := uint64(1); ; seq++ {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				e := l.Entry(seq)
-				if e == nil {
-					break
-				}
-				key, ok := epochs[e.Epoch]
-				if !ok {
-					continue
-				}
-				if kind, body, err := e.Open(key); err == nil && kind == memberlog.Blob {
-					if a, err := content.DecodeAnnouncement(body); err == nil {
-						others[a.ID] = true
-					}
-				}
-			}
-		}
-		return nil
-	})
-	return others, err
-}
-
 // errOwnUnknown means ownBlobs can't tell everything this member
 // published: some of its own log is hidden (an epoch that stopped
 // counting, a fork) or can't be opened. Eviction then waits.
@@ -251,7 +232,8 @@ var errOwnUnknown = errors.New("node: this member's own blobs can't all be told"
 
 // ownBlobs is the blobs this member announced, in its log or held to go
 // out: never evicted. If its own log is hidden in part, or has an entry it
-// can't open, it can't tell, and says so (errOwnUnknown).
+// can't open, it can't tell them all, and says so (errOwnUnknown) with
+// those it could.
 func (n *Node) ownBlobs(ctx context.Context) (map[content.ID]bool, error) {
 	own := map[content.ID]bool{}
 	err := n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {

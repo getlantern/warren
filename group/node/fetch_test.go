@@ -775,25 +775,49 @@ func TestIdleKeepsStreams(t *testing.T) {
 	}
 }
 
-// TestOthersBlobs: the fallback eviction set is what other members
-// announced, never this member's own.
-func TestOthersBlobs(t *testing.T) {
+// TestEvictUnknownOwnFallback: when what this member published can't all
+// be told, eviction takes only blobs it fetched, never one it can still
+// tell is its own.
+func TestEvictUnknownOwnFallback(t *testing.T) {
 	seed := network(t, 10)
 	x := newGroup(t)
-	a := x.join(t, host(t, seed), x.m1, x.r)
-	b := x.join(t, host(t, seed), x.m2, x.r)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1 })
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_, theirs := publishData(t, a, content.MinPieceSize)
 	_, mine := publishData(t, b, content.MinPieceSize)
-	if err := b.Call(ctx, x.m1.Public()); err != nil {
+	seal := func() content.ID {
+		s, err := content.SealTo(b.cfg.Store, bytes.NewReader(make([]byte, content.MinPieceSize)), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.ID
+	}
+	fetched, other := seal(), seal()
+	b.fetchedFrom(fetched)
+	b.fetchedFrom(mine) // even fetched, it's this member's: kept
+	// Its own log can't all be told: an entry under an epoch it has no key for.
+	if err := b.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		f, err := r.Fold()
+		if err != nil {
+			return err
+		}
+		e, err := memberlog.Write(x.m2, r.Group(), logs.Log(x.m2.Public()).Head(), f.Current, keys.EpochKey{9}, memberlog.App, []byte("x"))
+		if err != nil {
+			return err
+		}
+		_, err = logs.Add(e)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
-	others, err := b.othersBlobs(ctx)
-	if err != nil {
+	if _, err := b.ownBlobs(ctx); !errors.Is(err, errOwnUnknown) {
+		t.Fatalf("the test needs this member's own blobs untellable: %v", err)
+	}
+	if err := b.evict(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !others[theirs] || others[mine] {
-		t.Fatalf("others' blobs: theirs %v, mine %v", others[theirs], others[mine])
+	held := func(id content.ID) bool { _, ok := b.cfg.Store.Info(id); return ok }
+	if held(fetched) || !held(mine) || !held(other) {
+		t.Fatalf("fallback eviction: fetched kept %v, own kept %v, unfetched kept %v", held(fetched), held(mine), held(other))
 	}
 }
