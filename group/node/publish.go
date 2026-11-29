@@ -30,6 +30,7 @@ func (n *Node) PublishBlob(ctx context.Context, r io.Reader, meta []byte) (id co
 	if err := ctx.Err(); err != nil {
 		return id, false, err
 	}
+	defer n.publish()() // no eviction while what's sealed isn't announced yet
 	// Cancelling ctx stops the seal at its next read, aborting the blob.
 	s, err := content.SealTo(store, ctxReader{ctx, r}, 0)
 	if err != nil {

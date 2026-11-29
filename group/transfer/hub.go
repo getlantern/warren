@@ -78,6 +78,14 @@ type Config struct {
 	MaxQueued int
 	// TreeCache is how many blobs' trees are kept for serving (64).
 	TreeCache int
+	// NoServe starts the hub not serving (SetServing).
+	NoServe bool
+	// Rate caps what the hub serves, in bytes a second, across its peers;
+	// zero is no cap (SetRate).
+	Rate int64
+	// Served, if set, is told each blob a piece of is served, as it's
+	// sent: for a store keeping what's used.
+	Served func(id content.ID)
 }
 
 // Hub serves and fetches blobs over its peers' sessions.
@@ -107,6 +115,13 @@ type Hub struct {
 	// adverts counts Advertise calls, bumped under put: they clear what's
 	// known bad, so a refusal decided before one is decided again.
 	adverts atomic.Uint64
+	// off is set while the hub doesn't serve (SetServing): changed under
+	// put and mu, read under either.
+	off  atomic.Bool
+	rate limiter
+	// offWake is closed (and replaced) when serving turns off, waking
+	// sends waiting on the rate: they're refused instead.
+	offWake atomic.Pointer[chan struct{}]
 }
 
 const storeShards = 1024
@@ -131,8 +146,203 @@ func New(cfg Config) *Hub {
 	if cfg.TreeCache == 0 {
 		cfg.TreeCache = 64
 	}
-	return &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, bad: map[content.ID]map[uint32]bool{},
+	h := &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, bad: map[content.ID]map[uint32]bool{},
 		trees: treeCache{max: cfg.TreeCache, trees: map[content.ID]*content.Tree{}, bad: map[content.ID]bool{}}}
+	h.off.Store(cfg.NoServe)
+	h.rate.set(cfg.Rate)
+	wake := make(chan struct{})
+	h.offWake.Store(&wake)
+	return h
+}
+
+// SetServing turns serving on or off. Off, the hub sends each peer
+// interested in a blob an empty bitfield (so its fetches stop asking us),
+// answers interest with empty bitfields, sends no Have, and refuses
+// requests (NotHave) without reading the store; fetching goes on. On
+// again, it sends every peer its inventory, which has their fetches ask
+// for fresh bitfields.
+func (h *Hub) SetServing(on bool) {
+	h.put.Lock() // as a bitfield snapshot: none taken before can follow
+	defer h.put.Unlock()
+	if h.off.Load() == !on {
+		return
+	}
+	var pages [][]byte
+	if on {
+		// Under put: a blob whose first piece arrives after is announced
+		// then, one before is listed here.
+		pages = inventoryPages(h.cfg.Store.Blobs())
+	}
+	var held map[content.ID]content.Blob
+	if !on {
+		held = map[content.ID]content.Blob{}
+		h.mu.Lock()
+		var ids []content.ID
+		for _, s := range h.peers {
+			for id := range s.interested {
+				ids = append(ids, id)
+			}
+		}
+		h.mu.Unlock()
+		for _, id := range ids { // store calls: outside mu
+			if b, ok := h.blob(id); ok {
+				held[id] = b
+			}
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.off.Store(!on)
+	if !on {
+		wake := make(chan struct{})
+		close(*h.offWake.Swap(&wake)) // sends waiting on the rate: refused now
+		for _, s := range h.peers {   // and those waiting on a peer's backlog
+			s.wmu.Lock()
+			s.wcond.Broadcast()
+			s.wmu.Unlock()
+		}
+	}
+	var msgs []out
+	for _, s := range h.peers {
+		if on {
+			for _, page := range pages {
+				msgs = append(msgs, out{s, kindInventory, page})
+			}
+			continue
+		}
+		for id := range s.interested {
+			if b, ok := held[id]; ok {
+				n, _ := content.Pieces(b.Size, b.PieceSize)
+				msgs = append(msgs, out{s, kindBitfield, append(id[:], swarm.NewBitfield(n).Encode()...)})
+			}
+		}
+	}
+	h.send(msgs) // under mu: frames go in the order of the changes they carry
+}
+
+// SetRate caps what the hub serves, in bytes a second across its peers;
+// zero is no cap. No send waits on it past maxPace, so a cap too low for
+// the pieces asked is exceeded rather than have fetchers time out.
+func (h *Hub) SetRate(bytesPerSecond int64) { h.rate.set(bytesPerSecond) }
+
+// limiter paces bytes to a rate: a token bucket in bytes, filled at the
+// rate up to a second's worth, that may go into debt, at most maxPace's
+// worth. A send goes once the bucket isn't in debt, taking all its bytes,
+// so every send, large or small, waits for the same thing and none
+// starves. Debt past maxPace's worth (a piece too big for the cap) is
+// forgiven: no send waits on another's debt more than maxPace, however
+// large the pieces or many the sessions, and what goes past the cap is at
+// most a piece every maxPace. Nothing is reserved ahead, so a send given
+// up holds no one up, and a rate change applies to the bucket at once.
+type limiter struct {
+	mu     sync.Mutex
+	rate   int64 // bytes a second; 0 is no cap
+	tokens float64
+	last   time.Time // when tokens was last filled
+	// changed is closed (and replaced) when the rate changes or bytes are
+	// given back: waiters look again.
+	changed chan struct{}
+}
+
+// maxPace bounds the debt, so the wait behind any one send: a fetcher's
+// request (15s by default, a couple queued) needn't time out on a piece
+// too big for the cap (pieces go up to 4 MiB).
+const maxPace = 5 * time.Second
+
+func (l *limiter) set(rate int64) {
+	l.mu.Lock()
+	l.fill(time.Now())
+	l.rate = rate
+	l.clamp() // a lower rate: the debt bounded at its maxPace's worth
+	l.wake()
+	l.mu.Unlock()
+}
+
+// clamp forgives debt past maxPace's worth at the rate. mu held.
+func (l *limiter) clamp() {
+	if floor := -float64(l.rate) * maxPace.Seconds(); l.rate > 0 && l.tokens < floor {
+		l.tokens = floor
+	}
+}
+
+// wake has waiters look again. mu held.
+func (l *limiter) wake() {
+	if l.changed != nil {
+		close(l.changed)
+	}
+	l.changed = make(chan struct{})
+}
+
+// fill adds the bytes the rate gave since last. mu held.
+func (l *limiter) fill(now time.Time) {
+	if !l.last.IsZero() && l.rate > 0 {
+		l.tokens += now.Sub(l.last).Seconds() * float64(l.rate)
+	}
+	l.last = now
+}
+
+// refund gives back what a send was charged (take's) but didn't send,
+// and wakes the waiters to look again: their wait was for those bytes too.
+func (l *limiter) refund(charged float64) {
+	l.mu.Lock()
+	if l.rate > 0 {
+		l.tokens = min(l.tokens+charged, float64(l.rate))
+	}
+	l.wake()
+	l.mu.Unlock()
+}
+
+// wait returns once n bytes may go (true), taking them, or gone or wake is
+// closed first (false).
+func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
+	ok, _ := l.take(n, gone, wake)
+	return ok
+}
+
+// take is wait, saying what it charged (n, less any debt forgiven), for
+// refund.
+func (l *limiter) take(n int, gone, wake <-chan struct{}) (bool, float64) {
+	for {
+		select { // given up already: nothing taken for a frame that won't go
+		case <-gone:
+			return false, 0
+		case <-wake:
+			return false, 0
+		default:
+		}
+		l.mu.Lock()
+		if l.rate <= 0 {
+			l.mu.Unlock()
+			return true, 0
+		}
+		l.fill(time.Now())
+		if most := float64(l.rate); l.tokens > most {
+			l.tokens = most // a second's burst at most
+		}
+		if l.tokens >= 0 {
+			before := l.tokens
+			l.tokens -= float64(n) // into debt, if it's bigger than what's there
+			l.clamp()              // past maxPace's worth, forgiven
+			charged := before - l.tokens
+			l.mu.Unlock()
+			return true, charged
+		}
+		need := time.Duration(-l.tokens / float64(l.rate) * float64(time.Second))
+		changed := l.changed
+		l.mu.Unlock()
+		t := time.NewTimer(need)
+		select {
+		case <-t.C:
+		case <-changed:
+		case <-gone:
+			t.Stop()
+			return false, 0
+		case <-wake:
+			t.Stop()
+			return false, 0
+		}
+		t.Stop()
+	}
 }
 
 // fetch is a blob being fetched; mu (the Hub's) held for its fields.
@@ -223,14 +433,18 @@ func (s *session) send(kind byte, body []byte) {
 
 // sendPiece queues a piece frame, first waiting while pieceBudget's worth
 // already waits, so a peer that doesn't read can't make us hold pieces.
-func (s *session) sendPiece(body []byte) {
+func (s *session) sendPiece(body []byte) bool {
 	f := frame(kindPiece, body)
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	for s.bytes > pieceBudget && !s.wclosed {
-		s.wcond.Wait()
+	for s.bytes > pieceBudget && !s.wclosed && !s.h.off.Load() {
+		s.wcond.Wait() // SetServing(false) wakes it
+	}
+	if s.wclosed || s.h.off.Load() { // serving turned off while it waited: not sent
+		return false
 	}
 	s.enqueue(f, true)
+	return true
 }
 
 // enqueue queues f, a piece or a control frame. wmu held.
@@ -448,7 +662,13 @@ func (s *session) handle(kind byte, body []byte) error {
 		// queued) between the snapshot and queueing the bitfield, without
 		// holding mu over the store scan.
 		h.put.Lock()
-		bf := h.bitfield(b)
+		var bf *swarm.Bitfield
+		if h.off.Load() { // not serving: nothing to ask us for
+			n, _ := content.Pieces(b.Size, b.PieceSize)
+			bf = swarm.NewBitfield(n)
+		} else {
+			bf = h.bitfield(b)
+		}
 		h.mu.Lock()
 		if s.live() {
 			s.interested[id] = true
@@ -711,6 +931,9 @@ func (s *session) piece(p piece) error {
 
 // haves is a Have for piece i of id to each peer interested in it. mu held.
 func (h *Hub) haves(id content.ID, i uint32) []out {
+	if h.off.Load() {
+		return nil
+	}
 	var msgs []out
 	for _, o := range h.peers {
 		if o.interested[id] {
@@ -803,8 +1026,33 @@ func (s *session) serve() {
 		s.queue = s.queue[1:]
 		delete(s.queued, r.req)
 		s.cmu.Unlock()
-		if data, proof, ok := s.h.answer(s, r); ok {
-			s.sendPiece(encodePiece(r.req, r.id, r.i, proof, data))
+		for { // until r is answered: sent, or refused
+			wake := *s.h.offWake.Load() // before answer: serving turned off during it wakes the wait
+			data, proof, ok := s.h.answer(s, r)
+			if !ok {
+				break // refused
+			}
+			frame := encodePiece(r.req, r.id, r.i, proof, data)
+			// Paced in this goroutine, never the reader. Woken (serving off,
+			// or a blob withdrawn) it's refused if serving is off, else looked
+			// at again: the piece may be gone.
+			if ok, charged := s.h.rate.take(len(frame), s.gone, wake); ok {
+				if !s.h.off.Load() && s.sendPiece(frame) {
+					if served := s.h.cfg.Served; served != nil {
+						served(r.id)
+					}
+					break
+				}
+				s.h.rate.refund(charged) // taken, not sent: what it was charged back
+			}
+			select {
+			case <-s.gone:
+				return
+			default:
+			}
+			if s.h.refuseOff(s, r) {
+				break
+			}
 		}
 	}
 }
@@ -818,6 +1066,9 @@ func (s *session) serve() {
 // piece known bad isn't checked at all: requests can't make us hash under
 // it.
 func (h *Hub) answer(s *session, r serveReq) ([]byte, []content.Hash, bool) {
+	if h.off.Load() && h.refuseOff(s, r) { // not serving: refused, the store unread
+		return nil, nil, false
+	}
 	sh := h.shard(r.id, r.i)
 	for try := 0; ; try++ {
 		locked := try >= 4 // stores keep coming: decide under the lock
@@ -850,6 +1101,51 @@ func (h *Hub) answer(s *session, r serveReq) ([]byte, []content.Hash, bool) {
 		h.put.Unlock()
 		return nil, nil, false
 	}
+}
+
+// refuseOff refuses r if serving is off, reporting whether it did. The
+// refusal is queued under put, as SetServing turns serving off and queues
+// its empty bitfields: so it follows them onto the wire, and the peer's
+// fetch reads it as for a piece retracted, no disown.
+func (h *Hub) refuseOff(s *session, r serveReq) bool {
+	h.put.Lock()
+	defer h.put.Unlock()
+	if !h.off.Load() {
+		return false
+	}
+	s.send(kindNotHave, encodeReq(r.req))
+	return true
+}
+
+// Withdraw stops offering blob id and runs del, which deletes it from the
+// store: every peer interested in it is sent an empty bitfield first,
+// under put, so the refusals its requests get after are read as for
+// pieces retracted, not disowns.
+func (h *Hub) Withdraw(id content.ID, del func() error) error {
+	h.put.Lock()
+	defer h.put.Unlock()
+	if b, held := h.blob(id); held {
+		n, _ := content.Pieces(b.Size, b.PieceSize)
+		empty := append(id[:], swarm.NewBitfield(n).Encode()...)
+		h.mu.Lock()
+		var msgs []out
+		for _, s := range h.peers {
+			if s.interested[id] {
+				msgs = append(msgs, out{s, kindBitfield, empty})
+			}
+		}
+		h.send(msgs) // under mu: frames go in the order of the changes they carry
+		h.mu.Unlock()
+	}
+	err := del()
+	wake := make(chan struct{})
+	close(*h.offWake.Swap(&wake)) // sends waiting on the rate look again: this blob's are refused
+	h.trees.drop(id)
+	h.badMu.Lock()
+	h.nbad -= len(h.bad[id])
+	delete(h.bad, id)
+	h.badMu.Unlock()
+	return err
 }
 
 // servable returns piece i of blob id with its proof, if it's held: the

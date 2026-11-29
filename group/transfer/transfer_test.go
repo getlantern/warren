@@ -2191,3 +2191,355 @@ func TestVerifiedChecksDescription(t *testing.T) {
 		t.Fatal("a held piece was returned under another description")
 	}
 }
+
+// TestServingOff: a hub not serving gives a fetch nothing, without either
+// side ending the session (no strikes for refusing); serving again, the
+// fetch finishes.
+func TestServingOff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 4*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{NoServe: true})
+	mine := content.NewMemStore()
+	me := hub(mine, Config{})
+	es, em := link(ctx, seed, peer(1), me, peer(2))
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	select {
+	case err := <-fetched:
+		t.Fatalf("a fetch from a hub not serving ended: %v", err)
+	case err := <-es:
+		t.Fatalf("the seed's session ended: %v", err)
+	case err := <-em:
+		t.Fatalf("the fetcher's session ended: %v", err)
+	case <-time.After(time.Second):
+	}
+	if got := mine.Blobs(); len(got) != 0 {
+		t.Fatalf("pieces were served while not serving: %v", got)
+	}
+	seed.SetServing(true)
+	select {
+	case err := <-fetched:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("serving again didn't let the fetch finish")
+	}
+}
+
+// TestServingTurnedOff: turning serving off mid-fetch stops what's served
+// and ends no session; on again, the fetch finishes.
+func TestServingTurnedOff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 64*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{Rate: 64 * content.MinPieceSize / 4}) // the blob in about four seconds
+	mine := content.NewMemStore()
+	me := hub(mine, Config{})
+	es, em := link(ctx, seed, peer(1), me, peer(2))
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	time.Sleep(500 * time.Millisecond)
+	seed.SetServing(false)
+	time.Sleep(time.Second) // what was queued drains
+	n := len(mine.Pieces(b.ID))
+	time.Sleep(time.Second)
+	if got := len(mine.Pieces(b.ID)); got != n {
+		t.Fatalf("%d pieces served after serving was turned off and drained", got-n)
+	}
+	select {
+	case err := <-es:
+		t.Fatalf("the seed's session ended: %v", err)
+	case err := <-em:
+		t.Fatalf("the fetcher's session ended: %v", err)
+	case err := <-fetched:
+		t.Fatalf("the fetch ended: %v", err)
+	default:
+	}
+	seed.SetServing(true)
+	if err := <-fetched; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRateCap: a hub serving at a cap takes about the time the cap gives.
+func TestRateCap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	const size = 64 * content.MinPieceSize // 1 MiB
+	seedStore, s := sealed(t, data(t, size))
+	b := blobOf(s)
+	var served atomic.Int32
+	seed := hub(seedStore, Config{Rate: size / 4, Served: func(id content.ID) {
+		if id == b.ID {
+			served.Add(1)
+		}
+	}})
+	me := hub(content.NewMemStore(), Config{})
+	link(ctx, seed, peer(1), me, peer(2))
+	start := time.Now()
+	if err := me.Fetch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	// A second's worth may go at once: about 3 seconds for the rest.
+	if d := time.Since(start); d < 2500*time.Millisecond || d > 10*time.Second {
+		t.Fatalf("1 MiB at 256 KiB/s took %v", d)
+	}
+	// Served runs just after each piece is queued: the last may follow the
+	// fetch's end.
+	for served.Load() < 64 {
+		if ctx.Err() != nil {
+			t.Fatalf("Served told of %d pieces, want 64", served.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestLimiter: sends are paced to the rate; one given up holds no one up;
+// a rate change applies at once, up or off.
+func TestLimiter(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(1000)                      // 1000 bytes a second
+	if !l.wait(1000, never, never) { // the first goes at once
+		t.Fatal("the first send wasn't allowed")
+	}
+	start := time.Now()
+	if !l.wait(500, never, never) { // after the first's 1000 bytes are repaid
+		t.Fatal("a paced send failed")
+	}
+	if d := time.Since(start); d < 800*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("a send behind 1000 bytes at 1000/s waited %v", d)
+	}
+	// A send given up holds no one up.
+	gone := make(chan struct{})
+	big := make(chan bool, 1)
+	go func() { big <- l.wait(100000, gone, never) }()
+	time.Sleep(20 * time.Millisecond)
+	close(gone)
+	if <-big {
+		t.Fatal("a send whose session went reported sent")
+	}
+	start = time.Now()
+	if !l.wait(200, never, never) { // behind only the 500 sent
+		t.Fatal("a small send failed")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("a small send behind one given up waited %v", d)
+	}
+	// A big debt, then a raised rate repays it at once.
+	if !l.wait(256<<10, never, never) { // 256 KiB: minutes of debt at 1000/s
+		t.Fatal("a big send failed")
+	}
+	raised := make(chan bool, 1)
+	go func() { raised <- l.wait(100, never, never) }()
+	time.Sleep(50 * time.Millisecond)
+	l.set(1 << 20)
+	select {
+	case ok := <-raised:
+		if !ok {
+			t.Fatal("a waiter freed by a raised rate reported not sent")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("raising the rate didn't free a waiter")
+	}
+	// Lifted, at once too (a fresh limiter: no debt carried in).
+	var off limiter
+	off.set(1)
+	_ = off.wait(1<<20, never, never) // a debt of a million seconds
+	lifted := make(chan bool, 1)
+	go func() { lifted <- off.wait(100, never, never) }()
+	time.Sleep(50 * time.Millisecond)
+	off.set(0)
+	select {
+	case <-lifted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lifting the cap didn't free a waiter")
+	}
+}
+
+// TestLimiterNoStarvation: small sends using a fraction of the rate don't
+// starve a large one waiting with them.
+func TestLimiterNoStarvation(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(64 << 10) // 64 KiB a second
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() { // 16 KiB a second: a quarter of the rate
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Second):
+				l.wait(16<<10, never, never)
+			}
+		}
+	}()
+	done := make(chan bool, 1)
+	go func() {
+		l.wait(16<<10, never, never) // into debt a little first
+		done <- l.wait(256<<10, never, never)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a 256 KiB send starved behind 16 KiB a second at 64 KiB/s")
+	}
+}
+
+// TestWithdrawStrikesNoOne: a blob withdrawn mid-fetch (evicted, say)
+// refuses what's asked after, and the fetching peer, told first by an
+// empty bitfield, ends no session over it.
+func TestWithdrawStrikesNoOne(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 64*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{Rate: 64 * content.MinPieceSize / 4})
+	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{MinDepth: 16, MaxDepth: 16}})
+	es, em := link(ctx, seed, peer(1), me, peer(2))
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	time.Sleep(500 * time.Millisecond)
+	if err := seed.Withdraw(b.ID, func() error { return seedStore.Delete(b.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-es:
+		t.Fatalf("the seed's session ended: %v", err)
+	case err := <-em:
+		t.Fatalf("the fetcher's session ended: %v", err)
+	case err := <-fetched:
+		t.Fatalf("the fetch ended: %v", err)
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// TestLimiterGivenUpTakesNothing: a send already given up takes no tokens.
+func TestLimiterGivenUpTakesNothing(t *testing.T) {
+	var l limiter
+	l.set(1000)
+	gone := make(chan struct{})
+	close(gone)
+	if l.wait(500, gone, make(chan struct{})) {
+		t.Fatal("a send already given up went")
+	}
+	l.mu.Lock()
+	tokens := l.tokens
+	l.mu.Unlock()
+	if tokens < 0 {
+		t.Fatalf("a send already given up took tokens: %v left", tokens)
+	}
+}
+
+// TestLimiterRefund: bytes taken but not sent are given back.
+func TestLimiterRefund(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(1000)
+	if !l.wait(800, never, never) {
+		t.Fatal("the send wasn't allowed")
+	}
+	l.refund(800)
+	l.mu.Lock()
+	tokens := l.tokens
+	l.mu.Unlock()
+	if tokens < 0 {
+		t.Fatalf("a refunded send left %v tokens", tokens)
+	}
+	// A waiter behind a send that's then refunded goes at once.
+	if !l.wait(100000, never, never) { // 100 seconds of debt
+		t.Fatal("the big send wasn't allowed")
+	}
+	freed := make(chan bool, 1)
+	go func() { freed <- l.wait(10, never, never) }()
+	time.Sleep(50 * time.Millisecond)
+	l.refund(100000)
+	select {
+	case <-freed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a refund didn't wake the send waiting behind it")
+	}
+}
+
+// TestLimiterMaxPace: no send waits past maxPace, even behind a piece too
+// big for the cap: fetchers' requests don't time out on it.
+func TestLimiterMaxPace(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(64 << 10)                   // 64 KiB a second
+	if !l.wait(4<<20, never, never) { // a 4 MiB piece: a minute of debt
+		t.Fatal("the big piece wasn't allowed")
+	}
+	start := time.Now()
+	if !l.wait(1000, never, never) {
+		t.Fatal("the send behind it failed")
+	}
+	if d := time.Since(start); d < maxPace-500*time.Millisecond || d > maxPace+time.Second {
+		t.Fatalf("a send behind a minute of debt waited %v, want about %v", d, maxPace)
+	}
+}
+
+// TestLimiterDebtBounded: many sends behind a piece too big for the cap
+// all go within about maxPace: its debt past that is forgiven, so no one
+// waits on it longer, however many wait.
+func TestLimiterDebtBounded(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(64 << 10)
+	if !l.wait(4<<20, never, never) { // a 4 MiB piece: a minute of debt, but for the bound
+		t.Fatal("a big piece wasn't allowed")
+	}
+	start := time.Now()
+	done := make(chan time.Duration, 4)
+	for range 4 {
+		go func() {
+			l.wait(1000, never, never)
+			done <- time.Since(start)
+		}()
+	}
+	for range 4 {
+		if d := <-done; d > maxPace+time.Second {
+			t.Fatalf("a small send behind a big piece waited %v", d)
+		}
+	}
+}
+
+// TestLimiterClampAndRefundExact: lowering the rate bounds the debt to the
+// new rate's maxPace, and a refund gives back only what was charged (not
+// debt the bound forgave).
+func TestLimiterClampAndRefundExact(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(1 << 20)
+	if !l.wait(4<<20, never, never) { // 4 s of debt at 1 MiB/s
+		t.Fatal("the big piece wasn't allowed")
+	}
+	l.set(64 << 10) // a minute's debt at the new rate, but for the bound
+	l.mu.Lock()
+	tokens := l.tokens
+	l.mu.Unlock()
+	if floor := -float64(64<<10) * maxPace.Seconds(); tokens < floor-1 {
+		t.Fatalf("lowering the rate left %v tokens, under the bound %v", tokens, floor)
+	}
+	var m limiter
+	m.set(64 << 10)
+	m.mu.Lock()
+	m.last = time.Time{} // no refill between set and take
+	m.mu.Unlock()
+	ok, charged := m.take(4<<20, never, never) // charged only up to the bound
+	if !ok || charged >= 4<<20 {
+		t.Fatalf("a piece past the bound: ok %v, charged %v", ok, charged)
+	}
+	m.refund(charged)
+	m.mu.Lock()
+	after := m.tokens
+	m.mu.Unlock()
+	if after > 0 { // back to where it started: empty, not ahead
+		t.Fatalf("refunding what was charged left %v tokens: more than was taken", after)
+	}
+}

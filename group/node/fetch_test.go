@@ -540,3 +540,276 @@ func TestReadGoneAfterFetch(t *testing.T) {
 		t.Fatal("a read of a piece gone after the fetch waited on")
 	}
 }
+
+// TestServingSwitch: a member started not serving gives a fetch nothing;
+// serving again, the fetch finishes.
+func TestServingSwitch(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.NoServe = true })
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	d, id := publishData(t, a, content.DefaultPieceSize)
+	ann := announced(t, ctx, b, x.m1.Public(), id)
+	fetched := make(chan error, 1)
+	go func() { fetched <- b.Fetch(ctx, ann) }()
+	select {
+	case err := <-fetched:
+		t.Fatalf("a fetch from a member not serving ended: %v", err)
+	case <-time.After(3 * time.Second):
+	}
+	a.SetServing(true)
+	if err := <-fetched; err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := content.Read(b.cfg.Store, ann, &got); err != nil || !bytes.Equal(got.Bytes(), d) {
+		t.Fatalf("the blob fetched once serving resumed reads back wrong: %v", err)
+	}
+}
+
+// TestBudget: past its budget a member deletes the least recently used of
+// what it fetched, never what it published.
+func TestBudget(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	stored := int64(content.PieceLen(content.DefaultPieceSize, content.DefaultPieceSize, 0)) // a one-piece blob, as stored
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 3 * stored })
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, own := publishData(t, b, content.DefaultPieceSize) // b's own: kept
+	var ids []content.ID
+	for range 3 {
+		_, id := publishData(t, a, content.DefaultPieceSize)
+		ids = append(ids, id)
+	}
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(id content.ID) *content.Announcement {
+		t.Helper()
+		ann, err := b.Announcement(ctx, x.m1.Public(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Fetch(ctx, ann); err != nil {
+			t.Fatal(err)
+		}
+		return ann
+	}
+	first := fetch(ids[0])
+	time.Sleep(10 * time.Millisecond)
+	fetch(ids[1])
+	time.Sleep(10 * time.Millisecond)
+	// Reading the first makes the second the least recently used.
+	r, err := b.Open(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	time.Sleep(10 * time.Millisecond)
+	fetch(ids[2]) // four blobs' worth held, three allowed
+	held := func(id content.ID) bool { _, ok := b.cfg.Store.Info(id); return ok }
+	eventually(t, "nothing was evicted past the budget", func() bool { return !held(ids[1]) })
+	if !held(own) || !held(ids[0]) || !held(ids[2]) {
+		t.Fatalf("evicted the wrong blobs: own %v, first %v, third %v", held(own), held(ids[0]), held(ids[2]))
+	}
+}
+
+// TestFetchesReuseStreams: fetches one after another reuse the content
+// streams the first opened, rather than each opening connections of its
+// own: a member may open only a few to another a minute.
+func TestFetchesReuseStreams(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var ids []content.ID
+	for range 4 {
+		_, id := publishData(t, a, content.DefaultPieceSize)
+		ids = append(ids, id)
+	}
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	for k, id := range ids {
+		ann, err := b.Announcement(ctx, x.m1.Public(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fctx, fcancel := context.WithTimeout(ctx, 5*time.Second)
+		err = b.Fetch(fctx, ann)
+		fcancel()
+		if err != nil {
+			t.Fatalf("fetch %d of 4 one after another: %v", k+1, err)
+		}
+	}
+}
+
+// TestEvictWaitsOutPublishing: no eviction runs while a publish is: what
+// it sealed isn't announced yet, so it would look evictable.
+func TestEvictWaitsOutPublishing(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1 })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// A blob held but not announced: evictable, but for the publish.
+	if _, err := content.SealTo(b.cfg.Store, bytes.NewReader(make([]byte, content.DefaultPieceSize)), 0); err != nil {
+		t.Fatal(err)
+	}
+	done := b.publish()
+	if err := b.evict(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.cfg.Store.Blobs()); n != 1 {
+		t.Fatalf("an eviction during a publish deleted: %d blobs left", n)
+	}
+	done()
+	if err := b.evict(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.cfg.Store.Blobs()); n != 0 {
+		t.Fatalf("after the publish, the unannounced blob wasn't evicted: %d left", n)
+	}
+}
+
+// TestBudgetCountsStoredBytes: a short blob is charged what's stored, not
+// a full piece: within the budget, it's kept.
+func TestBudgetCountsStoredBytes(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1000 })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := content.SealTo(b.cfg.Store, bytes.NewReader(make([]byte, 100)), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.evict(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.cfg.Store.Blobs()); n != 1 {
+		t.Fatal("a 100-byte blob was evicted under a 1000-byte budget")
+	}
+}
+
+// TestReaderCloseEvicts: closing a reader enforces the budget, as a fetch
+// ending does.
+func TestReaderCloseEvicts(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = content.DefaultPieceSize + 100 })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, first := publishData(t, a, content.DefaultPieceSize)
+	_, second := publishData(t, a, content.DefaultPieceSize)
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []content.ID{first, second} {
+		ann, err := b.Announcement(ctx, x.m1.Public(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := b.Open(ctx, ann)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadAll(r); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		_ = r.Close()
+	}
+	eventually(t, "closing the readers didn't enforce the budget", func() bool {
+		_, ok := b.cfg.Store.Info(first)
+		return !ok
+	})
+}
+
+// TestEvictAskedWhileEvicting: an eviction asked for while one runs is
+// recorded, to run after it.
+func TestEvictAskedWhileEvicting(t *testing.T) {
+	n := &Node{cfg: Config{Budget: 1, Store: content.NewMemStore()}}
+	n.usage.evicting = true
+	if err := n.evict(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !n.usage.again {
+		t.Fatal("an eviction asked for during another wasn't recorded")
+	}
+}
+
+// TestIdleKeepsStreams: while no fetch runs, the streams kept for the next
+// aren't rotated away by the stall rule.
+func TestIdleKeepsStreams(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r) // the owner, offline, is the other candidate
+	b.fetcher.peers, b.fetcher.interval, b.fetcher.stall = 1, 100*time.Millisecond, 500*time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, id := publishData(t, a, content.DefaultPieceSize)
+	if err := b.Call(ctx, x.m1.Public()); err != nil { // a, most recently reached: picked
+		t.Fatal(err)
+	}
+	ann, err := b.Announcement(ctx, x.m1.Public(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Fetch(ctx, ann); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second) // four stalls' worth, idle
+	if contentWith(a, x.m2.Public()) != 1 {
+		t.Fatal("the stream kept for the next fetch was rotated away while idle")
+	}
+}
+
+// TestEvictWaitsOutUnknownOwn: while what this member published can't
+// all be told, eviction deletes nothing: any blob might be its only copy of
+// one it published.
+func TestEvictWaitsOutUnknownOwn(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1 })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	publishData(t, b, content.MinPieceSize)
+	if _, err := content.SealTo(b.cfg.Store, bytes.NewReader(make([]byte, content.MinPieceSize)), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Its own log can't all be told: an entry under an epoch it has no key for.
+	if err := b.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		f, err := r.Fold()
+		if err != nil {
+			return err
+		}
+		e, err := memberlog.Write(x.m2, r.Group(), logs.Log(x.m2.Public()).Head(), f.Current, keys.EpochKey{9}, memberlog.App, []byte("x"))
+		if err != nil {
+			return err
+		}
+		_, err = logs.Add(e)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ownBlobs(ctx); !errors.Is(err, errOwnUnknown) {
+		t.Fatalf("the test needs this member's own blobs untellable: %v", err)
+	}
+	if err := b.evict(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.cfg.Store.Blobs()); n != 2 {
+		t.Fatalf("eviction with this member's own blobs untellable left %d of 2 blobs", n)
+	}
+}

@@ -122,6 +122,9 @@ func (n *Node) Repost(ctx context.Context, h Held) (queued bool, err error) {
 	if h.Kind != memberlog.App && h.Kind != memberlog.Blob {
 		return false, fmt.Errorf("node: no such post kind %d", h.Kind)
 	}
+	if h.Kind == memberlog.Blob {
+		defer n.publish()() // announcing a blob: no eviction meanwhile, as PublishBlob
+	}
 	return n.post(ctx, h.Kind, h.Body)
 }
 

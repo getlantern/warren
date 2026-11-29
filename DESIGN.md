@@ -1120,8 +1120,34 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          nothing for 30s, goes to the back of the line, so in a larger
          group each gets a turn before any has another. A reader refuses a blob held under another
          description (`transfer.ErrConflict`);
-      2. serving on or off with a rate cap, and the storage budget (least
-         recently used evicted, never what it published or is fetching).
+      2. serving and storage (built): `Node.SetServing` (and
+         `Config.NoServe`) turns serving off, sending interested members
+         empty bitfields so their fetches stop asking, and refusing
+         requests unread; on again, it re-sends its inventory. A NotHave
+         for a piece a newer bitfield retracted is no disown
+         (`swarm.Fetch.NotHave`), for two such bitfields a fetch, so
+         turning serving off (or evicting, which withdraws a blob the same
+         way, `transfer.Hub.Withdraw`) strikes no one, and retracting can't
+         be cycled to dodge strikes. A peer whose requests time out but
+         that delivered within the timeout is slow, not stalled: its
+         requests go back to the rest, unstruck, so a rate cap below what
+         its fetchers ask doesn't strike it out.
+         `Node.SetRate` (and `Config.Rate`) caps serving in bytes a second
+         across members, paced in each session's serving goroutine, never
+         its reader, by a token bucket that can go into debt, at most 5s
+         of the rate's worth: debt past that (a piece too big for the cap;
+         pieces go up to 4 MiB) is forgiven, so no send waits on another's
+         more than 5s, and the cap is exceeded by at most a piece every 5s
+         rather than have fetchers time out. `Config.Budget` caps what the store keeps: past it,
+         after a fetch and on `Tick`, the least recently used blobs
+         (fetched, read or served) are deleted, never one in use, one this
+         member published, or one held under a pending announcement;
+         while part of its own log is hidden (a fork, an epoch that
+         stopped counting), nothing is deleted, since any blob might be
+         its only copy of one it published.
+         Content streams stay open a minute after the last fetch ends, so
+         the next reuses them: a member may open only a few connections
+         to another a minute.
 8. **Removal's runtime parts** (removal and rekey themselves are in the
    roster), in parts:
    1. following `G` (built): a running node moves to the roster's current
