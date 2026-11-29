@@ -787,11 +787,13 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 	if signer == nil {
 		return
 	}
-	// cctx is the connection's; ctx, bounded by SessionTimeout, its
-	// session's and its tries'. Content streams run on cctx: a transfer
-	// can outlast a session.
-	cctx := ctx
-	ctx, cancel := context.WithTimeout(ctx, n.cfg.SessionTimeout)
+	// cctx is the connection's, ended when serve returns (hysteria2 keeps
+	// per-connection watchers until its context ends); ctx, bounded by
+	// SessionTimeout, its session's and its tries'. Content streams run on
+	// cctx: a transfer can outlast a session.
+	cctx, ccancel := context.WithCancel(ctx)
+	defer ccancel()
+	ctx, cancel := context.WithTimeout(cctx, n.cfg.SessionTimeout)
 	defer cancel()
 	// The connection ends when its session does, or, with no session
 	// begun, when the caller has used its tries, sends something else, or
@@ -853,7 +855,7 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 		handlers sync.WaitGroup
 	)
 	opts := hy2.FromSecret(c.Secret, hy2.ObfsUTP)
-	opts.MaxStreams = maxStreams
+	opts.MaxStreams, opts.SingleConn = maxStreams, true // one caller, one QUIC connection
 	srv, err := hy2.Serve(cctx, c, keys.CryptoSigner(signer), opts, func(stream net.Conn, dest string) {
 		hmu.Lock()
 		if returned {

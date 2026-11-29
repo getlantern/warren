@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -200,4 +202,30 @@ func TestContentOutlastsSession(t *testing.T) {
 	if err := b.hub.Fetch(ctx, blob); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestServedConnectionsLeaveNothing: a served connection's transport
+// goroutines end with it, not with the host. (hysteria2 keeps a watcher per
+// authenticated connection until its context ends.)
+func TestServedConnectionsLeaveNothing(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := a.Call(ctx, x.m2.Public()); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the callee's connection didn't end", func() bool { return b.h.serving.Load() == 0 })
+	eventually(t, "a served connection left its hysteria2 watcher running", func() bool {
+		buf := make([]byte, 1<<22)
+		buf = buf[:runtime.Stack(buf, true)]
+		for _, g := range strings.Split(string(buf), "\n\n") {
+			if strings.Contains(g, "hysteria2.(*serverSession") && strings.Contains(g, "ServeHTTP.func") {
+				return false
+			}
+		}
+		return true
+	})
 }

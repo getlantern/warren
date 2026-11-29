@@ -85,6 +85,11 @@ type Options struct {
 	// stream counts from its opening, before its request is read, so this
 	// is what bounds streams a peer opens and never finishes asking on.
 	MaxStreams int
+	// SingleConn makes a server take only the first QUIC connection on its
+	// socket, for a socket that carries one client's connection (an
+	// endpoint.Conn): a client starting more can't multiply what MaxStreams
+	// bounds. Not with ObfsSalamander, which hides the packets it reads.
+	SingleConn bool
 	// SendBPS and ReceiveBPS select Brutal congestion control with these
 	// rates; zero leaves BBR, the safer choice between phones.
 	SendBPS, ReceiveBPS uint64
@@ -144,8 +149,13 @@ func (o *Options) validate() error {
 	if s := o.shaper(); s != nil && s.Overhead() > maxShaperOverhead {
 		return errShaperOverhead
 	}
+	if o.SingleConn && o.Obfs == ObfsSalamander && o.Shaper == nil {
+		return errSingleConnSalamander
+	}
 	return nil
 }
+
+var errSingleConnSalamander = errors.New("hy2: SingleConn can't read packets hysteria2 scrambles itself (ObfsSalamander)")
 
 func (o *Options) shaper() Shaper {
 	if o.Shaper != nil {
@@ -214,6 +224,9 @@ func Serve(ctx context.Context, pc net.PacketConn, identity crypto.Signer, opts 
 		return nil, err
 	}
 	svc.UpdateUsers([]int{1}, []string{opts.Password})
+	if opts.SingleConn {
+		shaped = newSingleConn(shaped)
+	}
 	if err := svc.Start(shaped); err != nil {
 		return nil, err
 	}
