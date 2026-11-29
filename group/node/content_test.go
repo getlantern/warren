@@ -241,7 +241,7 @@ func TestServedConnectionsLeaveNothing(t *testing.T) {
 // closed.
 func TestContentRank(t *testing.T) {
 	m := me(3)
-	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}}
+	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
 	slot := func(rank string) (*contentSlot, *closeRecorder) {
 		c := &closeRecorder{}
@@ -277,7 +277,7 @@ func (c *closeRecorder) Close() error { c.closed = true; return nil }
 // included), no content stream is kept.
 func TestNoContentAfterLeave(t *testing.T) {
 	m := me(3)
-	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}}
+	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
 	n.closeContent()
 	if _, ok := n.addContent(m.Public(), &contentSlot{c: &closeRecorder{}, rank: []byte("a"), done: make(chan struct{})}); ok {
@@ -360,7 +360,7 @@ func TestHeldBlobAdvertised(t *testing.T) {
 // stream after it can't reach the hub while the first still might.
 func TestReplacementWaitsThroughCancel(t *testing.T) {
 	m := me(3)
-	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}}
+	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
 	first := &contentSlot{c: &closeRecorder{}, rank: []byte("c"), done: make(chan struct{})}
 	if _, ok := n.addContent(m.Public(), first); !ok {
@@ -405,5 +405,55 @@ func TestContentOpenOnce(t *testing.T) {
 	}
 	if n := b.h.serving.Load(); n != 1 {
 		t.Fatalf("the member serves %d connections from us", n)
+	}
+}
+
+// TestDroppedStreamWaitedFor: a member's next stream after one dropped (its
+// member left the roster, say) waits for the dropped one's hub session.
+func TestDroppedStreamWaitedFor(t *testing.T) {
+	m := me(3)
+	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
+	roles := map[keys.PublicKey]roster.Role{m.Public(): roster.Member}
+	n.roles.Store(&rolesView{roles: roles})
+	old := &contentSlot{c: &closeRecorder{}, rank: []byte("a"), done: make(chan struct{})}
+	if _, ok := n.addContent(m.Public(), old); !ok {
+		t.Fatal("the first stream wasn't kept")
+	}
+	n.dropContent(nil) // a roster that wouldn't fold, for one refresh
+	next := &contentSlot{c: &closeRecorder{}, rank: []byte("z"), done: make(chan struct{})}
+	prev, ok := n.addContent(m.Public(), next)
+	if !ok || prev != old {
+		t.Fatal("the next stream doesn't wait for the dropped one")
+	}
+	n.removeContent(m.Public(), old) // its content call returns
+	if n.draining[m.Public()] != nil {
+		t.Fatal("the dropped stream is still draining once done")
+	}
+}
+
+// TestRemovedPastSessionTimeout: a member removed while a content stream
+// that outlived the session timeout is open hears of it promptly: the
+// stream's close isn't lost to the connection's teardown.
+func TestRemovedPastSessionTimeout(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	owner := x.joinWith(t, host(t, seed), x.owner, x.r, func(c *Config) { c.SessionTimeout = time.Second })
+	m := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	opened := make(chan error, 1)
+	go func() { opened <- m.openContent(ctx, x.owner.Public()) }()
+	eventually(t, "the content stream never opened", func() bool { return contentWith(owner, x.m2.Public()) == 1 })
+	time.Sleep(2 * time.Second) // past the owner's session timeout
+	if err := owner.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		_, err := (&roster.Writer{R: r, Me: x.owner}).Remove(x.m2.Public(), 0, [32]byte{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the removed member's side stayed open: the stream's close was lost")
 	}
 }

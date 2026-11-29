@@ -348,6 +348,10 @@ type Node struct {
 	cmu         sync.Mutex
 	contents    map[keys.PublicKey]*contentSlot
 	contentDone bool
+	// draining is the streams dropped (their member left the roster, or a
+	// roster wouldn't fold) whose hub sessions may not have ended: a
+	// member's next stream waits for its one before reaching the hub.
+	draining map[keys.PublicKey]*contentSlot
 }
 
 // contentSlot is a member's content stream.
@@ -453,7 +457,7 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	cfg = withDefaults(cfg)
 	n := &Node{h: h, cfg: cfg, listening: map[listenKey]keys.Signer{}, invites: map[keys.PublicKey]*invite{},
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
-		contents: map[keys.PublicKey]*contentSlot{}}
+		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store})
 	}
@@ -760,6 +764,8 @@ func (n *Node) addContent(member keys.PublicKey, slot *contentSlot) (prev *conte
 		}
 		_ = cur.c.Close()
 		prev = cur
+	} else {
+		prev = n.draining[member] // dropped, and maybe still in the hub
 	}
 	n.contents[member] = slot
 	return prev, true
@@ -770,6 +776,9 @@ func (n *Node) removeContent(member keys.PublicKey, slot *contentSlot) {
 	defer n.cmu.Unlock()
 	if n.contents[member] == slot {
 		delete(n.contents, member)
+	}
+	if n.draining[member] == slot {
+		delete(n.draining, member)
 	}
 }
 
@@ -793,6 +802,7 @@ func (n *Node) dropContent(roles map[keys.PublicKey]roster.Role) {
 		}
 		_ = slot.c.Close()
 		delete(n.contents, m)
+		n.draining[m] = slot // until its content call returns
 	}
 }
 
@@ -881,7 +891,8 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 	// The idle timer can fire just as a stream arrives and resets it, so
 	// it checks when the last one came and re-arms if that was too recent.
 	idleFor := 2 * n.cfg.CallTimeout
-	var lastStream atomic.Int64 // UnixNano
+	lingerFor := n.cfg.CallTimeout // for a stream's close to reach the peer
+	var lastStream atomic.Int64    // UnixNano
 	lastStream.Store(time.Now().UnixNano())
 	// SessionTimeout still ends a connection with no content streams.
 	stopEnd := context.AfterFunc(ctx, func() {
@@ -939,17 +950,21 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 			stop := context.AfterFunc(cctx, func() { _ = stream.Close() })
 			err := n.content(cctx, member, stream, c.Secret)
 			stop()
-			if errors.Is(err, errContentRefused) {
-				defer giveUp() // a refused stream earns the connection no more time
+			if errors.Is(err, errContentRefused) && streams.Load() == 0 {
+				defer giveUp() // a refused stream earns a connection with no tries no more time
 			}
 			cmu.Lock()
 			if contents--; contents == 0 {
+				// Not torn down at once: the stream's close must reach the
+				// peer first, which tearing the connection down would lose.
 				if ending {
-					finish()
+					ending = false
+					time.AfterFunc(lingerFor, func() {
+						cmu.Lock()
+						finish() // unless another content stream began
+						cmu.Unlock()
+					})
 				} else {
-					// Not torn down at once: the stream's close must reach the
-					// peer first, which tearing the connection down would
-					// lose. It goes idle.
 					lastStream.Store(time.Now().UnixNano())
 					idle.Reset(idleFor)
 				}
@@ -963,6 +978,9 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 		try := streams.Add(1)
 		if dest != streamName || try > busyTries {
 			giveUp() // keeps a connection whose session has started
+			return
+		}
+		if ctx.Err() != nil { // past SessionTimeout, held open by content: no session can run
 			return
 		}
 		var b [1]byte
