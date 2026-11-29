@@ -151,9 +151,6 @@ func (o *Options) validate() error {
 	if s := o.shaper(); s != nil && s.Overhead() > maxShaperOverhead {
 		return errShaperOverhead
 	}
-	if o.SingleConn && o.Obfs == ObfsSalamander && o.Shaper == nil {
-		return errSingleConnSalamander
-	}
 	return nil
 }
 
@@ -227,6 +224,9 @@ func Serve(ctx context.Context, pc net.PacketConn, identity crypto.Signer, opts 
 	}
 	svc.UpdateUsers([]int{1}, []string{opts.Password})
 	if opts.SingleConn {
+		if salamander != "" { // a server option: a client ignores it
+			return nil, errSingleConnSalamander
+		}
 		shaped = newSingleConn(shaped)
 	}
 	if err := svc.Start(shaped); err != nil {

@@ -951,7 +951,11 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 			err := n.content(cctx, member, stream, c.Secret)
 			stop()
 			if errors.Is(err, errContentRefused) && streams.Load() == 0 {
-				defer giveUp() // a refused stream earns a connection with no tries no more time
+				// A refused stream earns a connection with no tries no more
+				// time: closed first, then given up once its close has had
+				// time to reach the caller.
+				_ = stream.Close()
+				time.AfterFunc(lingerFor, giveUp)
 			}
 			cmu.Lock()
 			if contents--; contents == 0 {
@@ -1205,7 +1209,8 @@ func (n *Node) Call(ctx context.Context, member keys.PublicKey) error {
 // (Node.addContent): if it still holds one that died on our side unseen
 // (we restarted, say), ours may be refused until QUIC's idle timeout ends
 // that one. Each try is a new connection with a new rank, so a caller
-// retries.
+// retries. A refusal looks to it like the stream's end (it returns nil or
+// the stream's error): a caller still wanting the member dials again.
 func (n *Node) openContent(ctx context.Context, member keys.PublicKey) error {
 	if n.hub == nil {
 		return ErrNoStore

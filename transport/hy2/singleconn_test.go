@@ -180,10 +180,20 @@ func TestSingleConnServer(t *testing.T) {
 	}
 }
 
+// TestSingleConnRefusesSalamander: a SingleConn server refuses Salamander,
+// whose packets it can't read; a client, which SingleConn doesn't concern,
+// isn't refused.
 func TestSingleConnRefusesSalamander(t *testing.T) {
-	if err := (&Options{Obfs: ObfsSalamander, SingleConn: true}).validate(); err == nil {
-		t.Fatal("SingleConn with Salamander was accepted")
+	opts := Options{Obfs: ObfsSalamander, ObfsKey: []byte("k"), Password: "pw", SingleConn: true}
+	if srv, err := Serve(context.Background(), udp(t), key("server"), opts, echoOrCount); err == nil {
+		srv.Close()
+		t.Fatal("a SingleConn server with Salamander was started")
 	}
+	cl, err := Dial(context.Background(), udp(t), udp(t).LocalAddr().(*net.UDPAddr).AddrPort(), serverKey(), opts)
+	if err != nil {
+		t.Fatalf("a client with SingleConn set: %v", err)
+	}
+	cl.Close()
 }
 
 // discard is a PacketConn that drops what's written.
