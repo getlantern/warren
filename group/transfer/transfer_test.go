@@ -2572,3 +2572,29 @@ func TestKnown(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestWithdrawForgotten: a withdrawn blob leaves what every peer knows the
+// withdrawer holds, interested or not.
+func TestWithdrawForgotten(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sa, s := sealed(t, data(t, 3*content.MinPieceSize))
+	a, b := hub(sa, Config{}), hub(content.NewMemStore(), Config{})
+	link(ctx, a, peer(1), b, peer(2))
+	deadline := time.Now().Add(5 * time.Second)
+	for len(b.Known()) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the inventory never arrived")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := a.Withdraw(s.ID, func() error { return sa.Delete(s.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	for len(b.Known()) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("a withdrawn blob still known: %v", b.Known())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

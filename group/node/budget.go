@@ -27,7 +27,8 @@ type usage struct {
 	publishing int
 	published  uint64
 	// evicted is when blobs were last evicted, for a mirror not to fetch
-	// them straight back (mirrorSkip); kept for at most maxRemembered.
+	// them back while that would only evict others; kept for at most
+	// maxRemembered.
 	evicted map[content.ID]time.Time
 }
 

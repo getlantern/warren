@@ -682,6 +682,16 @@ func (s *session) handle(kind byte, body []byte) error {
 			return ErrFrame
 		}
 		h.mu.Lock()
+		if ib, ok := s.inventory[id]; ok && s.live() {
+			// An empty bitfield (a withdrawal, or serving off) takes the blob
+			// out of what the peer is known to hold, until an inventory lists
+			// it again.
+			if n, err := content.Pieces(ib.Size, ib.PieceSize); err == nil {
+				if bf, err := swarm.DecodeBitfield(rest, n); err == nil && bf.Count() == 0 {
+					delete(s.inventory, id)
+				}
+			}
+		}
 		ft := h.fetch[id]
 		if ft == nil || !s.live() {
 			h.mu.Unlock()
@@ -1134,9 +1144,10 @@ func (h *Hub) refuseOff(s *session, r serveReq) bool {
 }
 
 // Withdraw stops offering blob id and runs del, which deletes it from the
-// store: every peer interested in it is sent an empty bitfield first,
-// under put, so the refusals its requests get after are read as for
-// pieces retracted, not disowns.
+// store: every peer is sent an empty bitfield first, under put, so the
+// refusals an interested one's requests get after are read as for pieces
+// retracted, not disowns, and the rest drop it from what they know this
+// side holds (Known).
 func (h *Hub) Withdraw(id content.ID, del func() error) error {
 	h.put.Lock()
 	defer h.put.Unlock()
@@ -1146,9 +1157,7 @@ func (h *Hub) Withdraw(id content.ID, del func() error) error {
 		h.mu.Lock()
 		var msgs []out
 		for _, s := range h.peers {
-			if s.interested[id] {
-				msgs = append(msgs, out{s, kindBitfield, empty})
-			}
+			msgs = append(msgs, out{s, kindBitfield, empty})
 		}
 		h.send(msgs) // under mu: frames go in the order of the changes they carry
 		h.mu.Unlock()

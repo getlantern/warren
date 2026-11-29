@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -19,16 +20,27 @@ import (
 const (
 	// mirrorEvery is how often a mirror with nothing to fetch looks again.
 	mirrorEvery = 5 * time.Second
-	// mirrorSkip is how long a mirror leaves a blob it evicted (or failed
-	// to fetch) before fetching it again: a budget smaller than what the
-	// group holds mustn't churn.
+	// mirrorSkip is how long a mirror leaves a blob description it failed
+	// to fetch before trying it again.
 	mirrorSkip = time.Hour
 	// mirrorStall ends a mirror's fetch that stores no new piece for this
-	// long, so a blob listed but served by no one (or falsely described)
-	// holds the others up no longer.
+	// long (or for a piece's time at mirrorMinRate, if longer), so a blob
+	// listed but served by no one, or falsely described, holds the others
+	// up no longer.
 	mirrorStall = 30 * time.Second
-	// mirrorFetch bounds one fetch however it progresses.
-	mirrorFetch = time.Hour
+	// mirrorMinRate is the slowest a piece may arrive without the fetch
+	// counting as stalled, in bytes a second: a large piece on a slow link
+	// isn't given up on.
+	mirrorMinRate = 32 << 10
+	// mirrorTurn bounds one turn's fetch (at least twice its stall): a
+	// blob trickled out slowly is left for the next peer's turn, and
+	// resumed from what's held on its own peer's next.
+	mirrorTurn = 2 * time.Minute
+)
+
+var (
+	errStalled = errors.New("node: mirror fetch stalled")
+	errTurn    = errors.New("node: mirror fetch's turn ended")
 )
 
 // mirroring is a mirror's state between fetches.
@@ -66,8 +78,8 @@ func (n *Node) mirror() {
 				if !ok {
 					break
 				}
-				if err := n.mirrorFetch(b); err != nil {
-					remember(st.failed, b, time.Now())
+				if err := n.mirrorFetch(b); err != nil && !errors.Is(err, errTurn) && n.life.Err() == nil {
+					remember(st.failed, b, time.Now()) // a turn ended while it progressed isn't a failure
 				}
 			}
 		} else if dialing {
@@ -90,23 +102,23 @@ func (n *Node) isMirror() bool {
 }
 
 // mirrorNext picks the blob to fetch next: of those the inventories list
-// that aren't held whole, nor evicted or failed within mirrorSkip, and
-// that fit the budget as stored, the smallest listed by the peer after
-// the one picked from last. Peers take turns, so one listing blobs no one
-// serves holds the others' up by at most a stall a turn.
+// that aren't held whole nor failed within mirrorSkip, that fit the budget
+// as stored, and, if evicted, fit what's free of it (so a budget smaller
+// than what the group holds doesn't churn), the smallest listed by the
+// peer after the one picked from last. Peers take turns, so one listing
+// blobs no one serves, or serving slowly, holds the others' up by at most
+// a turn.
 func (n *Node) mirrorNext(st *mirroring, now time.Time) (content.Blob, bool) {
 	n.usage.mu.Lock()
-	evicted := make(map[content.ID]time.Time, len(n.usage.evicted))
-	for id, at := range n.usage.evicted {
-		evicted[id] = at
+	evicted := make(map[content.ID]bool, len(n.usage.evicted))
+	for id := range n.usage.evicted {
+		evicted[id] = true
 	}
 	n.usage.mu.Unlock()
+	free := int64(-1) // what's left of the budget, once needed
 	byPeer := map[keys.PublicKey][]content.Blob{}
 	for b, peers := range n.hub.Known() {
 		if n.whole(b) {
-			continue
-		}
-		if at, ok := evicted[b.ID]; ok && now.Sub(at) < mirrorSkip {
 			continue
 		}
 		if at, ok := st.failed[b]; ok && now.Sub(at) < mirrorSkip {
@@ -115,6 +127,14 @@ func (n *Node) mirrorNext(st *mirroring, now time.Time) (content.Blob, bool) {
 		stored, err := content.StoredLen(b.Size, b.PieceSize)
 		if err != nil || n.cfg.Budget > 0 && stored > uint64(n.cfg.Budget) {
 			continue // it couldn't be kept
+		}
+		if evicted[b.ID] && n.cfg.Budget > 0 {
+			if free < 0 {
+				free = n.cfg.Budget - n.storedBytes()
+			}
+			if int64(stored) > free {
+				continue // fetching it back would only evict another
+			}
 		}
 		for _, p := range peers {
 			byPeer[p] = append(byPeer[p], b)
@@ -150,15 +170,36 @@ func (n *Node) whole(b content.Blob) bool {
 	return err == nil && len(n.cfg.Store.Pieces(b.ID)) == int(pieces)
 }
 
-// mirrorFetch fetches b, giving up once it has stored no new piece for
-// mirrorStall.
+// storedBytes is what the store holds, as stored: what Config.Budget
+// counts.
+func (n *Node) storedBytes() int64 {
+	var total int64
+	for _, b := range n.cfg.Store.Blobs() {
+		for _, i := range n.cfg.Store.Pieces(b.ID) {
+			total += int64(content.PieceLen(b.Size, b.PieceSize, i))
+		}
+	}
+	return total
+}
+
+// mirrorFetch fetches b for one turn: it ends with errStalled once no new
+// piece has been stored for the stall time, with errTurn when the turn
+// does, and as soon as this node is no longer a mirror.
 func (n *Node) mirrorFetch(b content.Blob) error {
-	ctx, cancel := context.WithTimeout(n.life, mirrorFetch)
-	defer cancel()
 	stall := n.cfg.mirrorStall
 	if stall == 0 {
 		stall = mirrorStall
 	}
+	stall = max(stall, time.Duration(b.PieceSize)*time.Second/mirrorMinRate)
+	turn := n.cfg.mirrorTurn
+	if turn == 0 {
+		turn = mirrorTurn
+	}
+	turn = max(turn, 2*stall)
+	tctx, tcancel := context.WithTimeoutCause(n.life, turn, errTurn)
+	defer tcancel()
+	ctx, cancel := context.WithCancelCause(tctx)
+	defer cancel(nil)
 	go func() {
 		t := time.NewTicker(min(stall/4, time.Second))
 		defer t.Stop()
@@ -168,14 +209,22 @@ func (n *Node) mirrorFetch(b content.Blob) error {
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
+				if !n.isMirror() {
+					cancel(errors.New("node: no longer a mirror"))
+					return
+				}
 				if h := len(n.cfg.Store.Pieces(b.ID)); h != held {
 					held, since = h, now
 				} else if now.Sub(since) >= stall {
-					cancel()
+					cancel(errStalled)
 					return
 				}
 			}
 		}
 	}()
-	return n.fetchBlob(ctx, b)
+	err := n.fetchBlob(ctx, b)
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return err
 }

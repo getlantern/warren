@@ -929,8 +929,9 @@ func listing(t *testing.T, ctx context.Context, h *transfer.Hub, me, p keys.Publ
 }
 
 // TestMirrorNext: a mirror's peers take turns, the smallest of each one's
-// first; blobs held whole, evicted or failed lately, or too big for the
-// budget as stored, are left; a partial one isn't.
+// first; blobs held whole, failed lately, too big for the budget as
+// stored, or evicted while what's free of it can't hold them, are left; a
+// partial one isn't.
 func TestMirrorNext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -942,7 +943,7 @@ func TestMirrorNext(t *testing.T) {
 		p1, p2 = p2, p1
 	}
 	const ps = content.MinPieceSize
-	small := listing(t, ctx, n.hub, n.cfg.Me.Public(), p1, 10, 20, 30)
+	small := listing(t, ctx, n.hub, n.cfg.Me.Public(), p1, 10, 20, 3*ps-1)
 	big := listing(t, ctx, n.hub, n.cfg.Me.Public(), p2, 3*ps)
 	eventually(t, "the inventories never arrived", func() bool { return len(n.hub.Known()) == 4 })
 	st := &mirroring{failed: map[content.Blob]time.Time{}}
@@ -971,6 +972,8 @@ func TestMirrorNext(t *testing.T) {
 	n.usage.evicted = map[content.ID]time.Time{}
 	remember(n.usage.evicted, small[2].ID, now)
 	remember(st.failed, big[0], now)
+	// Room for either as stored, but not, beside what's held, the evicted one.
+	n.cfg.Budget = 3*ps + 100
 	if b, ok := n.mirrorNext(st, now); ok {
 		t.Fatalf("picked %v: every one is held, evicted or failed", b)
 	}
@@ -986,9 +989,10 @@ func TestMirrorNext(t *testing.T) {
 	if b, ok := n.mirrorNext(st, now); ok {
 		t.Fatalf("picked %v past the budget as stored", b)
 	}
-	// An hour on, the evicted one is fetched again.
-	if b, ok := n.mirrorNext(st, now.Add(mirrorSkip)); !ok || b != small[2] {
-		t.Fatalf("an hour on, picked %v %v, want the evicted one", b, ok)
+	// With room for it, the evicted one is fetched again.
+	n.cfg.Budget = 1 << 30
+	if b := pick(); b != small[2] {
+		t.Fatalf("with room, picked %v, want the evicted one", b)
 	}
 }
 
@@ -1034,5 +1038,37 @@ func TestRemember(t *testing.T) {
 	_, kept2 := m[2]
 	if !kept1 || kept2 || len(m) != maxRemembered-1 {
 		t.Fatalf("expired entries didn't go first: kept1 %v kept2 %v len %d", kept1, kept2, len(m))
+	}
+}
+
+// TestMirrorTurnEnds: a fetch still progressing when its turn ends is left
+// for a later turn, not counted a failure; the stall waits a piece's time
+// at the minimum rate, not just the base stall.
+func TestMirrorTurnEnds(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	a := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.Rate = 128 << 10 }) // a piece every 2s
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
+		c.mirrorEvery = time.Hour // fetched by hand below
+		c.mirrorStall = time.Second
+		c.mirrorTurn = time.Second
+	})
+	_, id := publishData(t, a, 12*content.DefaultPieceSize)
+	var b content.Blob
+	eventually(t, "the mirror never learned of the blob", func() bool {
+		for k := range m.hub.Known() {
+			if k.ID == id {
+				b = k
+				return true
+			}
+		}
+		return false
+	})
+	err := m.mirrorFetch(b)
+	if !errors.Is(err, errTurn) {
+		t.Fatalf("a fetch progressing slowly ended with %v, want its turn's end", err)
+	}
+	if got := len(m.cfg.Store.Pieces(id)); got == 0 || got >= 12 {
+		t.Fatalf("the turn kept %d of 12 pieces", got)
 	}
 }

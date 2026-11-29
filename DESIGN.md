@@ -1127,7 +1127,9 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          for a piece a newer bitfield retracted is no disown
          (`swarm.Fetch.NotHave`), for two such bitfields a fetch, so
          turning serving off (or evicting, which withdraws a blob the same
-         way, `transfer.Hub.Withdraw`) strikes no one, and retracting can't
+         way, `transfer.Hub.Withdraw`, though to every member, so those
+         not fetching it drop it from what they know this side holds)
+         strikes no one, and retracting can't
          be cycled to dodge strikes. A peer whose requests time out but
          that delivered within the timeout is slow, not stalled: its
          requests go back to the rest, unstruck, so a rate cap below what
@@ -1195,12 +1197,15 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       list (`transfer.Hub.Known`) that it doesn't hold whole and that fit
       `Config.Budget` as stored, verified against each blob's ID; it serves
       them as any member does. Each pick is from the inventories as they
-      are then: listing peers take turns, the smallest of each one's first,
-      and a fetch that stores no new piece for 30 s gives up, so a peer
-      listing blobs no one serves holds the others' up by at most that a
-      turn. A blob it evicted, or a description it failed to fetch, is left
-      for an hour, so a budget smaller than what the group holds doesn't
-      churn. With nothing to fetch it looks again every 5 s.
+      are then: listing peers take turns, the smallest of each one's
+      first. A turn's fetch ends after 2 minutes (resumed on that peer's
+      next turn), or once it stores no new piece for 30 s (or a piece's
+      time at 32 KiB/s, if longer), when the description is left for an
+      hour; so a peer listing blobs no one serves, or serving slowly,
+      holds the others' up by at most a turn. A blob it evicted is fetched
+      back only once what's free of the budget holds it, so a budget
+      smaller than what the group holds doesn't churn. With nothing to
+      fetch it looks again every 5 s.
       Members fetch only what they're asked to.
 
 **B. DHT speed** (*Performance against libtorrent*): the hit median is
