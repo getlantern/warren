@@ -2419,13 +2419,6 @@ func TestWithdrawStrikesNoOne(t *testing.T) {
 	}
 }
 
-// TestRateFloor: a cap under MinRate is raised to it; zero stays no cap.
-func TestRateFloor(t *testing.T) {
-	if capRate(1000) != MinRate || capRate(MinRate+1) != MinRate+1 || capRate(0) != 0 {
-		t.Fatalf("capRate: %d, %d, %d", capRate(1000), capRate(MinRate+1), capRate(0))
-	}
-}
-
 // TestLimiterGivenUpTakesNothing: a send already given up takes no tokens.
 func TestLimiterGivenUpTakesNothing(t *testing.T) {
 	var l limiter
@@ -2470,5 +2463,23 @@ func TestLimiterRefund(t *testing.T) {
 	case <-freed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("a refund didn't wake the send waiting behind it")
+	}
+}
+
+// TestLimiterMaxPace: no send waits past maxPace, even behind a piece too
+// big for the cap: fetchers' requests don't time out on it.
+func TestLimiterMaxPace(t *testing.T) {
+	never := make(chan struct{})
+	var l limiter
+	l.set(64 << 10)                   // 64 KiB a second
+	if !l.wait(4<<20, never, never) { // a 4 MiB piece: a minute of debt
+		t.Fatal("the big piece wasn't allowed")
+	}
+	start := time.Now()
+	if !l.wait(1000, never, never) {
+		t.Fatal("the send behind it failed")
+	}
+	if d := time.Since(start); d < maxPace-500*time.Millisecond || d > maxPace+time.Second {
+		t.Fatalf("a send behind a minute of debt waited %v, want about %v", d, maxPace)
 	}
 }

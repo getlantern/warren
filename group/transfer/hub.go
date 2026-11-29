@@ -80,8 +80,8 @@ type Config struct {
 	TreeCache int
 	// NoServe starts the hub not serving (SetServing).
 	NoServe bool
-	// Rate caps what the hub serves, in bytes a second, across its peers
-	// (at least MinRate); zero is no cap (SetRate).
+	// Rate caps what the hub serves, in bytes a second, across its peers;
+	// zero is no cap (SetRate).
 	Rate int64
 	// Served, if set, is told each blob a piece of is served, as it's
 	// sent: for a store keeping what's used.
@@ -149,7 +149,7 @@ func New(cfg Config) *Hub {
 	h := &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, bad: map[content.ID]map[uint32]bool{},
 		trees: treeCache{max: cfg.TreeCache, trees: map[content.ID]*content.Tree{}, bad: map[content.ID]bool{}}}
 	h.off.Store(cfg.NoServe)
-	h.rate.set(capRate(cfg.Rate))
+	h.rate.set(cfg.Rate)
 	wake := make(chan struct{})
 	h.offWake.Store(&wake)
 	return h
@@ -220,24 +220,10 @@ func (h *Hub) SetServing(on bool) {
 	h.send(msgs) // under mu: frames go in the order of the changes they carry
 }
 
-// MinRate is the lowest cap SetRate (and Config.Rate) takes; one under it
-// is raised to it. Below about a piece per request timeout (17 KiB/s for
-// 256 KiB pieces and the default 15s), fetchers' requests time out before
-// a piece can arrive, and they strike the hub for it: to stop serving,
-// use SetServing(false).
-const MinRate = 32 << 10
-
-// SetRate caps what the hub serves, in bytes a second across its peers
-// (at least MinRate); zero is no cap.
-func (h *Hub) SetRate(bytesPerSecond int64) { h.rate.set(capRate(bytesPerSecond)) }
-
-// capRate raises a cap under MinRate to it; zero (no cap) stays.
-func capRate(r int64) int64 {
-	if r > 0 && r < MinRate {
-		return MinRate
-	}
-	return r
-}
+// SetRate caps what the hub serves, in bytes a second across its peers;
+// zero is no cap. No send waits on it past maxPace, so a cap too low for
+// the pieces asked is exceeded rather than have fetchers time out.
+func (h *Hub) SetRate(bytesPerSecond int64) { h.rate.set(bytesPerSecond) }
 
 // limiter paces bytes to a rate: a token bucket in bytes, filled at the
 // rate up to a second's worth, that may go into debt. A send goes once the
@@ -288,9 +274,18 @@ func (l *limiter) refund(n int) {
 	l.mu.Unlock()
 }
 
+// maxPace is the longest a send waits on the rate. A piece too big to go
+// within it at the cap (a 4 MiB piece under a low one), or one behind such
+// a piece's debt, goes when it's up, its bytes still counted: fetchers'
+// requests (15s by default, a couple queued) don't time out on it, so an
+// honest sender isn't struck. The cap holds exactly whenever it can be
+// kept within maxPace.
+const maxPace = 5 * time.Second
+
 // wait returns once n bytes may go (true), taking them, or gone or wake is
-// closed first (false).
+// closed first (false). It waits at most maxPace.
 func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
+	deadline := time.Now().Add(maxPace)
 	for {
 		select { // given up already: nothing taken for a frame that won't go
 		case <-gone:
@@ -308,12 +303,12 @@ func (l *limiter) wait(n int, gone, wake <-chan struct{}) bool {
 		if most := float64(l.rate); l.tokens > most {
 			l.tokens = most // a second's burst at most
 		}
-		if l.tokens >= 0 {
+		if l.tokens >= 0 || !time.Now().Before(deadline) { // its turn, or waited maxPace
 			l.tokens -= float64(n) // into debt, if it's bigger than what's there
 			l.mu.Unlock()
 			return true
 		}
-		need := time.Duration(-l.tokens / float64(l.rate) * float64(time.Second))
+		need := min(time.Duration(-l.tokens/float64(l.rate)*float64(time.Second)), time.Until(deadline))
 		changed := l.changed
 		l.mu.Unlock()
 		t := time.NewTimer(need)
