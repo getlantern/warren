@@ -575,7 +575,8 @@ func TestBudget(t *testing.T) {
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
-	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 3 * content.DefaultPieceSize })
+	stored := int64(content.PieceLen(content.DefaultPieceSize, content.DefaultPieceSize, 0)) // a one-piece blob, as stored
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 3 * stored })
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	_, own := publishData(t, b, content.DefaultPieceSize) // b's own: kept
@@ -771,5 +772,28 @@ func TestIdleKeepsStreams(t *testing.T) {
 	time.Sleep(2 * time.Second) // four stalls' worth, idle
 	if contentWith(a, x.m2.Public()) != 1 {
 		t.Fatal("the stream kept for the next fetch was rotated away while idle")
+	}
+}
+
+// TestOthersBlobs: the fallback eviction set is what other members
+// announced, never this member's own.
+func TestOthersBlobs(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, theirs := publishData(t, a, content.MinPieceSize)
+	_, mine := publishData(t, b, content.MinPieceSize)
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	others, err := b.othersBlobs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !others[theirs] || others[mine] {
+		t.Fatalf("others' blobs: theirs %v, mine %v", others[theirs], others[mine])
 	}
 }

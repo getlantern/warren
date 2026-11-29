@@ -1232,3 +1232,49 @@ func TestSlowPeerNotStruck(t *testing.T) {
 		t.Fatal("a peer silent past RequestTimeout wasn't struck")
 	}
 }
+
+// TestRetractionCountedOnce: a bitfield counts as a retraction only when
+// it newly drops a piece asked for: additive ones after a retraction don't
+// use up the free ones.
+func TestRetractionCountedOnce(t *testing.T) {
+	f, err := NewFetch[string](64, NewBitfield(64), Config{MinDepth: 16, MaxDepth: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := NewBitfield(64)
+	for i := range uint32(64) {
+		all.Set(i)
+	}
+	if err := f.SetPeer("p", all); err != nil {
+		t.Fatal(err)
+	}
+	asked := f.Next("p")
+	if err := f.SetPeer("p", NewBitfield(64)); err != nil { // retracted
+		t.Fatal(err)
+	}
+	wasAsked := map[uint32]bool{}
+	for _, i := range asked {
+		wasAsked[i] = true
+	}
+	more := NewBitfield(64)
+	added := 0
+	for i := uint32(0); i < 64 && added < 3; i++ { // additive, with pieces never asked for
+		if wasAsked[i] {
+			continue
+		}
+		more.Set(i)
+		added++
+		if err := f.SetPeer("p", more.Clone()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.retracts["p"] != 1 {
+		t.Fatalf("%d retractions counted for one", f.retracts["p"])
+	}
+	for _, i := range asked {
+		f.NotHave("p", i)
+	}
+	if f.disowns["p"] != 0 || f.strikes["p"] != 0 {
+		t.Fatalf("refusals for retracted pieces counted after additive bitfields: %d disowns, %d strikes", f.disowns["p"], f.strikes["p"])
+	}
+}

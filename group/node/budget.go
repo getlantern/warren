@@ -142,10 +142,15 @@ func (n *Node) evict(ctx context.Context) error {
 		return nil
 	}
 	keep, err := n.ownBlobs(ctx)
+	var only map[content.ID]bool // when set, the only blobs that may go
 	if errors.Is(err, errOwnUnknown) {
-		return nil // what's this member's can't all be told: nothing deleted
-	}
-	if err != nil {
+		// What's this member's can't all be told: only blobs other members
+		// announced may go, which aren't this member's to keep.
+		if only, err = n.othersBlobs(ctx); err != nil {
+			return err
+		}
+		keep = map[content.ID]bool{}
+	} else if err != nil {
 		return err
 	}
 	u.mu.Lock()
@@ -162,7 +167,7 @@ func (n *Node) evict(ctx context.Context) error {
 		if total <= n.cfg.Budget {
 			break
 		}
-		if keep[h.b.ID] {
+		if keep[h.b.ID] || (only != nil && !only[h.b.ID]) {
 			continue
 		}
 		// Decided and deleted under usage.mu, so a fetch or reader can't
@@ -174,6 +179,11 @@ func (n *Node) evict(ctx context.Context) error {
 			return nil // a publish since: what it sealed may be among these
 		}
 		if u.active[h.b.ID] > 0 {
+			u.mu.Unlock()
+			continue
+		}
+		if !u.last[h.b.ID].Equal(last[h.b.ID]) { // used since the order was taken
+			u.again = true // a pass in the new order follows
 			u.mu.Unlock()
 			continue
 		}
@@ -193,6 +203,45 @@ func (n *Node) evict(ctx context.Context) error {
 		total -= h.bytes
 	}
 	return nil
+}
+
+// othersBlobs is the blobs other members announced, in what of their logs
+// this member can read: when its own can't all be told, the only ones
+// eviction may take.
+func (n *Node) othersBlobs(ctx context.Context) (map[content.ID]bool, error) {
+	others := map[content.ID]bool{}
+	err := n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		epochs := r.Keyring(n.cfg.Me).Epochs
+		for _, author := range logs.Authors() {
+			if author == n.cfg.Me.Public() {
+				continue
+			}
+			l := logs.Log(author)
+			if l == nil {
+				continue
+			}
+			for seq := uint64(1); ; seq++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				e := l.Entry(seq)
+				if e == nil {
+					break
+				}
+				key, ok := epochs[e.Epoch]
+				if !ok {
+					continue
+				}
+				if kind, body, err := e.Open(key); err == nil && kind == memberlog.Blob {
+					if a, err := content.DecodeAnnouncement(body); err == nil {
+						others[a.ID] = true
+					}
+				}
+			}
+		}
+		return nil
+	})
+	return others, err
 }
 
 // errOwnUnknown means ownBlobs can't tell everything this member

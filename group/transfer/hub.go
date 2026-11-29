@@ -196,6 +196,11 @@ func (h *Hub) SetServing(on bool) {
 	if !on {
 		wake := make(chan struct{})
 		close(*h.offWake.Swap(&wake)) // sends waiting on the rate: refused now
+		for _, s := range h.peers {   // and those waiting on a peer's backlog
+			s.wmu.Lock()
+			s.wcond.Broadcast()
+			s.wmu.Unlock()
+		}
 	}
 	var msgs []out
 	for _, s := range h.peers {
@@ -400,14 +405,18 @@ func (s *session) send(kind byte, body []byte) {
 
 // sendPiece queues a piece frame, first waiting while pieceBudget's worth
 // already waits, so a peer that doesn't read can't make us hold pieces.
-func (s *session) sendPiece(body []byte) {
+func (s *session) sendPiece(body []byte) bool {
 	f := frame(kindPiece, body)
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	for s.bytes > pieceBudget && !s.wclosed {
-		s.wcond.Wait()
+	for s.bytes > pieceBudget && !s.wclosed && !s.h.off.Load() {
+		s.wcond.Wait() // SetServing(false) wakes it
+	}
+	if s.wclosed || s.h.off.Load() { // serving turned off while it waited: not sent
+		return false
 	}
 	s.enqueue(f, true)
+	return true
 }
 
 // enqueue queues f, a piece or a control frame. wmu held.
@@ -999,8 +1008,7 @@ func (s *session) serve() {
 			// Paced in this goroutine, never the reader. Woken (serving off,
 			// or a blob withdrawn) it's refused if serving is off, else looked
 			// at again: the piece may be gone.
-			if s.h.rate.wait(len(frame), s.gone, wake) && !s.h.off.Load() {
-				s.sendPiece(frame)
+			if s.h.rate.wait(len(frame), s.gone, wake) && !s.h.off.Load() && s.sendPiece(frame) {
 				if served := s.h.cfg.Served; served != nil {
 					served(r.id)
 				}

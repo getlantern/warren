@@ -229,7 +229,7 @@ func (f *Fetch[P]) SetPeer(p P, has *Bitfield) error {
 		f.count(pr.has, -1)
 	}
 	for i := range pr.out {
-		if !has.Has(i) { // a piece it was asked for, retracted
+		if pr.has.Has(i) && !has.Has(i) { // a piece it was asked for, newly retracted
 			f.retracts[p]++
 			break
 		}
