@@ -1129,3 +1129,43 @@ func TestUnchanged(t *testing.T) {
 		t.Fatal("after the fresh bitfield, a Have for the disowned piece didn't count")
 	}
 }
+
+// TestRetractedNotHaveFree: a NotHave for a piece a newer bitfield
+// retracted (asked before it, left out of it) is no disown and no strike;
+// one for a piece still advertised is.
+func TestRetractedNotHaveFree(t *testing.T) {
+	f, err := NewFetch[string](64, NewBitfield(64), Config{MinDepth: 16, MaxDepth: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := NewBitfield(64)
+	for i := range uint32(64) {
+		all.Set(i)
+	}
+	if err := f.SetPeer("p", all); err != nil {
+		t.Fatal(err)
+	}
+	asked := f.Next("p")
+	if len(asked) <= freeDisowns+3 {
+		t.Fatalf("asked for %d pieces, want more than %d", len(asked), freeDisowns+3)
+	}
+	if err := f.SetPeer("p", NewBitfield(64)); err != nil { // stopped serving
+		t.Fatal(err)
+	}
+	for _, i := range asked {
+		f.NotHave("p", i)
+	}
+	if f.StruckOut("p") || f.strikes["p"] != 0 || f.disowns["p"] != 0 {
+		t.Fatalf("retracted pieces' NotHaves counted: %d strikes, %d disowns", f.strikes["p"], f.disowns["p"])
+	}
+	// Advertised again, then disowned: those count.
+	if err := f.SetPeer("p", all); err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range f.Next("p") {
+		f.NotHave("p", i)
+	}
+	if f.disowns["p"] == 0 {
+		t.Fatal("disowning pieces still advertised didn't count")
+	}
+}

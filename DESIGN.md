@@ -1120,8 +1120,21 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          nothing for 30s, goes to the back of the line, so in a larger
          group each gets a turn before any has another. A reader refuses a blob held under another
          description (`transfer.ErrConflict`);
-      2. serving on or off with a rate cap, and the storage budget (least
-         recently used evicted, never what it published or is fetching).
+      2. serving and storage (built): `Node.SetServing` (and
+         `Config.NoServe`) turns serving off, sending interested members
+         empty bitfields so their fetches stop asking, and refusing
+         requests unread; on again, it re-sends its inventory. A NotHave
+         for a piece a newer bitfield retracted is no disown
+         (`swarm.Fetch.NotHave`), so turning serving off strikes no one.
+         `Node.SetRate` (and `Config.Rate`) caps serving in bytes a second
+         across members, paced in each session's serving goroutine, never
+         its reader. `Config.Budget` caps what the store keeps: past it,
+         after a fetch and on `Tick`, the least recently used blobs
+         (fetched, read or served) are deleted, never one in use, one this
+         member published, or one held under a pending announcement.
+         Content streams stay open a minute after the last fetch ends, so
+         the next reuses them: a member may open only a few connections
+         to another a minute.
 8. **Removal's runtime parts** (removal and rekey themselves are in the
    roster), in parts:
    1. following `G` (built): a running node moves to the roster's current

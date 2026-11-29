@@ -32,6 +32,11 @@ const (
 	contentBackoff    = time.Second
 	contentBackoffMax = 30 * time.Second
 	contentStall      = 30 * time.Second
+	// contentIdle is how long content streams stay open after the last
+	// fetch ends, so the next reuses them: each new connection spends one
+	// of the few a member may open to another a minute (endpoint's caller
+	// limit), so it's at least that minute.
+	contentIdle = time.Minute
 )
 
 // ErrNoAnnouncement means Announcement found no blob with that ID in the
@@ -51,6 +56,8 @@ type fetcher struct {
 	interval time.Duration                  // between looks for members to dial; zero means 2s
 	peers    int                            // members kept streams with; zero means maxContentPeers
 	stall    time.Duration                  // fetches bringing nothing this long rotate the picks; zero means contentStall
+	idleFor  time.Duration                  // streams kept after the last fetch; zero means contentIdle
+	idle     *time.Timer                    // stops the dialing once idle
 	turns    map[keys.PublicKey]uint64      // when each member was last sent to the back of the line
 	turn     uint64                         // the last turn given
 }
@@ -128,9 +135,15 @@ func (n *Node) Fetch(ctx context.Context, a *content.Announcement) error {
 		return err
 	}
 	defer stop()
+	defer n.pin(a.ID)()
 	n.startFetching()
 	defer n.stopFetching()
-	return n.hub.Fetch(ctx, blobOf(a))
+	if err := n.hub.Fetch(ctx, blobOf(a)); err != nil {
+		return err
+	}
+	n.used(a.ID)
+	n.evictSoon() // this one just used: the last to go
+	return nil
 }
 
 // lived is ctx ended also with the node's life; it refuses once that has
@@ -151,26 +164,47 @@ func blobOf(a *content.Announcement) content.Blob {
 	return content.Blob{ID: a.ID, Size: a.Size, PieceSize: a.PieceSize}
 }
 
-// startFetching counts a fetch in, and starts dialing for the first.
+// startFetching counts a fetch in, and starts dialing unless it runs
+// still (idle since the last fetch, its streams kept for this one).
 func (n *Node) startFetching() {
 	f := &n.fetcher
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.running++; f.running == 1 {
+	f.running++
+	if f.idle != nil {
+		f.idle.Stop()
+		f.idle = nil
+	}
+	if f.stop == nil {
 		ctx, cancel := context.WithCancel(n.life)
 		f.stop = cancel
 		go n.dial(ctx)
 	}
 }
 
-// stopFetching counts a fetch out, and stops dialing after the last.
+// stopFetching counts a fetch out; after the last, dialing (and its
+// streams) stops once idleFor passes with no fetch begun.
 func (n *Node) stopFetching() {
 	f := &n.fetcher
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.running--; f.running == 0 {
-		f.stop()
+	if f.running--; f.running > 0 {
+		return
 	}
+	idle := f.idleFor
+	if idle == 0 {
+		idle = contentIdle
+	}
+	var t *time.Timer
+	t = time.AfterFunc(idle, func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.idle == t && f.running == 0 && f.stop != nil {
+			f.stop()
+			f.stop, f.idle = nil, nil
+		}
+	})
+	f.idle = t
 }
 
 // dial keeps content streams open to the members contentPeers picks until
@@ -365,7 +399,9 @@ func (n *Node) Open(ctx context.Context, a *content.Announcement) (*BlobReader, 
 		return nil, err
 	}
 	rctx, cancel := context.WithCancelCause(lctx)
-	r := &BlobReader{n: n, a: a, ctx: rctx, cancel: cancel, stop: stop, fetched: make(chan struct{}), idx: -1, head: -1}
+	unpin := n.pin(a.ID) // not evicted while it's read
+	release := func() { unpin(); stop() }
+	r := &BlobReader{n: n, a: a, ctx: rctx, cancel: cancel, stop: release, fetched: make(chan struct{}), idx: -1, head: -1}
 	n.startFetching()
 	go func() {
 		defer close(r.fetched)
@@ -464,6 +500,7 @@ look:
 	if len(ct) != content.PieceLen(r.a.Size, r.a.PieceSize, i) {
 		return nil, content.ErrPiece
 	}
+	r.n.used(r.a.ID)
 	return content.Open(r.a.Key, i, ct)
 }
 

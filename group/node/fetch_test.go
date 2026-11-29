@@ -540,3 +540,114 @@ func TestReadGoneAfterFetch(t *testing.T) {
 		t.Fatal("a read of a piece gone after the fetch waited on")
 	}
 }
+
+// TestServingSwitch: a member started not serving gives a fetch nothing;
+// serving again, the fetch finishes.
+func TestServingSwitch(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.NoServe = true })
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	d, id := publishData(t, a, content.DefaultPieceSize)
+	ann := announced(t, ctx, b, x.m1.Public(), id)
+	fetched := make(chan error, 1)
+	go func() { fetched <- b.Fetch(ctx, ann) }()
+	select {
+	case err := <-fetched:
+		t.Fatalf("a fetch from a member not serving ended: %v", err)
+	case <-time.After(3 * time.Second):
+	}
+	a.SetServing(true)
+	if err := <-fetched; err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := content.Read(b.cfg.Store, ann, &got); err != nil || !bytes.Equal(got.Bytes(), d) {
+		t.Fatalf("the blob fetched once serving resumed reads back wrong: %v", err)
+	}
+}
+
+// TestBudget: past its budget a member deletes the least recently used of
+// what it fetched, never what it published.
+func TestBudget(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 3 * content.DefaultPieceSize })
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, own := publishData(t, b, content.DefaultPieceSize) // b's own: kept
+	var ids []content.ID
+	for range 3 {
+		_, id := publishData(t, a, content.DefaultPieceSize)
+		ids = append(ids, id)
+	}
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(id content.ID) *content.Announcement {
+		t.Helper()
+		ann, err := b.Announcement(ctx, x.m1.Public(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Fetch(ctx, ann); err != nil {
+			t.Fatal(err)
+		}
+		return ann
+	}
+	first := fetch(ids[0])
+	time.Sleep(10 * time.Millisecond)
+	fetch(ids[1])
+	time.Sleep(10 * time.Millisecond)
+	// Reading the first makes the second the least recently used.
+	r, err := b.Open(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	time.Sleep(10 * time.Millisecond)
+	fetch(ids[2]) // four blobs' worth held, three allowed
+	held := func(id content.ID) bool { _, ok := b.cfg.Store.Info(id); return ok }
+	eventually(t, "nothing was evicted past the budget", func() bool { return !held(ids[1]) })
+	if !held(own) || !held(ids[0]) || !held(ids[2]) {
+		t.Fatalf("evicted the wrong blobs: own %v, first %v, third %v", held(own), held(ids[0]), held(ids[2]))
+	}
+}
+
+// TestFetchesReuseStreams: fetches one after another reuse the content
+// streams the first opened, rather than each opening connections of its
+// own: a member may open only a few to another a minute.
+func TestFetchesReuseStreams(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var ids []content.ID
+	for range 4 {
+		_, id := publishData(t, a, content.DefaultPieceSize)
+		ids = append(ids, id)
+	}
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	for k, id := range ids {
+		ann, err := b.Announcement(ctx, x.m1.Public(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fctx, fcancel := context.WithTimeout(ctx, 5*time.Second)
+		err = b.Fetch(fctx, ann)
+		fcancel()
+		if err != nil {
+			t.Fatalf("fetch %d of 4 one after another: %v", k+1, err)
+		}
+	}
+}

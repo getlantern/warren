@@ -1,0 +1,181 @@
+package node
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/getlantern/warren/group/content"
+	"github.com/getlantern/warren/group/memberlog"
+	"github.com/getlantern/warren/group/roster"
+)
+
+// usage is when each blob was last used (fetched, read, or served), and
+// which are in use now (a fetch or reader running), for the storage
+// budget.
+type usage struct {
+	mu       sync.Mutex
+	last     map[content.ID]time.Time
+	active   map[content.ID]int
+	evicting bool // an eviction is running: another asked for is skipped
+}
+
+// used records blob id used now.
+func (n *Node) used(id content.ID) {
+	u := &n.usage
+	u.mu.Lock()
+	if u.last == nil {
+		u.last = map[content.ID]time.Time{}
+	}
+	u.last[id] = time.Now()
+	u.mu.Unlock()
+}
+
+// pin marks blob id in use until the returned func is called: it isn't
+// evicted meanwhile.
+func (n *Node) pin(id content.ID) func() {
+	u := &n.usage
+	u.mu.Lock()
+	if u.active == nil {
+		u.active = map[content.ID]int{}
+	}
+	u.active[id]++
+	u.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u.mu.Lock()
+			if u.active[id]--; u.active[id] <= 0 {
+				delete(u.active, id)
+			}
+			u.mu.Unlock()
+		})
+	}
+}
+
+// evictSoon runs an eviction in the background, unless one is running.
+func (n *Node) evictSoon() {
+	if n.cfg.Budget <= 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(n.life, n.cfg.SessionTimeout)
+		defer cancel()
+		_ = n.evict(ctx)
+	}()
+}
+
+// evict deletes stored blobs, the least recently used first, until what
+// the store holds is within Config.Budget. It never deletes a blob in use,
+// one this member published (others may have no copy), or one held under
+// an announcement still waiting to go out (publishing paused).
+func (n *Node) evict(ctx context.Context) error {
+	if n.cfg.Budget <= 0 || n.cfg.Store == nil {
+		return nil
+	}
+	u := &n.usage
+	u.mu.Lock()
+	if u.evicting {
+		u.mu.Unlock()
+		return nil
+	}
+	u.evicting = true
+	u.mu.Unlock()
+	defer func() {
+		u.mu.Lock()
+		u.evicting = false
+		u.mu.Unlock()
+	}()
+	store := n.cfg.Store
+	type held struct {
+		b     content.Blob
+		bytes int64
+	}
+	var blobs []held
+	var total int64
+	for _, b := range store.Blobs() {
+		bytes := int64(len(store.Pieces(b.ID))) * int64(b.PieceSize)
+		blobs = append(blobs, held{b, bytes})
+		total += bytes
+	}
+	if total <= n.cfg.Budget {
+		return nil
+	}
+	keep, err := n.ownBlobs(ctx)
+	if err != nil {
+		return err
+	}
+	u.mu.Lock()
+	for id := range u.active {
+		keep[id] = true
+	}
+	last := make(map[content.ID]time.Time, len(blobs))
+	for _, h := range blobs {
+		last[h.b.ID] = u.last[h.b.ID] // never used here: the zero time, first to go
+	}
+	u.mu.Unlock()
+	slices.SortFunc(blobs, func(a, b held) int { return last[a.b.ID].Compare(last[b.b.ID]) })
+	for _, h := range blobs {
+		if total <= n.cfg.Budget {
+			break
+		}
+		if keep[h.b.ID] {
+			continue
+		}
+		u.mu.Lock()
+		inUse := u.active[h.b.ID] > 0 // pinned since the look above
+		u.mu.Unlock()
+		if inUse {
+			continue
+		}
+		if err := store.Delete(h.b.ID); err != nil {
+			return err
+		}
+		total -= h.bytes
+		u.mu.Lock()
+		delete(u.last, h.b.ID)
+		u.mu.Unlock()
+	}
+	return nil
+}
+
+// ownBlobs is the blobs this member announced, in its log or held to go
+// out: never evicted.
+func (n *Node) ownBlobs(ctx context.Context) (map[content.ID]bool, error) {
+	own := map[content.ID]bool{}
+	err := n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		for _, h := range n.queue {
+			if h.kind != memberlog.Blob {
+				continue
+			}
+			if a, err := content.DecodeAnnouncement(h.body); err == nil {
+				own[a.ID] = true
+			}
+		}
+		l := logs.Log(n.cfg.Me.Public())
+		if l == nil {
+			return nil
+		}
+		epochs := r.Keyring(n.cfg.Me).Epochs
+		for seq := uint64(1); ; seq++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			e := l.Entry(seq)
+			if e == nil {
+				return nil
+			}
+			key, ok := epochs[e.Epoch]
+			if !ok {
+				continue
+			}
+			if kind, body, err := e.Open(key); err == nil && kind == memberlog.Blob {
+				if a, err := content.DecodeAnnouncement(body); err == nil {
+					own[a.ID] = true
+				}
+			}
+		}
+	})
+	return own, err
+}

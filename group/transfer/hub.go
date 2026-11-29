@@ -78,6 +78,14 @@ type Config struct {
 	MaxQueued int
 	// TreeCache is how many blobs' trees are kept for serving (64).
 	TreeCache int
+	// NoServe starts the hub not serving (SetServing).
+	NoServe bool
+	// Rate caps what the hub serves, in bytes a second, across its peers;
+	// zero is no cap (SetRate).
+	Rate int64
+	// Served, if set, is told each blob a piece of is served, as it's
+	// sent: for a store keeping what's used.
+	Served func(id content.ID)
 }
 
 // Hub serves and fetches blobs over its peers' sessions.
@@ -107,6 +115,10 @@ type Hub struct {
 	// adverts counts Advertise calls, bumped under put: they clear what's
 	// known bad, so a refusal decided before one is decided again.
 	adverts atomic.Uint64
+	// off is set while the hub doesn't serve (SetServing): changed under
+	// put and mu, read under either.
+	off  atomic.Bool
+	rate limiter
 }
 
 const storeShards = 1024
@@ -131,8 +143,110 @@ func New(cfg Config) *Hub {
 	if cfg.TreeCache == 0 {
 		cfg.TreeCache = 64
 	}
-	return &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, bad: map[content.ID]map[uint32]bool{},
+	h := &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, bad: map[content.ID]map[uint32]bool{},
 		trees: treeCache{max: cfg.TreeCache, trees: map[content.ID]*content.Tree{}, bad: map[content.ID]bool{}}}
+	h.off.Store(cfg.NoServe)
+	h.rate.set(cfg.Rate)
+	return h
+}
+
+// SetServing turns serving on or off. Off, the hub sends each peer
+// interested in a blob an empty bitfield (so its fetches stop asking us),
+// answers interest with empty bitfields, sends no Have, and refuses
+// requests (NotHave) without reading the store; fetching goes on. On
+// again, it sends every peer its inventory, which has their fetches ask
+// for fresh bitfields.
+func (h *Hub) SetServing(on bool) {
+	var pages [][]byte
+	if on {
+		pages = inventoryPages(h.cfg.Store.Blobs())
+	}
+	h.put.Lock() // as a bitfield snapshot: none taken before can follow
+	defer h.put.Unlock()
+	if h.off.Load() == !on {
+		return
+	}
+	var held map[content.ID]content.Blob
+	if !on {
+		held = map[content.ID]content.Blob{}
+		h.mu.Lock()
+		var ids []content.ID
+		for _, s := range h.peers {
+			for id := range s.interested {
+				ids = append(ids, id)
+			}
+		}
+		h.mu.Unlock()
+		for _, id := range ids { // store calls: outside mu
+			if b, ok := h.blob(id); ok {
+				held[id] = b
+			}
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.off.Store(!on)
+	var msgs []out
+	for _, s := range h.peers {
+		if on {
+			for _, page := range pages {
+				msgs = append(msgs, out{s, kindInventory, page})
+			}
+			continue
+		}
+		for id := range s.interested {
+			if b, ok := held[id]; ok {
+				n, _ := content.Pieces(b.Size, b.PieceSize)
+				msgs = append(msgs, out{s, kindBitfield, append(id[:], swarm.NewBitfield(n).Encode()...)})
+			}
+		}
+	}
+	h.send(msgs) // under mu: frames go in the order of the changes they carry
+}
+
+// SetRate caps what the hub serves, in bytes a second across its peers;
+// zero is no cap.
+func (h *Hub) SetRate(bytesPerSecond int64) { h.rate.set(bytesPerSecond) }
+
+// limiter paces bytes to a rate, allowing a burst of a second's worth.
+type limiter struct {
+	mu   sync.Mutex
+	rate int64     // bytes a second; 0 is no cap
+	at   time.Time // when the bytes given so far are done
+}
+
+func (l *limiter) set(rate int64) {
+	l.mu.Lock()
+	l.rate = rate
+	l.mu.Unlock()
+}
+
+// wait returns once n bytes may go, or gone is closed (false). It's the
+// generic cell rate algorithm: at is when the bytes given so far are done
+// at the rate; a send may run up to a second ahead of it.
+func (l *limiter) wait(n int, gone <-chan struct{}) bool {
+	l.mu.Lock()
+	if l.rate <= 0 {
+		l.mu.Unlock()
+		return true
+	}
+	now := time.Now()
+	if l.at.Before(now) {
+		l.at = now // idle time isn't saved up past now
+	}
+	until := l.at.Add(-time.Second)
+	l.at = l.at.Add(time.Duration(float64(n) / float64(l.rate) * float64(time.Second)))
+	l.mu.Unlock()
+	if d := time.Until(until); d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-gone:
+			return false
+		}
+	}
+	return true
 }
 
 // fetch is a blob being fetched; mu (the Hub's) held for its fields.
@@ -448,7 +562,13 @@ func (s *session) handle(kind byte, body []byte) error {
 		// queued) between the snapshot and queueing the bitfield, without
 		// holding mu over the store scan.
 		h.put.Lock()
-		bf := h.bitfield(b)
+		var bf *swarm.Bitfield
+		if h.off.Load() { // not serving: nothing to ask us for
+			n, _ := content.Pieces(b.Size, b.PieceSize)
+			bf = swarm.NewBitfield(n)
+		} else {
+			bf = h.bitfield(b)
+		}
 		h.mu.Lock()
 		if s.live() {
 			s.interested[id] = true
@@ -711,6 +831,9 @@ func (s *session) piece(p piece) error {
 
 // haves is a Have for piece i of id to each peer interested in it. mu held.
 func (h *Hub) haves(id content.ID, i uint32) []out {
+	if h.off.Load() {
+		return nil
+	}
 	var msgs []out
 	for _, o := range h.peers {
 		if o.interested[id] {
@@ -804,7 +927,14 @@ func (s *session) serve() {
 		delete(s.queued, r.req)
 		s.cmu.Unlock()
 		if data, proof, ok := s.h.answer(s, r); ok {
-			s.sendPiece(encodePiece(r.req, r.id, r.i, proof, data))
+			frame := encodePiece(r.req, r.id, r.i, proof, data)
+			if !s.h.rate.wait(len(frame), s.gone) { // paced in this goroutine, never the reader
+				return
+			}
+			s.sendPiece(frame)
+			if served := s.h.cfg.Served; served != nil {
+				served(r.id)
+			}
 		}
 	}
 }
@@ -818,6 +948,10 @@ func (s *session) serve() {
 // piece known bad isn't checked at all: requests can't make us hash under
 // it.
 func (h *Hub) answer(s *session, r serveReq) ([]byte, []content.Hash, bool) {
+	if h.off.Load() { // not serving: refused, the store unread
+		s.send(kindNotHave, encodeReq(r.req))
+		return nil, nil, false
+	}
 	sh := h.shard(r.id, r.i)
 	for try := 0; ; try++ {
 		locked := try >= 4 // stores keep coming: decide under the lock

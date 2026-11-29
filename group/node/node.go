@@ -260,6 +260,17 @@ type Config struct {
 	// streams. Without one, PublishBlob refuses (ErrNoStore) and content
 	// streams are refused.
 	Store content.Store
+	// NoServe starts the node not serving pieces to other members
+	// (Node.SetServing); it still fetches.
+	NoServe bool
+	// Rate caps what the node serves, in bytes a second across members
+	// (Node.SetRate); zero is no cap.
+	Rate int64
+	// Budget caps what Store keeps of blobs, in bytes: past it, the least
+	// recently used (fetched, read, or served) are deleted after a fetch
+	// and on Tick, never one in use, nor one this member published. Zero is
+	// no cap.
+	Budget int64
 }
 
 func withDefaults(cfg Config) Config {
@@ -339,6 +350,7 @@ type Node struct {
 	// hub moves blobs' pieces over content streams; nil without a Store.
 	hub     *transfer.Hub
 	fetcher fetcher // fetches running, and the content streams kept for them
+	usage   usage   // blobs' last use, and those in use, for Config.Budget
 	// life ends when the group leaves the host, or the host closes: fetches
 	// and their dialing end with it.
 	life    context.Context
@@ -465,7 +477,7 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.life, n.endLife = context.WithCancel(h.ctx)
 	if cfg.Store != nil {
-		n.hub = transfer.New(transfer.Config{Store: cfg.Store})
+		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})
 	}
 	n.mu.Lock()
 	n.refresh()
@@ -536,7 +548,27 @@ type rolesView struct {
 // Run it every few minutes.
 func (n *Node) Tick(ctx context.Context) error {
 	cerr, err := n.tick(ctx)
-	return errors.Join(cerr, err)
+	var eerr error
+	if err == nil && cerr == nil {
+		eerr = n.evict(ctx) // keep Store within Config.Budget
+	}
+	return errors.Join(cerr, err, eerr)
+}
+
+// SetServing turns serving pieces to other members on or off
+// (transfer.Hub.SetServing); fetching goes on either way.
+func (n *Node) SetServing(on bool) {
+	if n.hub != nil {
+		n.hub.SetServing(on)
+	}
+}
+
+// SetRate caps what the node serves, in bytes a second across members;
+// zero is no cap.
+func (n *Node) SetRate(bytesPerSecond int64) {
+	if n.hub != nil {
+		n.hub.SetRate(bytesPerSecond)
+	}
 }
 
 // tick is Tick, with the corrective rekey's error apart from the rest.
@@ -1329,8 +1361,20 @@ func (n *Node) dialContent(ctx context.Context, as keys.Signer, callee keys.Publ
 	}
 	return stream, c.Secret, func() {
 		_ = stream.Close()
-		_ = cl.Close()
-		_ = c.Close()
+		// The connection outlives the stream a call's time, so the stream's
+		// close reaches the member: torn down at once, it's lost, and the
+		// member keeps the stream (refusing our next) until QUIC's idle
+		// timeout.
+		t := time.AfterFunc(n.cfg.CallTimeout, func() {
+			_ = cl.Close()
+			_ = c.Close()
+		})
+		context.AfterFunc(n.h.ctx, func() {
+			if t.Stop() { // the host closing: not left to the timer
+				_ = cl.Close()
+				_ = c.Close()
+			}
+		})
 	}, true, nil
 }
 

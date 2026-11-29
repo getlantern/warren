@@ -2191,3 +2191,104 @@ func TestVerifiedChecksDescription(t *testing.T) {
 		t.Fatal("a held piece was returned under another description")
 	}
 }
+
+// TestServingOff: a hub not serving gives a fetch nothing, without either
+// side ending the session (no strikes for refusing); serving again, the
+// fetch finishes.
+func TestServingOff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 4*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{NoServe: true})
+	mine := content.NewMemStore()
+	me := hub(mine, Config{})
+	es, em := link(ctx, seed, peer(1), me, peer(2))
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	select {
+	case err := <-fetched:
+		t.Fatalf("a fetch from a hub not serving ended: %v", err)
+	case err := <-es:
+		t.Fatalf("the seed's session ended: %v", err)
+	case err := <-em:
+		t.Fatalf("the fetcher's session ended: %v", err)
+	case <-time.After(time.Second):
+	}
+	if got := mine.Blobs(); len(got) != 0 {
+		t.Fatalf("pieces were served while not serving: %v", got)
+	}
+	seed.SetServing(true)
+	select {
+	case err := <-fetched:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("serving again didn't let the fetch finish")
+	}
+}
+
+// TestServingTurnedOff: turning serving off mid-fetch stops what's served
+// and ends no session; on again, the fetch finishes.
+func TestServingTurnedOff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 64*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{Rate: 64 * content.MinPieceSize / 4}) // the blob in about four seconds
+	mine := content.NewMemStore()
+	me := hub(mine, Config{})
+	es, em := link(ctx, seed, peer(1), me, peer(2))
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	time.Sleep(500 * time.Millisecond)
+	seed.SetServing(false)
+	time.Sleep(time.Second) // what was queued drains
+	n := len(mine.Pieces(b.ID))
+	time.Sleep(time.Second)
+	if got := len(mine.Pieces(b.ID)); got != n {
+		t.Fatalf("%d pieces served after serving was turned off and drained", got-n)
+	}
+	select {
+	case err := <-es:
+		t.Fatalf("the seed's session ended: %v", err)
+	case err := <-em:
+		t.Fatalf("the fetcher's session ended: %v", err)
+	case err := <-fetched:
+		t.Fatalf("the fetch ended: %v", err)
+	default:
+	}
+	seed.SetServing(true)
+	if err := <-fetched; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRateCap: a hub serving at a cap takes about the time the cap gives.
+func TestRateCap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	const size = 64 * content.MinPieceSize // 1 MiB
+	seedStore, s := sealed(t, data(t, size))
+	b := blobOf(s)
+	var served atomic.Int32
+	seed := hub(seedStore, Config{Rate: size / 4, Served: func(id content.ID) {
+		if id == b.ID {
+			served.Add(1)
+		}
+	}})
+	me := hub(content.NewMemStore(), Config{})
+	link(ctx, seed, peer(1), me, peer(2))
+	start := time.Now()
+	if err := me.Fetch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	// A second's worth may go at once: about 3 seconds for the rest.
+	if d := time.Since(start); d < 2500*time.Millisecond || d > 10*time.Second {
+		t.Fatalf("1 MiB at 256 KiB/s took %v", d)
+	}
+	if served.Load() < 64 {
+		t.Fatalf("Served told of %d pieces, want 64", served.Load())
+	}
+}

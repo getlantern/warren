@@ -126,6 +126,11 @@ type Fetch[P comparable] struct {
 type peer struct {
 	has *Bitfield
 	out map[uint32]time.Time // pieces requested, and when
+	// sets counts its bitfields (SetPeer), and outSet is the count when
+	// each outstanding piece was asked: a NotHave for one a newer bitfield
+	// retracted is no disown (it stopped serving it, say).
+	sets   uint64
+	outSet map[uint32]uint64
 	// disowned is the pieces it said it doesn't hold after advertising
 	// them: a Have for one is ignored until a fresh bitfield (SetPeer).
 	disowned map[uint32]bool
@@ -150,6 +155,7 @@ func (f *Fetch[P]) ask(pr *peer, i uint32) {
 		pr.busySince = now
 	}
 	pr.out[i] = now
+	pr.outSet[i] = pr.sets
 	f.asked[i]++
 }
 
@@ -158,6 +164,7 @@ func (f *Fetch[P]) drop(pr *peer, i uint32) {
 		return
 	}
 	delete(pr.out, i)
+	delete(pr.outSet, i)
 	f.asked[i]--
 	if len(pr.out) == 0 {
 		pr.busy += f.cfg.Now().Sub(pr.busySince)
@@ -212,12 +219,13 @@ func (f *Fetch[P]) SetPeer(p P, has *Bitfield) error {
 	}
 	pr := f.peers[p]
 	if pr == nil {
-		pr = &peer{out: map[uint32]time.Time{}, disowned: map[uint32]bool{}}
+		pr = &peer{out: map[uint32]time.Time{}, outSet: map[uint32]uint64{}, disowned: map[uint32]bool{}}
 		f.peers[p] = pr
 	} else {
 		f.count(pr.has, -1)
 	}
 	pr.has = has.Clone()
+	pr.sets++
 	f.count(pr.has, +1)
 	clear(pr.disowned)
 	return nil
@@ -550,9 +558,16 @@ func (f *Fetch[P]) Cancels(p P) []uint32 {
 // asked for i again until a fresh bitfield says it holds it (a Have for it
 // is ignored meanwhile). The first freeDisowns in a fetch are no strike;
 // each after is one, so a peer can't dodge timeouts by disowning pieces.
+// A NotHave for a piece asked before a newer bitfield that leaves it out
+// isn't a disown at all: the peer said so already (it stopped serving,
+// say), and the request just crossed that bitfield on the way.
 func (f *Fetch[P]) NotHave(p P, i uint32) {
 	pr := f.peers[p]
 	if pr == nil || i >= f.have.Len() {
+		return
+	}
+	if set, out := pr.outSet[i]; out && set < pr.sets && !pr.has.Has(i) {
+		f.drop(pr, i)
 		return
 	}
 	f.drop(pr, i)
