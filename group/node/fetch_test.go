@@ -1158,8 +1158,9 @@ func TestRemember(t *testing.T) {
 }
 
 // TestMirrorTurnEnds: a fetch still progressing when its turn ends is left
-// for a later turn, not counted a failure; the stall waits a piece's time
-// at the minimum rate, not just the base stall.
+// for a later turn, not counted a failure, at the turn set (not stretched
+// by the stall); the stall waits a piece's time at the minimum rate, not
+// just the base stall.
 func TestMirrorTurnEnds(t *testing.T) {
 	seed := network(t, 10)
 	x, mk := mirrorGroup(t)
@@ -1167,7 +1168,7 @@ func TestMirrorTurnEnds(t *testing.T) {
 	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
 		c.mirrorEvery = time.Hour // fetched by hand below
 		c.mirrorStall = time.Second
-		c.mirrorTurn = time.Second
+		c.mirrorTurn = 5 * time.Second
 	})
 	_, id := publishData(t, a, 12*content.DefaultPieceSize)
 	var b content.Blob
@@ -1180,9 +1181,13 @@ func TestMirrorTurnEnds(t *testing.T) {
 		}
 		return false
 	})
+	start := time.Now()
 	err := m.mirrorFetch(b)
 	if !errors.Is(err, errTurn) {
 		t.Fatalf("a fetch progressing slowly ended with %v, want its turn's end", err)
+	}
+	if took := time.Since(start); took > 8*time.Second {
+		t.Fatalf("a 5s turn took %v: stretched by the stall", took)
 	}
 	if got := len(m.cfg.Store.Pieces(id)); got == 0 || got >= 12 {
 		t.Fatalf("the turn kept %d of 12 pieces", got)
@@ -1285,5 +1290,22 @@ func TestMirrorNextAfterTurn(t *testing.T) {
 	}
 	if b, ok := n.mirrorNext(st, time.Now()); !ok || b != slow {
 		t.Fatalf("with nothing else, picked %v %v, want the turn-ended one", b, ok)
+	}
+}
+
+// TestMirrorTurnWithoutPieces: a turn that ends with nothing stored is a
+// stall, so a blob no one serves is remembered as failed even when its
+// stall time outlasts the turn.
+func TestMirrorTurnWithoutPieces(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
+		c.mirrorEvery = time.Hour
+		c.mirrorStall = time.Hour
+		c.mirrorTurn = 500 * time.Millisecond
+	})
+	err := m.mirrorFetch(content.Blob{ID: content.ID{3}, Size: 10, PieceSize: content.MinPieceSize})
+	if !errors.Is(err, errStalled) {
+		t.Fatalf("a turn that stored nothing ended with %v, want a stall", err)
 	}
 }

@@ -1198,11 +1198,13 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       `Config.Budget` as stored, verified against each blob's ID; it serves
       them as any member does. Each pick is from the inventories as they
       are then: listing peers take turns, the smallest of each one's
-      first. A turn's fetch ends after 2 minutes (resumed on that peer's
-      next turn), or once it stores no new piece for 30 s (or a piece's
-      time at 32 KiB/s, if longer: 128 s for the largest, 4 MiB), when
-      the description is left for an hour; so a peer listing blobs no one
-      serves, or serving slowly, holds the others' up by at most a turn.
+      first. A turn's fetch ends after 2 minutes (resumed on a later
+      turn, and the blob not picked straight again if another can be), or
+      once it stores no new piece for 30 s (or a piece's time at 32 KiB/s,
+      if longer: 128 s for the largest, 4 MiB), when the description is
+      left for an hour, as it is after a turn that stored nothing; so a
+      peer listing blobs no one serves, or serving slowly, holds the
+      others' up by at most a turn.
       A fetch that stops partway counts as a use, so the budget doesn't
       evict it first. A blob it evicted is fetched back only once what's
       free of the budget holds what's missing of it, so a budget smaller

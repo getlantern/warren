@@ -386,6 +386,7 @@ type session struct {
 	werr       error // the write that failed, if one did
 
 	inventory  map[content.ID]content.Blob // what the peer holds
+	capped     bool                        // its inventory reached maxInventory: it may hold blobs not listed
 	interested map[content.ID]bool         // blobs it asked us for (Have goes to it)
 	next       uint32                      // our next request ID
 	reqs       map[uint32]reqKey           // our requests outstanding to it
@@ -650,6 +651,8 @@ func (s *session) handle(kind byte, body []byte) error {
 		for _, b := range inv { // pages add to what's known
 			if _, ok := s.inventory[b.ID]; ok || len(s.inventory) < maxInventory {
 				s.inventory[b.ID] = b
+			} else {
+				s.capped = true
 			}
 		}
 		for _, b := range inv {
@@ -690,12 +693,16 @@ func (s *session) handle(kind byte, body []byte) error {
 			return ErrFrame
 		}
 		h.mu.Lock()
-		if ib, ok := s.inventory[id]; ok && s.live() {
+		listed, had := s.inventory[id]
+		if had && s.live() {
 			// An empty bitfield (a withdrawal, or serving off) takes the blob
 			// out of what the peer is known to hold, until an inventory lists
 			// it again.
-			if n, err := content.Pieces(ib.Size, ib.PieceSize); err == nil {
+			if n, err := content.Pieces(listed.Size, listed.PieceSize); err == nil {
 				if bf, err := swarm.DecodeBitfield(rest, n); err == nil && bf.Count() == 0 {
+					if len(s.inventory) >= maxInventory {
+						s.capped = true // below the cap after this, but still holding unlisted blobs, perhaps
+					}
 					delete(s.inventory, id)
 				}
 			}
@@ -704,6 +711,10 @@ func (s *session) handle(kind byte, body []byte) error {
 		if ft == nil || !s.live() {
 			h.mu.Unlock()
 			return nil // no longer fetching it
+		}
+		if had && listed != ft.blob {
+			h.mu.Unlock()
+			return nil // about the peer's description, not the one fetched (sent to all on a withdrawal)
 		}
 		bf, err := swarm.DecodeBitfield(rest, ft.f.Have().Len())
 		if err != nil {
@@ -1377,7 +1388,7 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 	for _, s := range h.peers {
 		// A peer whose inventory filled the cap may hold blobs we didn't
 		// keep: ask it anyway; it answers only if it holds this one.
-		if ib, ok := s.inventory[b.ID]; ok && ib == b || !ok && len(s.inventory) >= maxInventory {
+		if ib, ok := s.inventory[b.ID]; ok && ib == b || !ok && (s.capped || len(s.inventory) >= maxInventory) {
 			msgs = append(msgs, out{s, kindInterest, b.ID[:]})
 		}
 	}

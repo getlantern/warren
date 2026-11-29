@@ -2646,3 +2646,109 @@ func TestWithdrawFailedReannounced(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestInterestPastTheCapAfterWithdrawal: a peer whose inventory reached
+// the cap is still asked about blobs it didn't list once a withdrawal has
+// taken it below the cap.
+func TestInterestPastTheCapAfterWithdrawal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, s := sealed(t, data(t, 100))
+	b := blobOf(s)
+	me := hub(content.NewMemStore(), Config{})
+	ca, cb := net.Pipe()
+	go func() { _ = me.Serve(ctx, peer(5), ca) }()
+	interest := make(chan struct{}, 1)
+	go func() {
+		for {
+			kind, body, err := readFrame(cb)
+			if err != nil {
+				return
+			}
+			if kind == kindInterest {
+				if id, _, _ := decodeID(body); id == b.ID {
+					interest <- struct{}{}
+				}
+			}
+		}
+	}()
+	var first content.ID
+	binary.BigEndian.PutUint32(first[:], 1)
+	for ready := false; !ready; {
+		me.mu.Lock()
+		if sess := me.peers[peer(5)]; sess != nil {
+			for k := range maxInventory {
+				var id content.ID
+				binary.BigEndian.PutUint32(id[:], uint32(k)+1)
+				sess.inventory[id] = content.Blob{ID: id, Size: 1, PieceSize: content.MinPieceSize}
+			}
+			ready = true
+		}
+		me.mu.Unlock()
+	}
+	// The peer withdraws one: an empty one-piece bitfield.
+	if err := writeFrame(cb, kindBitfield, append(first[:], swarm.NewBitfield(1).Encode()...)); err != nil {
+		t.Fatal(err)
+	}
+	for below := false; !below; {
+		me.mu.Lock()
+		below = len(me.peers[peer(5)].inventory) < maxInventory
+		me.mu.Unlock()
+		if ctx.Err() != nil {
+			t.Fatal("the withdrawal never took the inventory below the cap")
+		}
+	}
+	go func() { _ = me.Fetch(ctx, b) }()
+	select {
+	case <-interest:
+	case <-ctx.Done():
+		t.Fatal("a peer that reached the cap wasn't asked after a withdrawal")
+	}
+}
+
+// TestWithdrawalOfAnotherDescription: a withdrawal of a blob the peer
+// lists under one description, received while fetching another
+// description of its ID, doesn't end the session.
+func TestWithdrawalOfAnotherDescription(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sa, s := sealed(t, data(t, content.MinPieceSize)) // one piece, the true description
+	other, _ := sealed(t, data(t, content.MinPieceSize))
+	for _, ob := range other.Blobs() {
+		for _, i := range other.Pieces(ob.ID) {
+			p, _ := other.Get(ob.ID, i)
+			if err := sa.Put(ob, i, p, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	a, h := hub(sa, Config{}), hub(content.NewMemStore(), Config{})
+	_, hErr := link(ctx, a, peer(1), h, peer(2))
+	deadline := time.Now().Add(5 * time.Second)
+	for len(h.Known()) != 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("the inventory never arrived")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	falseBlob := content.Blob{ID: s.ID, Size: 9 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	go func() { _ = h.Fetch(ctx, falseBlob) }()
+	time.Sleep(100 * time.Millisecond)
+	if err := a.Withdraw(s.ID, func() error { return sa.Delete(s.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	for len(h.Known()) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the withdrawn blob never left the inventory")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	select {
+	case err := <-hErr:
+		t.Fatalf("the session ended: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if len(h.Known()) != 1 {
+		t.Fatal("the session's inventory was lost")
+	}
+}

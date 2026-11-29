@@ -34,9 +34,10 @@ const (
 	// watchdog isn't what gives up on a large piece on a slow link. (The
 	// swarm's request timeout still applies, as to every fetch.)
 	mirrorMinRate = 32 << 10
-	// mirrorTurn bounds one turn's fetch (at least twice its stall): a
-	// blob trickled out slowly is left for the next peer's turn, and
-	// resumed from what's held on its own peer's next.
+	// mirrorTurn bounds one turn's fetch: a blob trickled out slowly is
+	// left for the next peer's turn, and resumed from what's held on its
+	// own peer's next. A turn that stores nothing new is a stall, however
+	// long the stall time.
 	mirrorTurn = 2 * time.Minute
 )
 
@@ -268,7 +269,7 @@ func (n *Node) mirrorFetch(b content.Blob) error {
 	if turn == 0 {
 		turn = mirrorTurn
 	}
-	turn = max(turn, 2*stall)
+	before := len(n.cfg.Store.Pieces(b.ID))
 	tctx, tcancel := context.WithTimeoutCause(n.life, turn, errTurn)
 	defer tcancel()
 	ctx, cancel := context.WithCancelCause(tctx)
@@ -297,7 +298,11 @@ func (n *Node) mirrorFetch(b content.Blob) error {
 	}()
 	err := n.fetchBlob(ctx, b)
 	if err != nil && ctx.Err() != nil {
-		return context.Cause(ctx)
+		cause := context.Cause(ctx)
+		if errors.Is(cause, errTurn) && len(n.cfg.Store.Pieces(b.ID)) == before {
+			return errStalled // the whole turn without a piece: no slow fetch to resume
+		}
+		return cause
 	}
 	return err
 }
