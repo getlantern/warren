@@ -87,6 +87,7 @@ type Hub struct {
 	// piece is stored, for Wait.
 	storedMu sync.Mutex
 	stored   chan struct{}
+	progress atomic.Uint64 // fetched pieces stored, ever
 	mu       sync.Mutex
 	peers    map[Peer]*session
 	fetch    map[content.ID]*fetch
@@ -1119,6 +1120,7 @@ func (h *Hub) release(ft *fetch) {
 
 // wake tells Wait's callers a piece was stored.
 func (h *Hub) wake() {
+	h.progress.Add(1)
 	h.storedMu.Lock()
 	if h.stored != nil {
 		close(h.stored)
@@ -1126,6 +1128,10 @@ func (h *Hub) wake() {
 	}
 	h.storedMu.Unlock()
 }
+
+// Progress counts the fetched pieces stored, ever: a fetch's caller can
+// tell from it whether its peers are bringing anything.
+func (h *Hub) Progress() uint64 { return h.progress.Load() }
 
 // Wait returns once the store holds piece i of blob b intact (verifying
 // against its stored proof, if it has one: a corrupt copy a resumed fetch

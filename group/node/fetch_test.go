@@ -13,6 +13,7 @@ import (
 	"github.com/getlantern/warren/group/keys"
 	"github.com/getlantern/warren/group/memberlog"
 	"github.com/getlantern/warren/group/roster"
+	"github.com/getlantern/warren/group/transfer"
 )
 
 // publishData has n publish size random bytes, returning them and the
@@ -332,4 +333,114 @@ func TestDialingFollowsPicks(t *testing.T) {
 		prev = o
 	}
 	eventually(t, "the displaced member's stream wasn't ended", func() bool { return contentWith(prev, x.m2.Public()) == 0 })
+}
+
+// ownAnnouncement is n's announcement of the blob it published as id.
+func ownAnnouncement(t *testing.T, ctx context.Context, n *Node, id content.ID) *content.Announcement {
+	t.Helper()
+	a, err := n.Announcement(ctx, n.cfg.Me.Public(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// TestOpenHeld: a reader of a blob held already reads it whole: its fetch
+// finishing at once doesn't end the reader.
+func TestOpenHeld(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	d, id := publishData(t, a, 2*content.DefaultPieceSize+3)
+	r, err := a.Open(ctx, ownAnnouncement(t, ctx, a, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	<-r.fetched // the fetch has finished (the blob was whole)
+	got, err := io.ReadAll(r)
+	if err != nil || !bytes.Equal(got, d) {
+		t.Fatalf("reading a held blob after its fetch finished: %v", err)
+	}
+}
+
+// TestOpenConflicting: an announcement giving a held blob's ID and key with
+// another size is refused, rather than read cut short.
+func TestOpenConflicting(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, id := publishData(t, a, 2*content.DefaultPieceSize)
+	short := *ownAnnouncement(t, ctx, a, id)
+	short.Size = content.DefaultPieceSize // one piece of two
+	r, err := a.Open(ctx, &short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := io.ReadAll(r); !errors.Is(err, transfer.ErrConflict) {
+		t.Fatalf("reading a held blob under a shrunk size: %v", err)
+	}
+	// The read path alone, as when a read comes before its fetch has seen
+	// the conflict: a reader with no fetch behind it.
+	rctx, rcancel := context.WithCancelCause(ctx)
+	defer rcancel(nil)
+	bare := &BlobReader{n: a, a: &short, ctx: rctx, cancel: rcancel, stop: func() {}, fetched: make(chan struct{}), idx: -1}
+	if _, err := io.ReadAll(bare); !errors.Is(err, transfer.ErrConflict) {
+		t.Fatalf("a read ahead of the fetch, under a shrunk size: %v", err)
+	}
+}
+
+// TestReadAfterClose: a read after Close fails, even within the piece read
+// last.
+func TestReadAfterClose(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, id := publishData(t, a, content.DefaultPieceSize)
+	r, err := a.Open(ctx, ownAnnouncement(t, ctx, a, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Read(make([]byte, 10)); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	if _, err := r.Read(make([]byte, 10)); err == nil {
+		t.Fatal("a read after Close succeeded")
+	}
+}
+
+// TestDialingRotates: with more members than picks, fetches bringing
+// nothing rotate the picks, so a holder ranked below reaches the fetch.
+func TestDialingRotates(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	holder := x.join(t, host(t, seed), x.owner, x.r)
+	x.join(t, host(t, seed), x.m1, x.r) // reached last, so picked first: holds nothing
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	b.fetcher.peers, b.fetcher.interval, b.fetcher.stall = 1, 200*time.Millisecond, time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	d, id := publishData(t, holder, content.DefaultPieceSize)
+	ann := announced(t, ctx, b, x.owner.Public(), id)
+	if err := b.Call(ctx, x.m1.Public()); err != nil { // m1 now the most recently reached
+		t.Fatal(err)
+	}
+	if got := b.contentPeers(); len(got) != 1 || got[0] != x.m1.Public() {
+		t.Fatal("the member holding nothing isn't picked first (the test needs it to be)")
+	}
+	if err := b.Fetch(ctx, ann); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := content.Read(b.cfg.Store, ann, &got); err != nil || !bytes.Equal(got.Bytes(), d) {
+		t.Fatalf("the blob fetched after rotating reads back wrong: %v", err)
+	}
 }
