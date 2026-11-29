@@ -530,5 +530,6 @@ func (r *BlobReader) Close() error {
 	r.cancel(errReaderClosed)
 	<-r.fetched
 	r.stop()
+	r.n.evictSoon() // what it fetched counts toward the budget now
 	return nil
 }

@@ -19,6 +19,28 @@ type usage struct {
 	last     map[content.ID]time.Time
 	active   map[content.ID]int
 	evicting bool // an eviction is running: another asked for is skipped
+	// publishing counts PublishBlobs running, and published counts those
+	// begun: an eviction overlapping one gives up, as its idea of what this
+	// member published may be missing the blob just sealed.
+	publishing int
+	published  uint64
+}
+
+// publish marks a PublishBlob running until the returned func is called.
+func (n *Node) publish() func() {
+	u := &n.usage
+	u.mu.Lock()
+	u.publishing++
+	u.published++
+	u.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u.mu.Lock()
+			u.publishing--
+			u.mu.Unlock()
+		})
+	}
 }
 
 // used records blob id used now.
@@ -81,6 +103,12 @@ func (n *Node) evict(ctx context.Context) error {
 		return nil
 	}
 	u.evicting = true
+	if u.publishing > 0 {
+		u.evicting = false
+		u.mu.Unlock()
+		return nil // the next eviction, after it
+	}
+	published := u.published
 	u.mu.Unlock()
 	defer func() {
 		u.mu.Lock()
@@ -95,7 +123,10 @@ func (n *Node) evict(ctx context.Context) error {
 	var blobs []held
 	var total int64
 	for _, b := range store.Blobs() {
-		bytes := int64(len(store.Pieces(b.ID))) * int64(b.PieceSize)
+		var bytes int64
+		for _, i := range store.Pieces(b.ID) {
+			bytes += int64(content.PieceLen(b.Size, b.PieceSize, i)) // as stored: ciphertext
+		}
 		blobs = append(blobs, held{b, bytes})
 		total += bytes
 	}
@@ -123,19 +154,32 @@ func (n *Node) evict(ctx context.Context) error {
 		if keep[h.b.ID] {
 			continue
 		}
+		// Decided and deleted under usage.mu, so a fetch or reader can't
+		// pin it in between; withdrawn from members first (empty
+		// bitfields), so their requests' refusals aren't disowns.
 		u.mu.Lock()
-		inUse := u.active[h.b.ID] > 0 // pinned since the look above
-		u.mu.Unlock()
-		if inUse {
+		if u.publishing > 0 || u.published != published {
+			u.mu.Unlock()
+			return nil // a publish since: what it sealed may be among these
+		}
+		if u.active[h.b.ID] > 0 {
+			u.mu.Unlock()
 			continue
 		}
-		if err := store.Delete(h.b.ID); err != nil {
+		var err error
+		if n.hub != nil {
+			err = n.hub.Withdraw(h.b.ID, func() error { return store.Delete(h.b.ID) })
+		} else {
+			err = store.Delete(h.b.ID)
+		}
+		if err == nil {
+			delete(u.last, h.b.ID)
+		}
+		u.mu.Unlock()
+		if err != nil {
 			return err
 		}
 		total -= h.bytes
-		u.mu.Lock()
-		delete(u.last, h.b.ID)
-		u.mu.Unlock()
 	}
 	return nil
 }

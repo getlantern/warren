@@ -2288,7 +2288,81 @@ func TestRateCap(t *testing.T) {
 	if d := time.Since(start); d < 2500*time.Millisecond || d > 10*time.Second {
 		t.Fatalf("1 MiB at 256 KiB/s took %v", d)
 	}
-	if served.Load() < 64 {
-		t.Fatalf("Served told of %d pieces, want 64", served.Load())
+	// Served runs just after each piece is queued: the last may follow the
+	// fetch's end.
+	for served.Load() < 64 {
+		if ctx.Err() != nil {
+			t.Fatalf("Served told of %d pieces, want 64", served.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestLimiterRefundsAndWakes: a wait cut short gives its time back, and a
+// rate change releases waiters to recompute (lifting the cap, at once).
+func TestLimiterRefundsAndWakes(t *testing.T) {
+	var l limiter
+	l.set(1000) // 1000 bytes a second
+	never := make(chan struct{})
+	if !l.wait(2000, never, never) { // within the second's burst; two seconds reserved
+		t.Fatal("the burst wasn't allowed")
+	}
+	gone := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() { done <- l.wait(5000, gone, never) }() // five seconds out
+	time.Sleep(50 * time.Millisecond)
+	close(gone)
+	if <-done {
+		t.Fatal("a wait whose session went reported sent")
+	}
+	l.mu.Lock()
+	ahead := time.Until(l.at)
+	l.mu.Unlock()
+	if ahead > 2500*time.Millisecond { // the two seconds before it, not its five
+		t.Fatalf("the cut-short wait kept its time reserved: %v ahead", ahead)
+	}
+	// A wait's delay is what was reserved before it: one reserving 100
+	// seconds, then one behind it, which only lifting the cap frees.
+	go l.wait(100000, never, never)
+	time.Sleep(20 * time.Millisecond)
+	released := make(chan bool, 1)
+	go func() { released <- l.wait(1000, never, never) }()
+	time.Sleep(50 * time.Millisecond)
+	l.set(0) // no cap
+	select {
+	case ok := <-released:
+		if !ok {
+			t.Fatal("a wait released by lifting the cap reported not sent")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lifting the cap didn't release a waiter")
+	}
+}
+
+// TestWithdrawStrikesNoOne: a blob withdrawn mid-fetch (evicted, say)
+// refuses what's asked after, and the fetching peer, told first by an
+// empty bitfield, ends no session over it.
+func TestWithdrawStrikesNoOne(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	seedStore, s := sealed(t, data(t, 64*content.MinPieceSize))
+	b := blobOf(s)
+	seed := hub(seedStore, Config{Rate: 64 * content.MinPieceSize / 4})
+	me := hub(content.NewMemStore(), Config{Swarm: swarm.Config{MinDepth: 16, MaxDepth: 16}})
+	es, em := link(ctx, seed, peer(1), me, peer(2))
+	fetched := make(chan error, 1)
+	go func() { fetched <- me.Fetch(ctx, b) }()
+	time.Sleep(500 * time.Millisecond)
+	if err := seed.Withdraw(b.ID, func() error { return seedStore.Delete(b.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-es:
+		t.Fatalf("the seed's session ended: %v", err)
+	case err := <-em:
+		t.Fatalf("the fetcher's session ended: %v", err)
+	case err := <-fetched:
+		t.Fatalf("the fetch ended: %v", err)
+	case <-time.After(2 * time.Second):
 	}
 }

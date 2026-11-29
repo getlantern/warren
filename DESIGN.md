@@ -1125,7 +1125,13 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          empty bitfields so their fetches stop asking, and refusing
          requests unread; on again, it re-sends its inventory. A NotHave
          for a piece a newer bitfield retracted is no disown
-         (`swarm.Fetch.NotHave`), so turning serving off strikes no one.
+         (`swarm.Fetch.NotHave`), for two such bitfields a fetch, so
+         turning serving off (or evicting, which withdraws a blob the same
+         way, `transfer.Hub.Withdraw`) strikes no one, and retracting can't
+         be cycled to dodge strikes. A peer whose requests time out but
+         that delivered within the timeout is slow, not stalled: its
+         requests go back to the rest, unstruck, so a rate cap below what
+         its fetchers ask doesn't strike it out.
          `Node.SetRate` (and `Config.Rate`) caps serving in bytes a second
          across members, paced in each session's serving goroutine, never
          its reader. `Config.Budget` caps what the store keeps: past it,

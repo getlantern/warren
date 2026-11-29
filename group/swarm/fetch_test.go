@@ -1169,3 +1169,66 @@ func TestRetractedNotHaveFree(t *testing.T) {
 		t.Fatal("disowning pieces still advertised didn't count")
 	}
 }
+
+// TestRetractionsBounded: retracting and readvertising over and over
+// doesn't keep NotHaves free: past freeRetracts, they're disowns, and the
+// peer strikes out.
+func TestRetractionsBounded(t *testing.T) {
+	f, err := NewFetch[string](64, NewBitfield(64), Config{MinDepth: 16, MaxDepth: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := NewBitfield(64)
+	for i := range uint32(64) {
+		all.Set(i)
+	}
+	for cycle := 1; cycle <= freeRetracts+3 && !f.StruckOut("p"); cycle++ {
+		if err := f.SetPeer("p", all); err != nil {
+			break // struck out
+		}
+		asked := f.Next("p")
+		if err := f.SetPeer("p", NewBitfield(64)); err != nil {
+			break
+		}
+		for _, i := range asked {
+			f.NotHave("p", i)
+		}
+		if cycle <= freeRetracts && f.disowns["p"] != 0 {
+			t.Fatalf("cycle %d of %d free: disowns counted", cycle, freeRetracts)
+		}
+	}
+	if !f.StruckOut("p") {
+		t.Fatalf("cycling retractions dodged strikes: %d disowns, %d strikes", f.disowns["p"], f.strikes["p"])
+	}
+}
+
+// TestSlowPeerNotStruck: a peer whose requests time out but that delivered
+// within RequestTimeout is slow, not stalled: its requests go back, no
+// strike; one that delivered nothing for that long is struck.
+func TestSlowPeerNotStruck(t *testing.T) {
+	now := time.Unix(1000, 0)
+	f, err := NewFetch[string](64, NewBitfield(64), Config{MinDepth: 4, MaxDepth: 4, RequestTimeout: 15 * time.Second, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := NewBitfield(64)
+	for i := range uint32(64) {
+		all.Set(i)
+	}
+	if err := f.SetPeer("p", all); err != nil {
+		t.Fatal(err)
+	}
+	asked := f.Next("p")
+	now = now.Add(10 * time.Second)
+	f.Received("p", asked[0], 1000, true) // delivering, slowly
+	now = now.Add(6 * time.Second)        // the rest asked 16s ago
+	f.Next("p")
+	if f.strikes["p"] != 0 {
+		t.Fatalf("a peer that delivered 6s ago was struck for the requests it hadn't served yet")
+	}
+	now = now.Add(20 * time.Second) // nothing delivered for 26s
+	f.Next("p")
+	if f.strikes["p"] == 0 {
+		t.Fatal("a peer silent past RequestTimeout wasn't struck")
+	}
+}

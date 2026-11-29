@@ -651,3 +651,85 @@ func TestFetchesReuseStreams(t *testing.T) {
 		}
 	}
 }
+
+// TestEvictWaitsOutPublishing: no eviction runs while a publish is: what
+// it sealed isn't announced yet, so it would look evictable.
+func TestEvictWaitsOutPublishing(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1 })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// A blob held but not announced: evictable, but for the publish.
+	if _, err := content.SealTo(b.cfg.Store, bytes.NewReader(make([]byte, content.DefaultPieceSize)), 0); err != nil {
+		t.Fatal(err)
+	}
+	done := b.publish()
+	if err := b.evict(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.cfg.Store.Blobs()); n != 1 {
+		t.Fatalf("an eviction during a publish deleted: %d blobs left", n)
+	}
+	done()
+	if err := b.evict(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.cfg.Store.Blobs()); n != 0 {
+		t.Fatalf("after the publish, the unannounced blob wasn't evicted: %d left", n)
+	}
+}
+
+// TestBudgetCountsStoredBytes: a short blob is charged what's stored, not
+// a full piece: within the budget, it's kept.
+func TestBudgetCountsStoredBytes(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1000 })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := content.SealTo(b.cfg.Store, bytes.NewReader(make([]byte, 100)), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.evict(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.cfg.Store.Blobs()); n != 1 {
+		t.Fatal("a 100-byte blob was evicted under a 1000-byte budget")
+	}
+}
+
+// TestReaderCloseEvicts: closing a reader enforces the budget, as a fetch
+// ending does.
+func TestReaderCloseEvicts(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = content.DefaultPieceSize + 100 })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, first := publishData(t, a, content.DefaultPieceSize)
+	_, second := publishData(t, a, content.DefaultPieceSize)
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []content.ID{first, second} {
+		ann, err := b.Announcement(ctx, x.m1.Public(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := b.Open(ctx, ann)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadAll(r); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		_ = r.Close()
+	}
+	eventually(t, "closing the readers didn't enforce the budget", func() bool {
+		_, ok := b.cfg.Store.Info(first)
+		return !ok
+	})
+}

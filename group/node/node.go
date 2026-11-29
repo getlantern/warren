@@ -1365,15 +1365,17 @@ func (n *Node) dialContent(ctx context.Context, as keys.Signer, callee keys.Publ
 		// close reaches the member: torn down at once, it's lost, and the
 		// member keeps the stream (refusing our next) until QUIC's idle
 		// timeout.
-		t := time.AfterFunc(n.cfg.CallTimeout, func() {
-			_ = cl.Close()
-			_ = c.Close()
-		})
-		context.AfterFunc(n.h.ctx, func() {
-			if t.Stop() { // the host closing: not left to the timer
+		var once sync.Once
+		closeConn := func() {
+			once.Do(func() {
 				_ = cl.Close()
 				_ = c.Close()
-			}
+			})
+		}
+		stopHost := context.AfterFunc(n.h.ctx, closeConn) // the host closing: not left to the timer
+		time.AfterFunc(n.cfg.CallTimeout, func() {
+			closeConn()
+			stopHost() // done: nothing left on the host
 		})
 	}, true, nil
 }
