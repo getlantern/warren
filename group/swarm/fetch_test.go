@@ -1089,3 +1089,43 @@ func TestPeerHasReportsNews(t *testing.T) {
 		t.Fatal("a piece out of range was news")
 	}
 }
+
+// TestUnchanged: a bitfield matching what the peer is known to hold is
+// unchanged, unless it has disowned a piece the bitfield would restore.
+func TestUnchanged(t *testing.T) {
+	f, err := NewFetch[string](8, NewBitfield(8), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bf := NewBitfield(8)
+	bf.Set(1)
+	bf.Set(2)
+	if f.Unchanged("p", bf) {
+		t.Fatal("unchanged for a peer with no bitfield")
+	}
+	if err := f.SetPeer("p", bf); err != nil {
+		t.Fatal(err)
+	}
+	if !f.Unchanged("p", bf.Clone()) {
+		t.Fatal("a repeated bitfield was a change")
+	}
+	other := bf.Clone()
+	other.Set(3)
+	if f.Unchanged("p", other) {
+		t.Fatal("a new piece was no change")
+	}
+	// A disowned piece: a fresh bitfield clears the disown even when it
+	// matches (it lacks the piece too), so a later Have for it counts.
+	f.NotHave("p", 2)
+	same := bf.Clone()
+	same.Clear(2)
+	if f.Unchanged("p", same) {
+		t.Fatal("a fresh bitfield from a peer with a disowned piece was no change")
+	}
+	if err := f.SetPeer("p", same); err != nil {
+		t.Fatal(err)
+	}
+	if !f.PeerHas("p", 2) {
+		t.Fatal("after the fresh bitfield, a Have for the disowned piece didn't count")
+	}
+}

@@ -467,6 +467,10 @@ func (s *session) handle(kind byte, body []byte) error {
 			h.mu.Unlock()
 			return ErrFrame
 		}
+		if ft.f.Unchanged(s.peer, bf) { // a repeat buys no whole-blob work under mu
+			h.mu.Unlock()
+			return nil
+		}
 		if err := ft.f.SetPeer(s.peer, bf); errors.Is(err, swarm.ErrStruckOut) {
 			h.mu.Unlock()
 			return ErrStruckOut

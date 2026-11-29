@@ -1,6 +1,7 @@
 package swarm
 
 import (
+	"bytes"
 	"container/heap"
 	"errors"
 	"math"
@@ -220,6 +221,14 @@ func (f *Fetch[P]) SetPeer(p P, has *Bitfield) error {
 	f.count(pr.has, +1)
 	clear(pr.disowned)
 	return nil
+}
+
+// Unchanged reports whether has is what peer p is already known to hold,
+// with nothing disowned, so SetPeer(p, has) would change nothing. (A
+// repeated bitfield does clear disowned pieces, so then it's a change.)
+func (f *Fetch[P]) Unchanged(p P, has *Bitfield) bool {
+	pr := f.peers[p]
+	return pr != nil && len(pr.disowned) == 0 && pr.has.n == has.n && bytes.Equal(pr.has.b, has.b)
 }
 
 func (f *Fetch[P]) count(has *Bitfield, d int32) {
