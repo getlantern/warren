@@ -2528,6 +2528,9 @@ func TestLimiterClampAndRefundExact(t *testing.T) {
 	}
 	var m limiter
 	m.set(64 << 10)
+	m.mu.Lock()
+	m.last = time.Time{} // no refill between set and take
+	m.mu.Unlock()
 	ok, charged := m.take(4<<20, never, never) // charged only up to the bound
 	if !ok || charged >= 4<<20 {
 		t.Fatalf("a piece past the bound: ok %v, charged %v", ok, charged)
@@ -2536,7 +2539,7 @@ func TestLimiterClampAndRefundExact(t *testing.T) {
 	m.mu.Lock()
 	after := m.tokens
 	m.mu.Unlock()
-	if after > 1 { // back to (about) where it started: empty, not ahead
+	if after > 0 { // back to where it started: empty, not ahead
 		t.Fatalf("refunding what was charged left %v tokens: more than was taken", after)
 	}
 }
