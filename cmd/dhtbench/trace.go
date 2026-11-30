@@ -1,0 +1,215 @@
+package main
+
+import (
+	"fmt"
+	"math/bits"
+	"net/netip"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/getlantern/warren/krpc"
+)
+
+// packet is one traced datagram: a get query sent, or a response
+// received. at is seconds on the tracer's own clock; only differences
+// within one tracer mean anything.
+type packet struct {
+	out  bool
+	peer netip.AddrPort
+	data []byte
+	at   float64
+}
+
+// tracer keeps warren's datagrams, from its driver's tap.
+type tracer struct {
+	mu    sync.Mutex
+	start time.Time
+	pkts  []packet
+}
+
+func newTracer() *tracer { return &tracer{start: time.Now()} }
+
+func (t *tracer) tap(out bool, peer netip.AddrPort, data []byte) {
+	at := time.Since(t.start).Seconds()
+	t.mu.Lock()
+	t.pkts = append(t.pkts, packet{out, peer, append([]byte(nil), data...), at})
+	t.mu.Unlock()
+}
+
+func (t *tracer) packets() []packet {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.pkts)
+}
+
+// hitTrace is what one found get sent, up to the value's arrival.
+type hitTrace struct {
+	toValue  float64 // ms from the first query to the value's reply
+	queries  int     // queries sent until then
+	timeouts int     // of those, not answered by then
+	inflight int     // most outstanding at once until then
+	rtt      float64 // ms, the median of answered queries
+	start    int     // queries sent in the first 100 ms
+	prefix   float64 // the first three responders' median common prefix with the target, in bits
+}
+
+// traceHits reconstructs, from one implementation's packets, each get
+// for a target in targets that found its value.
+func traceHits(pkts []packet, targets []krpc.NodeID) []hitTrace {
+	want := map[krpc.NodeID]bool{}
+	for _, t := range targets {
+		want[t] = true
+	}
+	type query struct {
+		target   krpc.NodeID
+		sent     float64
+		answered float64 // 0 until it is
+		id       krpc.NodeID
+		value    bool
+	}
+	type key struct {
+		t    string
+		peer netip.AddrPort
+	}
+	slices.SortStableFunc(pkts, func(a, b packet) int {
+		switch {
+		case a.at < b.at:
+			return -1
+		case a.at > b.at:
+			return 1
+		}
+		return 0
+	})
+	open := map[key]*query{}
+	byTarget := map[krpc.NodeID][]*query{}
+	for _, p := range pkts {
+		var m krpc.Msg
+		if krpc.Unmarshal(p.data, &m) != nil {
+			continue
+		}
+		k := key{string(m.T), p.peer}
+		if p.out {
+			if m.Q == "get" && m.A.Target != nil && want[*m.A.Target] {
+				q := &query{target: *m.A.Target, sent: p.at}
+				open[k] = q
+				byTarget[q.target] = append(byTarget[q.target], q)
+			}
+			continue
+		}
+		if q := open[k]; q != nil && (m.Y == krpc.Response || m.Y == krpc.Err) {
+			delete(open, k)
+			q.answered, q.id = p.at, m.R.ID
+			q.value = m.Y == krpc.Response && len(m.R.V) > 0
+		}
+	}
+	var out []hitTrace
+	for target, qs := range byTarget {
+		valueAt := -1.0
+		for _, q := range qs {
+			if q.value && (valueAt < 0 || q.answered < valueAt) {
+				valueAt = q.answered
+			}
+		}
+		if valueAt < 0 {
+			continue // not found, or found some other way: not a hit to compare
+		}
+		first := qs[0].sent
+		h := hitTrace{toValue: (valueAt - first) * 1000}
+		type step struct {
+			at float64
+			d  int
+		}
+		var steps []step
+		var rtts []float64
+		var prefixes []float64
+		for _, q := range qs {
+			if q.sent > valueAt {
+				continue
+			}
+			h.queries++
+			if q.sent-first < 0.1 {
+				h.start++
+			}
+			steps = append(steps, step{q.sent, 1})
+			if q.answered > 0 && q.answered <= valueAt {
+				steps = append(steps, step{q.answered, -1})
+				rtts = append(rtts, (q.answered-q.sent)*1000)
+				if len(prefixes) < 3 {
+					prefixes = append(prefixes, float64(prefixLen(q.id, target)))
+				}
+			} else {
+				h.timeouts++
+			}
+		}
+		slices.SortStableFunc(steps, func(a, b step) int {
+			switch {
+			case a.at < b.at:
+				return -1
+			case a.at > b.at:
+				return 1
+			}
+			return b.d - a.d // a send before an answer at the same moment
+		})
+		n := 0
+		for _, s := range steps {
+			n += s.d
+			h.inflight = max(h.inflight, n)
+		}
+		h.rtt = median(rtts)
+		h.prefix = median(prefixes)
+		out = append(out, h)
+	}
+	return out
+}
+
+func prefixLen(a, b krpc.NodeID) int {
+	for i := range a {
+		if x := a[i] ^ b[i]; x != 0 {
+			return i*8 + bits.LeadingZeros8(x)
+		}
+	}
+	return len(a) * 8
+}
+
+func median(xs []float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	s := slices.Clone(xs)
+	slices.Sort(s)
+	return s[(len(s)-1)/2]
+}
+
+// reportTrace prints the hits' traces side by side: each row the p50 (and
+// p90) over the hits of one measure.
+func reportTrace(name string, w, lt []hitTrace) {
+	fmt.Printf("\ntraced %s (per found get, up to the value's reply): p50 / p90 over %d warren and %d libtorrent hits\n", name, len(w), len(lt))
+	rows := []struct {
+		label string
+		f     func(hitTrace) float64
+	}{
+		{"ms to the value", func(h hitTrace) float64 { return h.toValue }},
+		{"queries sent", func(h hitTrace) float64 { return float64(h.queries) }},
+		{"of those unanswered", func(h hitTrace) float64 { return float64(h.timeouts) }},
+		{"most in flight", func(h hitTrace) float64 { return float64(h.inflight) }},
+		{"sent in the first 100 ms", func(h hitTrace) float64 { return float64(h.start) }},
+		{"median round trip, ms", func(h hitTrace) float64 { return h.rtt }},
+		{"first responders' prefix, bits", func(h hitTrace) float64 { return h.prefix }},
+	}
+	pct := func(hs []hitTrace, f func(hitTrace) float64) string {
+		if len(hs) == 0 {
+			return "-"
+		}
+		xs := make([]float64, len(hs))
+		for i, h := range hs {
+			xs[i] = f(h)
+		}
+		slices.Sort(xs)
+		return fmt.Sprintf("%.0f / %.0f", xs[(len(xs)-1)/2], xs[min(len(xs)-1, len(xs)*9/10)])
+	}
+	fmt.Printf("%-32s %14s %14s\n", "", "warren", "libtorrent")
+	for _, r := range rows {
+		fmt.Printf("%-32s %14s %14s\n", r.label, pct(w, r.f), pct(lt, r.f))
+	}
+}

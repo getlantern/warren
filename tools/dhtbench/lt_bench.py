@@ -1,9 +1,12 @@
 """Measure libtorrent's DHT on live Mainline, for cmd/dhtbench to compare.
 
-Usage: python -I lt_bench.py WARMUP_SECONDS CONCURRENCY ROUTERS
+Usage: python -I lt_bench.py WARMUP_SECONDS CONCURRENCY ROUTERS [trace]
 
 ROUTERS is a comma-separated list of host:port bootstrap routers, the same
-ones the warren node uses.
+ones the warren node uses. With "trace", each batch also prints the get
+queries it sends and the responses it receives, as
+{"t": "pkt", "out": bool, "peer": "host:port", "buf": hex, "at": s}, at is
+the packet's own alert time in seconds (only differences mean anything).
 
 Warms up its routing table, printing {"t": "table", "at": s, "nodes": n}
 every 5 seconds, then {"t": "ready"}. Then reads commands from stdin, one
@@ -30,6 +33,7 @@ if concurrency < 1:
     sys.exit('CONCURRENCY must be at least 1')
 
 routers = sys.argv[3]
+trace = len(sys.argv) > 4 and sys.argv[4] == 'trace'
 
 s = lt.session({
     'listen_interfaces': '0.0.0.0:0',
@@ -38,8 +42,29 @@ s = lt.session({
     'enable_lsd': False,
     'enable_upnp': False,
     'enable_natpmp': False,
-    'alert_mask': lt.alert_category.dht | lt.alert_category.status,
+    'alert_mask': lt.alert_category.dht | lt.alert_category.status
+    | (lt.alert.category_t.dht_log_notification if trace else 0),
 })
+
+
+def emit_packet(a):
+    """Prints a traced packet: a get query sent, or any response received
+    (the reader matches responses to queries by transaction and peer)."""
+    m = a.message()  # "==> [peer] {...}" sent, "<== [peer] {...}" received
+    out = m.startswith('==>')
+    peer = m[5:m.index('] ', 5)]
+    try:
+        d = lt.bdecode(a.pkt_buf)
+    except Exception:
+        return
+    if not isinstance(d, dict):
+        return
+    if out and d.get(b'q') != b'get':
+        return
+    if not out and d.get(b'y') not in (b'r', b'e'):
+        return
+    emit({'t': 'pkt', 'out': out, 'peer': peer, 'buf': bytes(a.pkt_buf).hex(),
+          'at': a.timestamp().timestamp()})
 
 
 def table_size():
@@ -76,6 +101,9 @@ def batch(label, targets):
             s.dht_get_immutable_item(target)
         s.wait_for_alert(200)
         for a in s.pop_alerts():
+            if trace and isinstance(a, lt.dht_pkt_alert):
+                emit_packet(a)
+                continue
             if isinstance(a, lt.dht_immutable_item_alert):
                 t = str(a.target)
                 if t in pending:
