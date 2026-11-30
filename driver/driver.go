@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/warren/dht"
@@ -47,6 +48,7 @@ type packet struct {
 	conn *net.UDPConn // the socket it arrived on
 	from netip.AddrPort
 	data []byte
+	at   time.Time // read off the socket
 }
 
 // family is one address family's socket and node. conn and addr change on
@@ -82,6 +84,24 @@ type Node struct {
 	order    []dht.SessionID       // sessions oldest first, for eviction
 	mu       sync.Mutex            // guards each family's conn and addr, and closed
 	closed   bool
+	tap      atomic.Pointer[Tap]
+}
+
+// Tap sees each datagram a node handles (at, when it was read off the
+// socket) and each it tries to send (at, just before the write, whether or
+// not the write succeeds, as libtorrent's packet log reports sends), on
+// the node's own goroutine; out reports a send. It must return quickly and
+// not keep data, which the node reuses.
+type Tap func(out bool, peer netip.AddrPort, data []byte, at time.Time)
+
+// SetTap starts calling f for every datagram handled or sent, or stops
+// with nil: for measuring what a node sends (cmd/dhtbench -trace).
+func (n *Node) SetTap(f Tap) {
+	if f == nil {
+		n.tap.Store(nil)
+		return
+	}
+	n.tap.Store(&f)
 }
 
 var ErrUnknownSession = errors.New("driver: unknown signaling session")
@@ -217,7 +237,7 @@ func (n *Node) read(fam int, conn *net.UDPConn) {
 				continue
 			}
 		}
-		p := packet{fam: fam, conn: conn, from: netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), data: append([]byte(nil), buf[:sz]...)}
+		p := packet{fam: fam, conn: conn, from: netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), data: append([]byte(nil), buf[:sz]...), at: time.Now()}
 		select {
 		case n.inbox <- p:
 		default:
@@ -242,6 +262,9 @@ func (n *Node) loop() {
 			return
 		case p := <-n.inbox:
 			if n.current(p) {
+				if t := n.tap.Load(); t != nil {
+					(*t)(false, p.from, p.data, p.at)
+				}
 				n.fams[p.fam].node.HandlePacket(time.Now(), p.from, p.data)
 			}
 		case f := <-n.ops:
@@ -279,7 +302,11 @@ func (n *Node) flush(fam int, f *family) {
 		// timers and inbound packets): a datagram that can't go out in time
 		// is dropped, as the network might have dropped it.
 		_ = f.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		tap := n.tap.Load()
 		for _, s := range sends {
+			if tap != nil {
+				(*tap)(true, s.To, s.Data, time.Now())
+			}
 			f.conn.WriteToUDPAddrPort(s.Data, s.To)
 		}
 	}

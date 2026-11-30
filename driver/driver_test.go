@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -880,5 +881,60 @@ func TestGetMutableAllOverUDP(t *testing.T) {
 	one, err := nodes[11].GetMutable(ctx, key, []byte("shard"))
 	if err != nil || one == nil || one.Sig != all[0].Sig {
 		t.Fatalf("GetMutable disagrees with GetMutableAll: %v", err)
+	}
+}
+
+// TestTap: a tap sees the datagrams a node sends and handles, a get's
+// query and the value's reply among them, and nothing once removed.
+func TestTap(t *testing.T) {
+	nodes := network(t, 8)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	v := dht.ImmutableValue([]byte("tapped"))
+	target, put, err := nodes[3].Put(ctx, v)
+	if err != nil || put.Stored == 0 {
+		t.Fatalf("put: %v, stored on %d", err, put.Stored)
+	}
+	var mu sync.Mutex
+	var gets, values int
+	nodes[5].SetTap(func(out bool, peer netip.AddrPort, data []byte, _ time.Time) {
+		var m krpc.Msg
+		if krpc.Unmarshal(data, &m) != nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if out && m.Q == "get" && m.A.Target != nil && *m.A.Target == target {
+			gets++
+		}
+		if !out && m.Y == krpc.Response && len(m.R.V) > 0 {
+			values++
+		}
+	})
+	if got, err := nodes[5].Get(ctx, target); err != nil || string(got) != string(v) {
+		t.Fatalf("get: %v %q", err, got)
+	}
+	mu.Lock()
+	g, vs := gets, values
+	mu.Unlock() // before failing: the tap still runs, and takes mu
+	if g == 0 || vs == 0 {
+		t.Fatalf("tap saw %d get queries and %d value replies", g, vs)
+	}
+	nodes[5].SetTap(nil)
+	// A flush already running took the tap before it was removed: once the
+	// loop has run something after it, none is.
+	if err := nodes[5].Inspect(ctx, func(*dht.Node) {}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gets = 0
+	mu.Unlock()
+	if _, err := nodes[5].Get(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gets != 0 {
+		t.Fatalf("a removed tap saw %d queries", gets)
 	}
 }

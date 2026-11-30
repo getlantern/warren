@@ -7,7 +7,8 @@
 //	go run ./cmd/dhtbench -python /path/to/venv/bin/python -lookups 200
 //
 // Without -python only warren runs. -no-miss skips the miss phase, and
-// -rehit adds a hit phase after it, on a table the walks have filled.
+// -rehit adds a hit phase after it, on a table the walks have filled, and
+// -trace rebuilds each hit's queries on both sides from their packets.
 // -inflight, -alpha, -short and -timeout tune the measured warren node.
 // Above -concurrency 4 the measured warren node's and the storer's lookup
 // cap is raised to concurrency+16, more headroom for the gets (internal
@@ -53,6 +54,7 @@ type lookup struct {
 	failures  int
 	responded bool
 	found     bool
+	target    krpc.NodeID // libtorrent's, from its record (warren's are in order)
 }
 
 type tableSample struct {
@@ -67,6 +69,7 @@ func main() {
 	concurrency := flag.Int("concurrency", 4, "gets in flight at once")
 	warmup := flag.Duration("warmup", 60*time.Second, "routing-table warm-up before the gets")
 	noMiss := flag.Bool("no-miss", false, "skip the miss phase")
+	trace := flag.Bool("trace", false, "trace each hit's queries on both sides: queries sent, in flight, unanswered and round trips up to the value, and how close the first responders are")
 	rehit := flag.Bool("rehit", false, "after the misses, a second hit phase on items of its own: hits on a table the walks have filled")
 	flag.IntVar(&tune.MaxInflight, "inflight", 0, "warren: most queries in flight per lookup (0: default)")
 	flag.IntVar(&tune.Alpha, "alpha", 0, "warren: active queries per lookup (0: default)")
@@ -97,9 +100,13 @@ func main() {
 		measured.MaxLookups = max(measured.MaxLookups, *concurrency+16)
 	}
 	w := startWarren(seeds, ip, measured)
+	var tr *tracer
+	if *trace {
+		tr = newTracer() // tapping only the hit phases, as libtorrent's trace covers its batches
+	}
 	var lt *libtorrent
 	if *python != "" {
-		lt = startLibtorrent(*python, *script, *warmup, *concurrency, seeds)
+		lt = startLibtorrent(*python, *script, *warmup, *concurrency, seeds, *trace)
 	}
 	defer func() { _ = w.n.Close() }()
 	wTable := w.warm(*warmup)
@@ -154,7 +161,11 @@ func main() {
 			wg.Go(func() { ph.lt = lt.batch(ph.name, ph.targets) })
 		}
 		busyRetries.Store(0)
+		if tr != nil && strings.HasSuffix(ph.name, "hit") {
+			w.n.SetTap(tr.tap)
+		}
 		ph.w = w.gets(ph.targets, *concurrency)
+		w.n.SetTap(nil)
 		ph.busy = busyRetries.Load()
 		ph.table = w.size()
 		wg.Wait()
@@ -211,6 +222,42 @@ func main() {
 				}
 			}
 			fmt.Printf("libtorrent: found %d/%d\n", found, len(ph.lt))
+		}
+	}
+	if tr != nil {
+		wp := tr.packets()
+		var lp []packet
+		if lt != nil {
+			lp = lt.pkts
+		}
+		// Each side's own timeouts: an unanswered query counts in flight for
+		// its short timeout, and a reply after its query timeout isn't an
+		// answer.
+		wLapse, wLife := dht.DefaultShortTimeout, dht.DefaultQueryTimeout
+		if tune.ShortTimeout > 0 {
+			wLapse = tune.ShortTimeout
+		}
+		if tune.QueryTimeout > 0 {
+			wLife = tune.QueryTimeout
+		}
+		for _, ph := range phases {
+			if strings.HasSuffix(ph.name, "hit") {
+				// Only the gets each side reported found: a value seen after a
+				// lookup ended empty isn't a hit to compare.
+				var wFound, ltFound []krpc.NodeID
+				for i, l := range ph.w {
+					if l.found {
+						wFound = append(wFound, ph.targets[i])
+					}
+				}
+				for _, l := range ph.lt {
+					if l.found {
+						ltFound = append(ltFound, l.target)
+					}
+				}
+				reportTrace(ph.name, traceHits(wp, wFound, wLapse.Seconds(), wLife.Seconds()),
+					traceHits(lp, ltFound, ltShortTimeout.Seconds(), ltQueryTimeout.Seconds()), wLapse, wLife)
+			}
 		}
 	}
 }
@@ -400,25 +447,41 @@ func untilAdmitted(f func() error) error {
 }
 
 type ltMsg struct {
-	T     string  `json:"t"`
-	At    int     `json:"at"`
-	Nodes int     `json:"nodes"`
-	Ms    float64 `json:"ms"`
-	Found bool    `json:"found"`
+	T      string  `json:"t"`
+	At     float64 `json:"at"` // seconds: whole for a table sample, the alert's time for a packet
+	Out    bool    `json:"out"`
+	Peer   string  `json:"peer"`
+	Buf    string  `json:"buf"`
+	Target string  `json:"target"`
+	Nodes  int     `json:"nodes"`
+	Ms     float64 `json:"ms"`
+	Found  bool    `json:"found"`
 }
 
 type libtorrent struct {
 	cmd   *exec.Cmd
 	in    io.WriteCloser
 	lines chan ltMsg
+	pkts  []packet // traced, read by batch's caller after it returns
 }
 
-func startLibtorrent(python, script string, warmup time.Duration, concurrency int, seeds []netip.AddrPort) *libtorrent {
+func startLibtorrent(python, script string, warmup time.Duration, concurrency int, seeds []netip.AddrPort, trace bool) *libtorrent {
 	routers := make([]string, len(seeds))
 	for i, s := range seeds {
 		routers[i] = s.String()
 	}
-	cmd := exec.Command(python, "-I", script, strconv.FormatFloat(warmup.Seconds(), 'f', -1, 64), strconv.Itoa(concurrency), strings.Join(routers, ","))
+	args := []string{"-I", script, strconv.FormatFloat(warmup.Seconds(), 'f', -1, 64), strconv.Itoa(concurrency), strings.Join(routers, ",")}
+	if trace {
+		// Checked before warren warms up, not after: the script refuses a
+		// binding older than 2.1, whose alert times are whole seconds.
+		probe := exec.Command(python, "-I", "-c", "import libtorrent as lt, sys; v = lt.__version__; sys.exit(0 if tuple(int(x) for x in v.split('.')[:2]) >= (2, 1) else 'libtorrent ' + v)")
+		probe.Stderr = os.Stderr // an import error, or the version found
+		if err := probe.Run(); err != nil {
+			log.Fatalf("-trace needs libtorrent 2.1 or later in %s (%v)", python, err)
+		}
+		args = append(args, "trace")
+	}
+	cmd := exec.Command(python, args...)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -468,7 +531,7 @@ func (l *libtorrent) ready() []tableSample {
 		}
 		switch m.T {
 		case "table":
-			table = append(table, tableSample{m.At, m.Nodes})
+			table = append(table, tableSample{int(m.At), m.Nodes})
 		case "ready":
 			return table
 		}
@@ -494,7 +557,17 @@ func (l *libtorrent) batch(label string, targets []krpc.NodeID) []lookup {
 		}
 		switch m.T {
 		case "lookup":
-			out = append(out, lookup{ms: m.Ms, found: m.Found})
+			var t krpc.NodeID
+			if b, err := hex.DecodeString(m.Target); err == nil && len(b) == len(t) {
+				copy(t[:], b)
+			}
+			out = append(out, lookup{ms: m.Ms, found: m.Found, target: t})
+		case "pkt":
+			peer, err := netip.ParseAddrPort(m.Peer)
+			data, err2 := hex.DecodeString(m.Buf)
+			if err == nil && err2 == nil {
+				l.pkts = append(l.pkts, packet{m.Out, netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port()), data, m.At})
+			}
 		case "batch":
 			return out
 		}

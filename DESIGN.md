@@ -880,6 +880,37 @@ sorting the table (`BenchmarkTableClosest`: 2.7 µs, from 10.6 µs; answering
 a `find_node`, 5.9 µs and 28 allocations, from 15.2 µs and 35, on the same
 machine), and `cmd/dhtbench -rehit` and the table size after each phase.
 
+**Lookup traces (built).** `cmd/dhtbench -trace` records each
+implementation's get queries and the responses to them (warren's from a tap
+on its driver, `driver.Node.SetTap`; libtorrent's from its DHT packet
+alerts) and parses both the same way, rebuilding what each found get sent
+up to the value's reply. Both count a send when it's attempted, as
+libtorrent's packet log does; an unanswered query counts in flight for its
+side's short timeout, at most its query timeout (1 s for both by default),
+and a reply after the query timeout (warren 3 s, libtorrent 15 s) isn't an
+answer. Measured live (150 hits a phase, libtorrent 2.1.3; both on IPv4
+only, as the bench binds them), p50 / p90:
+
+| | warren | libtorrent |
+|---|---|---|
+| ms to the value | 922 / 1,764 | 513 / 781 |
+| queries sent | 13 / 19 | 29 / 41 |
+| of those unanswered | 4 / 8 | 13 / 18 |
+| most in flight | 5 / 7 | 17 / 21 |
+| sent in the first 100 ms | 3 / 5 | 10 / 16 |
+| median round trip | 180 / 233 ms | 173 / 199 ms |
+| first responders' common prefix with the target | 3 / 7 bits | 6 / 8 bits |
+
+The rehit phase, after the misses, has the same shape (925 against 364 ms;
+4 against 16 queries in the first 100 ms). libtorrent is faster by sending
+more at once: it opens 10 to 16 queries in the first 100 ms where warren
+opens its `Alpha` of 3, keeps about three times as many in flight, and pays
+for it in twice the queries and three times the unanswered ones. Round
+trips are close, and its first responders are nearer the target,
+consistent with sampling many more nodes at the start rather than a better
+table. warren's lookups rarely reach their in-flight cap (16): what holds
+them back is how few they start and how slowly they widen.
+
 ## Phase 0: measure first (`natprobe/`, built)
 
 `natprobe` uses **public Mainline nodes as reflectors**: BEP 42 responses carry the
@@ -1259,14 +1290,14 @@ line, B runs alongside it, C waits on device time, D is maintenance.
 
 **B. DHT speed** (*Performance against libtorrent*): the hit median is
 still about twice libtorrent's. Larger far buckets were tried (*Larger far
-buckets*): about 10 % fewer queries a hit, not worth their maintenance
-cost, and libtorrent is twice as fast with a table under half the size, so
-the gap is in how a lookup runs, not the routing table's size. Next,
-compare what each sends per hit (queries, in flight, when each is sent)
-before choosing a change. Preferring low-RTT nodes and evicting only after
-two failures wait on that. Measured with `cmd/dhtbench` against libtorrent,
-one change at a time. Independent of A, so it fills the time while step
-A3's reviews run.
+buckets*) and not kept, and lookup traces (*Lookup traces*) show where the
+gap is: libtorrent opens 10 to 16 queries in a lookup's first 100 ms to
+warren's 3, and keeps about three times as many in flight. Next, raise
+warren's starting parallelism (`Alpha`, and how fast a lookup widens),
+measured with `-trace` against libtorrent, weighing each step's latency
+against the queries and timeouts it adds, which on phones are data and
+battery. Preferring low-RTT nodes and evicting only after two failures come
+after. Independent of A, so it fills the time while step A3's reviews run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
