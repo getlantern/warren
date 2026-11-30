@@ -14,7 +14,7 @@ Warms up its routing table, printing {"t": "table", "at": s, "nodes": n}
 every 5 seconds, then {"t": "ready"}. Then reads commands from stdin, one
 JSON object per line:
   {"label": L, "targets": [hex, ...]}  immutable gets, CONCURRENCY at a time;
-      prints {"t": "lookup", "label": L, "ms": ms, "found": bool} for each
+      prints {"t": "lookup", "label": L, "ms": ms, "found": bool, "target": hex} for each
       (ms -1 on a 60 s timeout), then {"t": "batch", "label": L}
   {"quit": true}
 """
@@ -70,14 +70,17 @@ def traced_record(message, buf, at):
     """A traced packet's record: a get query sent, or the response to one
     (matched by transaction and peer, as the reader does), else None."""
     out = message.startswith('==>')  # "==> [peer] {...}" sent, "<== [peer] {...}" received
-    peer = plain_peer(message[5:message.index('] ', 5)])
+    end = message.find('] ', 5)
+    if end < 0:
+        return None
+    peer = plain_peer(message[5:end])
     try:
         d = lt.bdecode(buf)
     except Exception:
         return None
-    if not isinstance(d, dict):
-        return None
-    key = (d.get(b't'), peer)
+    if not isinstance(d, dict) or not isinstance(d.get(b't'), bytes):
+        return None  # malformed: no transaction to match on
+    key = (d[b't'], peer)
     if out:
         if d.get(b'q') != b'get':
             return None
@@ -144,7 +147,7 @@ def batch(label, targets):
                     except Exception:
                         # 2.0's binding raises reading a missing item.
                         found = False
-                    emit({'t': 'lookup', 'label': label, 'ms': ms, 'found': found})
+                    emit({'t': 'lookup', 'label': label, 'ms': ms, 'found': found, 'target': t})
         if trace:
             # Only copied here (an alert is gone at the next pop; message()
             # is the binding's only way to its direction and peer): decoding
@@ -154,7 +157,7 @@ def batch(label, targets):
                     raw.append((a.message(), bytes(a.pkt_buf), a.timestamp().timestamp()))
         for t, began in list(pending.items()):
             if time.monotonic() - began > 60:
-                emit({'t': 'lookup', 'label': label, 'ms': -1, 'found': False})
+                emit({'t': 'lookup', 'label': label, 'ms': -1, 'found': False, 'target': t})
                 del pending[t]
     for m, buf, at in raw:
         r = traced_record(m, buf, at)

@@ -54,6 +54,7 @@ type lookup struct {
 	failures  int
 	responded bool
 	found     bool
+	target    krpc.NodeID // libtorrent's, from its record (warren's are in order)
 }
 
 type tableSample struct {
@@ -241,8 +242,21 @@ func main() {
 		}
 		for _, ph := range phases {
 			if strings.HasSuffix(ph.name, "hit") {
-				reportTrace(ph.name, traceHits(wp, ph.targets, wLapse.Seconds(), wLife.Seconds()),
-					traceHits(lp, ph.targets, ltShortTimeout.Seconds(), ltQueryTimeout.Seconds()), wLapse, wLife)
+				// Only the gets each side reported found: a value seen after a
+				// lookup ended empty isn't a hit to compare.
+				var wFound, ltFound []krpc.NodeID
+				for i, l := range ph.w {
+					if l.found {
+						wFound = append(wFound, ph.targets[i])
+					}
+				}
+				for _, l := range ph.lt {
+					if l.found {
+						ltFound = append(ltFound, l.target)
+					}
+				}
+				reportTrace(ph.name, traceHits(wp, wFound, wLapse.Seconds(), wLife.Seconds()),
+					traceHits(lp, ltFound, ltShortTimeout.Seconds(), ltQueryTimeout.Seconds()), wLapse, wLife)
 			}
 		}
 	}
@@ -433,14 +447,15 @@ func untilAdmitted(f func() error) error {
 }
 
 type ltMsg struct {
-	T     string  `json:"t"`
-	At    float64 `json:"at"` // seconds: whole for a table sample, the alert's time for a packet
-	Out   bool    `json:"out"`
-	Peer  string  `json:"peer"`
-	Buf   string  `json:"buf"`
-	Nodes int     `json:"nodes"`
-	Ms    float64 `json:"ms"`
-	Found bool    `json:"found"`
+	T      string  `json:"t"`
+	At     float64 `json:"at"` // seconds: whole for a table sample, the alert's time for a packet
+	Out    bool    `json:"out"`
+	Peer   string  `json:"peer"`
+	Buf    string  `json:"buf"`
+	Target string  `json:"target"`
+	Nodes  int     `json:"nodes"`
+	Ms     float64 `json:"ms"`
+	Found  bool    `json:"found"`
 }
 
 type libtorrent struct {
@@ -542,7 +557,11 @@ func (l *libtorrent) batch(label string, targets []krpc.NodeID) []lookup {
 		}
 		switch m.T {
 		case "lookup":
-			out = append(out, lookup{ms: m.Ms, found: m.Found})
+			var t krpc.NodeID
+			if b, err := hex.DecodeString(m.Target); err == nil && len(b) == len(t) {
+				copy(t[:], b)
+			}
+			out = append(out, lookup{ms: m.Ms, found: m.Found, target: t})
 		case "pkt":
 			peer, err := netip.ParseAddrPort(m.Peer)
 			data, err2 := hex.DecodeString(m.Buf)
