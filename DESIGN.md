@@ -880,14 +880,16 @@ sorting the table (`BenchmarkTableClosest`: 2.7 µs, from 10.6 µs; answering
 a `find_node`, 5.9 µs and 28 allocations, from 15.2 µs and 35, on the same
 machine), and `cmd/dhtbench -rehit` and the table size after each phase.
 
-**Lookup traces (built).** `cmd/dhtbench -trace` records each implementation's
-get queries and the responses to them (warren's from a tap on its driver,
-`driver.Node.SetTap`; libtorrent's from its DHT packet alerts) and parses
-both the same way, rebuilding what each found get sent up to the value's
-reply. Both count a send when it's attempted, as libtorrent's packet log
-does; an unanswered query counts in flight for its side's short timeout
-(1 s for both by default). Measured live (150 hits a phase, libtorrent
-2.1.3; both on IPv4 only, as the bench binds them), p50 / p90:
+**Lookup traces (built).** `cmd/dhtbench -trace` records each
+implementation's get queries and the responses to them (warren's from a tap
+on its driver, `driver.Node.SetTap`; libtorrent's from its DHT packet
+alerts) and parses both the same way, rebuilding what each found get sent
+up to the value's reply. Both count a send when it's attempted, as
+libtorrent's packet log does; an unanswered query counts in flight for its
+side's short timeout, at most its query timeout (1 s for both by default),
+and a reply after the query timeout (warren 3 s, libtorrent 15 s) isn't an
+answer. Measured live (150 hits a phase, libtorrent 2.1.3; both on IPv4
+only, as the bench binds them), p50 / p90:
 
 | | warren | libtorrent |
 |---|---|---|

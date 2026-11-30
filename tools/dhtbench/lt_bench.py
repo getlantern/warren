@@ -87,8 +87,10 @@ def traced_record(message, buf, at):
         gets[key] = at
     elif d.get(b'y') not in (b'r', b'e') or key not in gets:
         return None
-    elif at - gets.pop(key) > GET_LIFE:
+    elif at - gets[key] > GET_LIFE:
         return None  # to a get too old: a reused transaction, not its answer
+    # Not consumed: a malformed reply mustn't hide a valid one after it.
+    # The reader takes the first that parses, as it does warren's.
     return {'t': 'pkt', 'out': out, 'peer': peer, 'buf': buf.hex(), 'at': at}
 
 
