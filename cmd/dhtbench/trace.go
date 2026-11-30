@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"fmt"
 	"math/bits"
@@ -32,10 +33,11 @@ type tracer struct {
 func newTracer() *tracer { return &tracer{start: time.Now()} }
 
 // tap keeps what traceHits reads, as lt_bench.py does: get queries sent
-// and responses received.
+// and responses received. It runs on the node's goroutine, so it filters
+// on bytes rather than decoding (traceHits decodes what it keeps).
 func (t *tracer) tap(out bool, peer netip.AddrPort, data []byte, at time.Time) {
-	var m krpc.Msg
-	if krpc.Unmarshal(data, &m) != nil || out && m.Q != "get" || !out && m.Y != krpc.Response && m.Y != krpc.Err {
+	if out && !bytes.Contains(data, []byte("1:q3:get")) ||
+		!out && !bytes.Contains(data, []byte("1:y1:r")) && !bytes.Contains(data, []byte("1:y1:e")) {
 		return
 	}
 	t.mu.Lock()
@@ -49,25 +51,23 @@ func (t *tracer) packets() []packet {
 	return slices.Clone(t.pkts)
 }
 
-// lapse is how long traceHits counts an unanswered query in flight: both
-// implementations have stopped waiting on it actively by then (warren's
-// short timeout is at most 1 s).
-const lapse = 1.0
-
 // hitTrace is what one found get sent, up to the value's arrival.
 type hitTrace struct {
 	toValue  float64 // ms from the first query to the value's reply
 	queries  int     // queries sent until then
 	timeouts int     // of those, not answered by then
-	inflight int     // most outstanding at once until then, an unanswered query for at most lapse
+	inflight int     // most outstanding at once until then, an unanswered query for at most the lapse
+	v6       int     // of the queries, those to IPv6 nodes (libtorrent looks up on each family)
 	rtt      float64 // ms, the median of answered queries
 	start    int     // queries sent in the first 100 ms
 	prefix   float64 // the first three responders' median common prefix with the target, in bits
 }
 
 // traceHits reconstructs, from one implementation's packets, each get
-// for a target in targets that found its value.
-func traceHits(pkts []packet, targets []krpc.NodeID) []hitTrace {
+// for a target in targets that found its value. An unanswered query counts
+// in flight for lapse seconds: warren's short timeout, after which the
+// lookup no longer waits on it actively.
+func traceHits(pkts []packet, targets []krpc.NodeID, lapse float64) []hitTrace {
 	want := map[krpc.NodeID]bool{}
 	for _, t := range targets {
 		want[t] = true
@@ -76,6 +76,7 @@ func traceHits(pkts []packet, targets []krpc.NodeID) []hitTrace {
 		target   krpc.NodeID
 		sent     float64
 		answered float64 // 0 until it is
+		v6       bool
 		id       krpc.NodeID
 		value    bool
 		failed   bool // an error reply: closed, but no node ID or round trip
@@ -103,7 +104,7 @@ func traceHits(pkts []packet, targets []krpc.NodeID) []hitTrace {
 		k := key{string(m.T), p.peer}
 		if p.out {
 			if m.Q == "get" && m.A.Target != nil && want[*m.A.Target] {
-				q := &query{target: *m.A.Target, sent: p.at}
+				q := &query{target: *m.A.Target, sent: p.at, v6: p.peer.Addr().Is6()}
 				open[k] = q
 				byTarget[q.target] = append(byTarget[q.target], q)
 			}
@@ -146,6 +147,9 @@ func traceHits(pkts []packet, targets []krpc.NodeID) []hitTrace {
 				continue
 			}
 			h.queries++
+			if q.v6 {
+				h.v6++
+			}
 			if q.sent-first < 0.1 {
 				h.start++
 			}
@@ -216,9 +220,16 @@ func median(xs []float64) float64 {
 	return s[(len(s)-1)/2]
 }
 
+// pctRank is the p50 and nearest-rank p90 of xs.
+func pctRank(xs []float64) (p50, p90 float64) {
+	s := slices.Clone(xs)
+	slices.Sort(s)
+	return s[(len(s)-1)/2], s[max((len(s)*9+9)/10-1, 0)]
+}
+
 // reportTrace prints the hits' traces side by side: each row the p50 (and
 // p90) over the hits of one measure.
-func reportTrace(name string, w, lt []hitTrace) {
+func reportTrace(name string, w, lt []hitTrace, lapse float64) {
 	fmt.Printf("\ntraced %s (per found get, up to the value's reply): p50 / p90 over %d warren and %d libtorrent hits\n", name, len(w), len(lt))
 	rows := []struct {
 		label string
@@ -227,7 +238,8 @@ func reportTrace(name string, w, lt []hitTrace) {
 		{"ms to the value", func(h hitTrace) float64 { return h.toValue }},
 		{"queries sent", func(h hitTrace) float64 { return float64(h.queries) }},
 		{"of those unanswered", func(h hitTrace) float64 { return float64(h.timeouts) }},
-		{"most in flight (unanswered: 1 s)", func(h hitTrace) float64 { return float64(h.inflight) }},
+		{fmt.Sprintf("most in flight (unanswered: %gs)", lapse), func(h hitTrace) float64 { return float64(h.inflight) }},
+		{"of the queries, to IPv6 nodes", func(h hitTrace) float64 { return float64(h.v6) }},
 		{"sent in the first 100 ms", func(h hitTrace) float64 { return float64(h.start) }},
 		{"median round trip, ms", func(h hitTrace) float64 { return h.rtt }},
 		{"first responders' prefix, bits", func(h hitTrace) float64 { return h.prefix }},
@@ -240,8 +252,8 @@ func reportTrace(name string, w, lt []hitTrace) {
 		for i, h := range hs {
 			xs[i] = f(h)
 		}
-		slices.Sort(xs)
-		return fmt.Sprintf("%.0f / %.0f", xs[(len(xs)-1)/2], xs[max((len(xs)*9+9)/10-1, 0)]) // nearest rank
+		p50, p90 := pctRank(xs)
+		return fmt.Sprintf("%.0f / %.0f", p50, p90)
 	}
 	fmt.Printf("%-32s %14s %14s\n", "", "warren", "libtorrent")
 	for _, r := range rows {

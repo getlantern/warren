@@ -88,13 +88,14 @@ type Node struct {
 }
 
 // Tap sees each datagram a node handles (at, when it was read off the
-// socket) and each it sends (once written: at, when the write returned),
-// on the node's own goroutine; out reports a send. It must return quickly
-// and not keep data, which the node reuses.
+// socket) and each it tries to send (at, just before the write, whether or
+// not the write succeeds, as libtorrent's packet log reports sends), on
+// the node's own goroutine; out reports a send. It must return quickly and
+// not keep data, which the node reuses.
 type Tap func(out bool, peer netip.AddrPort, data []byte, at time.Time)
 
-// SetTap starts calling f for every datagram, or stops with nil: for
-// measuring what a node sends (cmd/dhtbench -trace).
+// SetTap starts calling f for every datagram handled or sent, or stops
+// with nil: for measuring what a node sends (cmd/dhtbench -trace).
 func (n *Node) SetTap(f Tap) {
 	if f == nil {
 		n.tap.Store(nil)
@@ -303,9 +304,10 @@ func (n *Node) flush(fam int, f *family) {
 		_ = f.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		tap := n.tap.Load()
 		for _, s := range sends {
-			if _, err := f.conn.WriteToUDPAddrPort(s.Data, s.To); err == nil && tap != nil {
+			if tap != nil {
 				(*tap)(true, s.To, s.Data, time.Now())
 			}
+			f.conn.WriteToUDPAddrPort(s.Data, s.To)
 		}
 	}
 	for _, e := range events {

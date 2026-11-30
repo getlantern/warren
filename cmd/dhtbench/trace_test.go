@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/getlantern/warren/krpc"
 )
@@ -46,7 +47,7 @@ func TestTraceHits(t *testing.T) {
 		query("x", other, 6, 0.00),      // another get, never found
 		reply("x", far, 6, 0.10, false),
 	}
-	hs := traceHits(pkts, []krpc.NodeID{target, other})
+	hs := traceHits(pkts, []krpc.NodeID{target, other}, 1)
 	if len(hs) != 1 {
 		t.Fatalf("%d hits traced, want the one found", len(hs))
 	}
@@ -109,13 +110,13 @@ func TestTraceHitsLapseErrorsOrder(t *testing.T) {
 		reply("h", far, 6, 1.7, false),
 		reply("e", near, 5, 2.0, true),
 	}
-	hs := traceHits(pkts, []krpc.NodeID{target})
+	hs := traceHits(pkts, []krpc.NodeID{target}, 1)
 	if len(hs) != 1 {
 		t.Fatalf("%d hits traced", len(hs))
 	}
 	h := hs[0]
-	// All six of the first out at 0.35; a lapses at 1.0, so at 1.5 only
-	// b, h and e are.
+	// All six of the first out at 0.35; a, b and h have lapsed by 1.15, so
+	// at 1.5 only e is.
 	if h.inflight != 6 || h.timeouts != 1 || h.queries != 7 {
 		t.Fatalf("in flight %d, unanswered %d, queries %d; want 6, 1, 7", h.inflight, h.timeouts, h.queries)
 	}
@@ -134,16 +135,30 @@ func TestTraceHitsLapseErrorsOrder(t *testing.T) {
 // TestNearestRankP90: the trace report's p90 is the nearest rank, not the
 // rank above it.
 func TestNearestRankP90(t *testing.T) {
-	var hs []hitTrace
+	var xs []float64
 	for i := 1; i <= 10; i++ {
-		hs = append(hs, hitTrace{toValue: float64(100 * i)})
+		xs = append(xs, float64(100*i))
 	}
-	xs := make([]float64, len(hs))
-	for i, h := range hs {
-		xs[i] = h.toValue
+	if p50, p90 := pctRank(xs); p50 != 500 || p90 != 900 {
+		t.Fatalf("p50 %.0f, p90 %.0f of 100..1000; want 500 and 900", p50, p90)
 	}
-	if got := xs[max((len(xs)*9+9)/10-1, 0)]; got != 900 {
-		t.Fatalf("p90 of 100..1000 is %.0f, want 900", got)
+}
+
+// TestTraceHitsFamilies: queries to IPv6 nodes are counted apart, as
+// libtorrent runs a lookup on each family.
+func TestTraceHitsFamilies(t *testing.T) {
+	var me krpc.NodeID
+	target := krpc.NodeID(sha1.Sum([]byte("1:x")))
+	v4 := netip.MustParseAddrPort("10.0.4.1:6881")
+	v6 := netip.MustParseAddrPort("[2001:db8::1]:6881")
+	q := func(tid string, p netip.AddrPort, at float64) packet {
+		m := krpc.Msg{T: []byte(tid), Y: krpc.Query, Q: "get", A: krpc.Args{ID: me, Target: &target}}
+		return packet{true, p, krpc.AppendMarshal(nil, &m), at}
+	}
+	m := krpc.Msg{T: []byte("a"), Y: krpc.Response, R: krpc.Return{ID: target, V: []byte("1:x")}}
+	hs := traceHits([]packet{q("a", v4, 0), q("b", v6, 0.01), q("c", v6, 0.02), {false, v4, krpc.AppendMarshal(nil, &m), 0.1}}, []krpc.NodeID{target}, 1)
+	if len(hs) != 1 || hs[0].queries != 3 || hs[0].v6 != 2 {
+		t.Fatalf("traced %+v, want 3 queries, 2 to IPv6", hs)
 	}
 }
 
@@ -160,7 +175,7 @@ func TestTraceHitsLapse(t *testing.T) {
 		return packet{true, peer(i), krpc.AppendMarshal(nil, &m), at}
 	}
 	m := krpc.Msg{T: []byte("c"), Y: krpc.Response, R: krpc.Return{ID: target, V: []byte("1:x")}}
-	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 1.2), q("c", 3, 1.3), {false, peer(3), krpc.AppendMarshal(nil, &m), 1.4}}, []krpc.NodeID{target})
+	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 1.2), q("c", 3, 1.3), {false, peer(3), krpc.AppendMarshal(nil, &m), 1.4}}, []krpc.NodeID{target}, 1)
 	if len(hs) != 1 || hs[0].inflight != 2 {
 		t.Fatalf("traced %+v, want one hit with 2 in flight", hs)
 	}
@@ -182,8 +197,26 @@ func TestTraceHitsWrongValue(t *testing.T) {
 		m := krpc.Msg{T: []byte(tid), Y: krpc.Response, R: krpc.Return{ID: target, V: []byte(v)}}
 		return packet{false, peer(i), krpc.AppendMarshal(nil, &m), at}
 	}
-	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 0.05), r("a", 1, 0.1, "1:y"), r("b", 2, 0.4, "1:x")}, []krpc.NodeID{target})
+	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 0.05), r("a", 1, 0.1, "1:y"), r("b", 2, 0.4, "1:x")}, []krpc.NodeID{target}, 1)
 	if len(hs) != 1 || hs[0].toValue < 399 || hs[0].toValue > 401 {
 		t.Fatalf("traced %+v, want the hit ending at the right value, 400 ms", hs)
+	}
+}
+
+// TestTracerKeeps: warren's tracer keeps get queries sent and responses
+// and errors received, and nothing else.
+func TestTracerKeeps(t *testing.T) {
+	var id krpc.NodeID
+	enc := func(m krpc.Msg) []byte { return krpc.AppendMarshal(nil, &m) }
+	p := netip.MustParseAddrPort("10.0.5.1:6881")
+	tr := newTracer()
+	now := time.Now()
+	tr.tap(true, p, enc(krpc.Msg{T: []byte("a"), Y: krpc.Query, Q: "get", A: krpc.Args{ID: id, Target: &id}}), now)
+	tr.tap(true, p, enc(krpc.Msg{T: []byte("b"), Y: krpc.Query, Q: "find_node", A: krpc.Args{ID: id, Target: &id}}), now)
+	tr.tap(false, p, enc(krpc.Msg{T: []byte("a"), Y: krpc.Response, R: krpc.Return{ID: id}}), now)
+	tr.tap(false, p, enc(krpc.Msg{T: []byte("c"), Y: krpc.Err, E: &krpc.Error{Code: 201, Msg: "x"}}), now)
+	tr.tap(false, p, enc(krpc.Msg{T: []byte("d"), Y: krpc.Query, Q: "ping", A: krpc.Args{ID: id}}), now)
+	if got := len(tr.packets()); got != 3 {
+		t.Fatalf("kept %d packets, want the get, the response and the error", got)
 	}
 }
