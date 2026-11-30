@@ -51,15 +51,26 @@ s = lt.session({
 tracing = False  # packet alerts are turned on at the first batch, not in warm-up
 
 
-def traced_packet(a, gets):
-    """Returns a traced packet's record: a get query sent, or the response
-    to one (matched by transaction and peer, as the reader does), else None.
-    gets holds the get queries still unanswered."""
-    m = a.message()  # "==> [peer] {...}" sent, "<== [peer] {...}" received
-    out = m.startswith('==>')
-    peer = m[5:m.index('] ', 5)]
+def plain_peer(peer):
+    """'1.2.3.4:6881' for an IPv4-mapped '[::ffff:1.2.3.4]:6881', so a
+    query and its response match however libtorrent prints the address."""
+    if peer.startswith('[::ffff:') and ']:' in peer:
+        host, port = peer[len('[::ffff:'):].split(']:', 1)
+        if host.count('.') == 3:
+            return host + ':' + port
+    return peer
+
+
+gets = set()  # (transaction, peer) of get queries unanswered, across batches
+
+
+def traced_record(message, buf, at):
+    """A traced packet's record: a get query sent, or the response to one
+    (matched by transaction and peer, as the reader does), else None."""
+    out = message.startswith('==>')  # "==> [peer] {...}" sent, "<== [peer] {...}" received
+    peer = plain_peer(message[5:message.index('] ', 5)])
     try:
-        d = lt.bdecode(a.pkt_buf)
+        d = lt.bdecode(buf)
     except Exception:
         return None
     if not isinstance(d, dict):
@@ -73,8 +84,7 @@ def traced_packet(a, gets):
         return None
     else:
         gets.discard(key)
-    return {'t': 'pkt', 'out': out, 'peer': peer, 'buf': bytes(a.pkt_buf).hex(),
-            'at': a.timestamp().timestamp()}
+    return {'t': 'pkt', 'out': out, 'peer': peer, 'buf': buf.hex(), 'at': at}
 
 
 def table_size():
@@ -109,7 +119,7 @@ def batch(label, targets):
                           'alert_queue_size': 1 << 20})
         tracing = True
     pending = {}  # target hex -> start time
-    traced, gets = [], set()  # packet records, written after the lookups
+    raw = []  # traced packets' fields, decoded after the lookups
     queue = list(targets)
     while queue or pending:
         while queue and len(pending) < concurrency:
@@ -134,17 +144,19 @@ def batch(label, targets):
                         found = False
                     emit({'t': 'lookup', 'label': label, 'ms': ms, 'found': found})
         if trace:
+            # Only copied here (an alert is gone at the next pop): decoding
+            # waits for the batch's end, so it can't hold up a lookup's time.
             for a in alerts:
                 if isinstance(a, lt.dht_pkt_alert):
-                    r = traced_packet(a, gets)
-                    if r is not None:
-                        traced.append(r)
+                    raw.append((a.message(), bytes(a.pkt_buf), a.timestamp().timestamp()))
         for t, began in list(pending.items()):
             if time.monotonic() - began > 60:
                 emit({'t': 'lookup', 'label': label, 'ms': -1, 'found': False})
                 del pending[t]
-    for r in traced:
-        emit(r)
+    for m, buf, at in raw:
+        r = traced_record(m, buf, at)
+        if r is not None:
+            emit(r)
     emit({'t': 'batch', 'label': label})
 
 

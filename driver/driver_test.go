@@ -922,7 +922,9 @@ func TestTap(t *testing.T) {
 	nodes[5].SetTap(nil)
 	// A flush already running took the tap before it was removed: once the
 	// loop has run something after it, none is.
-	nodes[5].Inspect(ctx, func(*dht.Node) {})
+	if err := nodes[5].Inspect(ctx, func(*dht.Node) {}); err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	gets = 0
 	mu.Unlock()
