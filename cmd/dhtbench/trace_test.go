@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha1"
 	"net/netip"
 	"testing"
 
@@ -12,8 +13,9 @@ import (
 // trips, and how close its first responders were; a get that never found
 // its value, and others' queries, are left out.
 func TestTraceHits(t *testing.T) {
-	var target, other krpc.NodeID
-	target[0], other[0] = 0xF0, 0x0F
+	target := krpc.NodeID(sha1.Sum([]byte("5:hello")))
+	other := target
+	other[0] ^= 0xFF
 	near := target
 	near[2] ^= 1 // 23 bits in common
 	far := target
@@ -60,5 +62,128 @@ func TestTraceHits(t *testing.T) {
 	}
 	if h.prefix != 23 { // 4, 23, 23
 		t.Fatalf("first responders' prefix %.0f bits, want 23", h.prefix)
+	}
+}
+
+// TestTraceHitsLapseErrorsOrder: an unanswered query leaves the in-flight
+// count a second after it was sent; an error reply closes a query without
+// a round trip or node ID; and the first responders are the first to
+// answer, whatever order they were asked in.
+func TestTraceHitsLapseErrorsOrder(t *testing.T) {
+	var me krpc.NodeID
+	target := krpc.NodeID(sha1.Sum([]byte("5:hello")))
+	near := target
+	near[2] ^= 1 // 23 bits
+	far := target
+	far[0] ^= 0x08 // 4 bits
+	peer := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 1, byte(i)}), 6881)
+	}
+	query := func(tid string, i int, at float64) packet {
+		m := krpc.Msg{T: []byte(tid), Y: krpc.Query, Q: "get", A: krpc.Args{ID: me, Target: &target}}
+		return packet{true, peer(i), krpc.AppendMarshal(nil, &m), at}
+	}
+	reply := func(tid string, id krpc.NodeID, i int, at float64, v bool) packet {
+		m := krpc.Msg{T: []byte(tid), Y: krpc.Response, R: krpc.Return{ID: id}}
+		if v {
+			m.R.V = []byte("5:hello")
+		}
+		return packet{false, peer(i), krpc.AppendMarshal(nil, &m), at}
+	}
+	fail := func(tid string, i int, at float64) packet {
+		m := krpc.Msg{T: []byte(tid), Y: krpc.Err, E: &krpc.Error{Code: 203, Msg: "no"}}
+		return packet{false, peer(i), krpc.AppendMarshal(nil, &m), at}
+	}
+	pkts := []packet{
+		query("a", 1, 0.0),  // never answered: in flight until 1.0
+		query("b", 2, 0.1),  // far, answers late
+		query("h", 6, 0.15), // far, answers late
+		query("c", 3, 0.2),  // an error
+		query("d", 4, 0.3),  // near, answers first
+		query("g", 7, 0.35), // near, answers second
+		fail("c", 3, 0.4),
+		reply("d", near, 4, 0.5, false),
+		reply("g", near, 7, 0.6, false),
+		query("e", 5, 1.5), // after a has lapsed
+		reply("b", far, 2, 1.6, false),
+		reply("h", far, 6, 1.7, false),
+		reply("e", near, 5, 2.0, true),
+	}
+	hs := traceHits(pkts, []krpc.NodeID{target})
+	if len(hs) != 1 {
+		t.Fatalf("%d hits traced", len(hs))
+	}
+	h := hs[0]
+	// All six of the first out at 0.35; a lapses at 1.0, so at 1.5 only
+	// b, h and e are.
+	if h.inflight != 6 || h.timeouts != 1 || h.queries != 7 {
+		t.Fatalf("in flight %d, unanswered %d, queries %d; want 6, 1, 7", h.inflight, h.timeouts, h.queries)
+	}
+	// Round trips of d, g, e, b, h (200, 250, 500, 1500, 1550), not the
+	// error's.
+	if h.rtt < 499 || h.rtt > 501 {
+		t.Fatalf("median round trip %.0f ms, want 500", h.rtt)
+	}
+	// The first to answer are d, g (23) and b (4): 23. In send order (b, h,
+	// d: 4, 4, 23) it would be 4.
+	if h.prefix != 23 {
+		t.Fatalf("first responders' prefix %.0f, want 23", h.prefix)
+	}
+}
+
+// TestNearestRankP90: the trace report's p90 is the nearest rank, not the
+// rank above it.
+func TestNearestRankP90(t *testing.T) {
+	var hs []hitTrace
+	for i := 1; i <= 10; i++ {
+		hs = append(hs, hitTrace{toValue: float64(100 * i)})
+	}
+	xs := make([]float64, len(hs))
+	for i, h := range hs {
+		xs[i] = h.toValue
+	}
+	if got := xs[max((len(xs)*9+9)/10-1, 0)]; got != 900 {
+		t.Fatalf("p90 of 100..1000 is %.0f, want 900", got)
+	}
+}
+
+// TestTraceHitsLapse: a query unanswered past a second no longer counts in
+// flight, so two sent after it are two in flight, not three.
+func TestTraceHitsLapse(t *testing.T) {
+	var me krpc.NodeID
+	target := krpc.NodeID(sha1.Sum([]byte("1:x")))
+	peer := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 2, byte(i)}), 6881)
+	}
+	q := func(tid string, i int, at float64) packet {
+		m := krpc.Msg{T: []byte(tid), Y: krpc.Query, Q: "get", A: krpc.Args{ID: me, Target: &target}}
+		return packet{true, peer(i), krpc.AppendMarshal(nil, &m), at}
+	}
+	m := krpc.Msg{T: []byte("c"), Y: krpc.Response, R: krpc.Return{ID: target, V: []byte("1:x")}}
+	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 1.2), q("c", 3, 1.3), {false, peer(3), krpc.AppendMarshal(nil, &m), 1.4}}, []krpc.NodeID{target})
+	if len(hs) != 1 || hs[0].inflight != 2 {
+		t.Fatalf("traced %+v, want one hit with 2 in flight", hs)
+	}
+}
+
+// TestTraceHitsWrongValue: a value that isn't the item asked for (its SHA-1
+// isn't the target) doesn't end the get's trace; the right one does.
+func TestTraceHitsWrongValue(t *testing.T) {
+	var me krpc.NodeID
+	target := krpc.NodeID(sha1.Sum([]byte("1:x")))
+	peer := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 3, byte(i)}), 6881)
+	}
+	q := func(tid string, i int, at float64) packet {
+		m := krpc.Msg{T: []byte(tid), Y: krpc.Query, Q: "get", A: krpc.Args{ID: me, Target: &target}}
+		return packet{true, peer(i), krpc.AppendMarshal(nil, &m), at}
+	}
+	r := func(tid string, i int, at float64, v string) packet {
+		m := krpc.Msg{T: []byte(tid), Y: krpc.Response, R: krpc.Return{ID: target, V: []byte(v)}}
+		return packet{false, peer(i), krpc.AppendMarshal(nil, &m), at}
+	}
+	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 0.05), r("a", 1, 0.1, "1:y"), r("b", 2, 0.4, "1:x")}, []krpc.NodeID{target})
+	if len(hs) != 1 || hs[0].toValue < 399 || hs[0].toValue > 401 {
+		t.Fatalf("traced %+v, want the hit ending at the right value, 400 ms", hs)
 	}
 }

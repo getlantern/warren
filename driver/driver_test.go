@@ -897,7 +897,7 @@ func TestTap(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var gets, values int
-	nodes[5].SetTap(func(out bool, peer netip.AddrPort, data []byte) {
+	nodes[5].SetTap(func(out bool, peer netip.AddrPort, data []byte, _ time.Time) {
 		var m krpc.Msg
 		if krpc.Unmarshal(data, &m) != nil {
 			return

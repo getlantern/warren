@@ -48,6 +48,7 @@ type packet struct {
 	conn *net.UDPConn // the socket it arrived on
 	from netip.AddrPort
 	data []byte
+	at   time.Time // read off the socket
 }
 
 // family is one address family's socket and node. conn and addr change on
@@ -86,10 +87,11 @@ type Node struct {
 	tap      atomic.Pointer[Tap]
 }
 
-// Tap sees every datagram a node handles or sends, on the node's own
-// goroutine: out reports a send. It must return quickly and not keep data,
-// which the node reuses.
-type Tap func(out bool, peer netip.AddrPort, data []byte)
+// Tap sees each datagram a node handles (at, when it was read off the
+// socket) and each it sends (once written: at, when the write returned),
+// on the node's own goroutine; out reports a send. It must return quickly
+// and not keep data, which the node reuses.
+type Tap func(out bool, peer netip.AddrPort, data []byte, at time.Time)
 
 // SetTap starts calling f for every datagram, or stops with nil: for
 // measuring what a node sends (cmd/dhtbench -trace).
@@ -234,7 +236,7 @@ func (n *Node) read(fam int, conn *net.UDPConn) {
 				continue
 			}
 		}
-		p := packet{fam: fam, conn: conn, from: netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), data: append([]byte(nil), buf[:sz]...)}
+		p := packet{fam: fam, conn: conn, from: netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), data: append([]byte(nil), buf[:sz]...), at: time.Now()}
 		select {
 		case n.inbox <- p:
 		default:
@@ -260,7 +262,7 @@ func (n *Node) loop() {
 		case p := <-n.inbox:
 			if n.current(p) {
 				if t := n.tap.Load(); t != nil {
-					(*t)(false, p.from, p.data)
+					(*t)(false, p.from, p.data, p.at)
 				}
 				n.fams[p.fam].node.HandlePacket(time.Now(), p.from, p.data)
 			}
@@ -301,10 +303,9 @@ func (n *Node) flush(fam int, f *family) {
 		_ = f.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		tap := n.tap.Load()
 		for _, s := range sends {
-			if tap != nil {
-				(*tap)(true, s.To, s.Data)
+			if _, err := f.conn.WriteToUDPAddrPort(s.Data, s.To); err == nil && tap != nil {
+				(*tap)(true, s.To, s.Data, time.Now())
 			}
-			f.conn.WriteToUDPAddrPort(s.Data, s.To)
 		}
 	}
 	for _, e := range events {

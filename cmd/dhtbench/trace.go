@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha1"
 	"fmt"
 	"math/bits"
 	"net/netip"
@@ -30,10 +31,15 @@ type tracer struct {
 
 func newTracer() *tracer { return &tracer{start: time.Now()} }
 
-func (t *tracer) tap(out bool, peer netip.AddrPort, data []byte) {
-	at := time.Since(t.start).Seconds()
+// tap keeps what traceHits reads, as lt_bench.py does: get queries sent
+// and responses received.
+func (t *tracer) tap(out bool, peer netip.AddrPort, data []byte, at time.Time) {
+	var m krpc.Msg
+	if krpc.Unmarshal(data, &m) != nil || out && m.Q != "get" || !out && m.Y != krpc.Response && m.Y != krpc.Err {
+		return
+	}
 	t.mu.Lock()
-	t.pkts = append(t.pkts, packet{out, peer, append([]byte(nil), data...), at})
+	t.pkts = append(t.pkts, packet{out, peer, append([]byte(nil), data...), at.Sub(t.start).Seconds()})
 	t.mu.Unlock()
 }
 
@@ -43,12 +49,17 @@ func (t *tracer) packets() []packet {
 	return slices.Clone(t.pkts)
 }
 
+// lapse is how long traceHits counts an unanswered query in flight: both
+// implementations have stopped waiting on it actively by then (warren's
+// short timeout is at most 1 s).
+const lapse = 1.0
+
 // hitTrace is what one found get sent, up to the value's arrival.
 type hitTrace struct {
 	toValue  float64 // ms from the first query to the value's reply
 	queries  int     // queries sent until then
 	timeouts int     // of those, not answered by then
-	inflight int     // most outstanding at once until then
+	inflight int     // most outstanding at once until then, an unanswered query for at most lapse
 	rtt      float64 // ms, the median of answered queries
 	start    int     // queries sent in the first 100 ms
 	prefix   float64 // the first three responders' median common prefix with the target, in bits
@@ -67,6 +78,7 @@ func traceHits(pkts []packet, targets []krpc.NodeID) []hitTrace {
 		answered float64 // 0 until it is
 		id       krpc.NodeID
 		value    bool
+		failed   bool // an error reply: closed, but no node ID or round trip
 	}
 	type key struct {
 		t    string
@@ -99,8 +111,14 @@ func traceHits(pkts []packet, targets []krpc.NodeID) []hitTrace {
 		}
 		if q := open[k]; q != nil && (m.Y == krpc.Response || m.Y == krpc.Err) {
 			delete(open, k)
-			q.answered, q.id = p.at, m.R.ID
-			q.value = m.Y == krpc.Response && len(m.R.V) > 0
+			q.answered = p.at
+			if m.Y == krpc.Err {
+				q.failed = true
+			} else {
+				// The value only if it's the item asked for: an immutable
+				// item's target is its SHA-1.
+				q.id, q.value = m.R.ID, len(m.R.V) > 0 && krpc.NodeID(sha1.Sum(m.R.V)) == q.target
+			}
 		}
 	}
 	var out []hitTrace
@@ -122,7 +140,7 @@ func traceHits(pkts []packet, targets []krpc.NodeID) []hitTrace {
 		}
 		var steps []step
 		var rtts []float64
-		var prefixes []float64
+		var answered []*query
 		for _, q := range qs {
 			if q.sent > valueAt {
 				continue
@@ -132,15 +150,32 @@ func traceHits(pkts []packet, targets []krpc.NodeID) []hitTrace {
 				h.start++
 			}
 			steps = append(steps, step{q.sent, 1})
-			if q.answered > 0 && q.answered <= valueAt {
-				steps = append(steps, step{q.answered, -1})
-				rtts = append(rtts, (q.answered-q.sent)*1000)
-				if len(prefixes) < 3 {
-					prefixes = append(prefixes, float64(prefixLen(q.id, target)))
+			switch {
+			case q.answered > 0 && q.answered <= valueAt:
+				steps = append(steps, step{min(q.answered, q.sent+lapse), -1})
+				if !q.failed {
+					rtts = append(rtts, (q.answered-q.sent)*1000)
+					answered = append(answered, q)
 				}
-			} else {
+			default:
 				h.timeouts++
+				if q.sent+lapse < valueAt {
+					steps = append(steps, step{q.sent + lapse, -1})
+				}
 			}
+		}
+		slices.SortStableFunc(answered, func(a, b *query) int {
+			switch {
+			case a.answered < b.answered:
+				return -1
+			case a.answered > b.answered:
+				return 1
+			}
+			return 0
+		})
+		var prefixes []float64
+		for _, q := range answered[:min(3, len(answered))] {
+			prefixes = append(prefixes, float64(prefixLen(q.id, target)))
 		}
 		slices.SortStableFunc(steps, func(a, b step) int {
 			switch {
@@ -192,7 +227,7 @@ func reportTrace(name string, w, lt []hitTrace) {
 		{"ms to the value", func(h hitTrace) float64 { return h.toValue }},
 		{"queries sent", func(h hitTrace) float64 { return float64(h.queries) }},
 		{"of those unanswered", func(h hitTrace) float64 { return float64(h.timeouts) }},
-		{"most in flight", func(h hitTrace) float64 { return float64(h.inflight) }},
+		{"most in flight (unanswered: 1 s)", func(h hitTrace) float64 { return float64(h.inflight) }},
 		{"sent in the first 100 ms", func(h hitTrace) float64 { return float64(h.start) }},
 		{"median round trip, ms", func(h hitTrace) float64 { return h.rtt }},
 		{"first responders' prefix, bits", func(h hitTrace) float64 { return h.prefix }},
@@ -206,7 +241,7 @@ func reportTrace(name string, w, lt []hitTrace) {
 			xs[i] = f(h)
 		}
 		slices.Sort(xs)
-		return fmt.Sprintf("%.0f / %.0f", xs[(len(xs)-1)/2], xs[min(len(xs)-1, len(xs)*9/10)])
+		return fmt.Sprintf("%.0f / %.0f", xs[(len(xs)-1)/2], xs[max((len(xs)*9+9)/10-1, 0)]) // nearest rank
 	}
 	fmt.Printf("%-32s %14s %14s\n", "", "warren", "libtorrent")
 	for _, r := range rows {

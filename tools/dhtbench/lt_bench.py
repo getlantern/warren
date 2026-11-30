@@ -42,9 +42,9 @@ s = lt.session({
     'enable_lsd': False,
     'enable_upnp': False,
     'enable_natpmp': False,
-    'alert_mask': lt.alert_category.dht | lt.alert_category.status
-    | (lt.alert.category_t.dht_log_notification if trace else 0),
+    'alert_mask': lt.alert_category.dht | lt.alert_category.status,
 })
+tracing = False  # packet alerts are turned on at the first batch, not in warm-up
 
 
 def emit_packet(a):
@@ -91,6 +91,13 @@ emit({'t': 'ready'})
 
 
 def batch(label, targets):
+    global tracing
+    if trace and not tracing:
+        # Every DHT datagram and log line is an alert: a queue large enough
+        # that none is dropped between pops.
+        s.apply_settings({'alert_mask': lt.alert_category.dht | lt.alert_category.status | lt.alert_category.dht_log,
+                          'alert_queue_size': 1 << 20})
+        tracing = True
     pending = {}  # target hex -> start time
     queue = list(targets)
     while queue or pending:
