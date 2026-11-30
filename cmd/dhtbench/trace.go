@@ -220,8 +220,15 @@ func median(xs []float64) float64 {
 	return s[(len(s)-1)/2]
 }
 
-// pctRank is the p50 and nearest-rank p90 of xs.
+// ltShortTimeout is libtorrent's: how long its lookups wait on a query
+// before widening past it (rpc_manager's short timeout, fixed).
+const ltShortTimeout = time.Second
+
+// pctRank is the p50 and nearest-rank p90 of xs, zero for none.
 func pctRank(xs []float64) (p50, p90 float64) {
+	if len(xs) == 0 {
+		return 0, 0
+	}
 	s := slices.Clone(xs)
 	slices.Sort(s)
 	return s[(len(s)-1)/2], s[max((len(s)*9+9)/10-1, 0)]
@@ -229,8 +236,9 @@ func pctRank(xs []float64) (p50, p90 float64) {
 
 // reportTrace prints the hits' traces side by side: each row the p50 (and
 // p90) over the hits of one measure.
-func reportTrace(name string, w, lt []hitTrace, lapse float64) {
+func reportTrace(name string, w, lt []hitTrace, wLapse time.Duration) {
 	fmt.Printf("\ntraced %s (per found get, up to the value's reply): p50 / p90 over %d warren and %d libtorrent hits\n", name, len(w), len(lt))
+	fmt.Printf("(an unanswered query counts in flight for its side's short timeout: warren %v, libtorrent %v)\n", wLapse, ltShortTimeout)
 	rows := []struct {
 		label string
 		f     func(hitTrace) float64
@@ -238,7 +246,7 @@ func reportTrace(name string, w, lt []hitTrace, lapse float64) {
 		{"ms to the value", func(h hitTrace) float64 { return h.toValue }},
 		{"queries sent", func(h hitTrace) float64 { return float64(h.queries) }},
 		{"of those unanswered", func(h hitTrace) float64 { return float64(h.timeouts) }},
-		{fmt.Sprintf("most in flight (unanswered: %gs)", lapse), func(h hitTrace) float64 { return float64(h.inflight) }},
+		{"most in flight", func(h hitTrace) float64 { return float64(h.inflight) }},
 		{"of the queries, to IPv6 nodes", func(h hitTrace) float64 { return float64(h.v6) }},
 		{"sent in the first 100 ms", func(h hitTrace) float64 { return float64(h.start) }},
 		{"median round trip, ms", func(h hitTrace) float64 { return h.rtt }},

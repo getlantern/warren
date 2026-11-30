@@ -84,6 +84,9 @@ type Config struct {
 	MaxRelayPairs int
 }
 
+// DefaultShortTimeout is ShortTimeout when it's zero.
+const DefaultShortTimeout = time.Second
+
 func (c *Config) setDefaults() {
 	def := func(v *int, d int) {
 		if *v == 0 {
@@ -108,7 +111,7 @@ func (c *Config) setDefaults() {
 	def(&c.MaxItems, 4096)
 	def(&c.EvictAfterFailures, 2)
 	dur(&c.QueryTimeout, 3*time.Second)
-	dur(&c.ShortTimeout, time.Second)
+	dur(&c.ShortTimeout, DefaultShortTimeout)
 	dur(&c.LookupTimeout, 30*time.Second)
 	dur(&c.ItemLifetime, 2*time.Hour)
 	dur(&c.RepublishInterval, 30*time.Minute)

@@ -142,6 +142,9 @@ func TestNearestRankP90(t *testing.T) {
 	if p50, p90 := pctRank(xs); p50 != 500 || p90 != 900 {
 		t.Fatalf("p50 %.0f, p90 %.0f of 100..1000; want 500 and 900", p50, p90)
 	}
+	if p50, p90 := pctRank(nil); p50 != 0 || p90 != 0 {
+		t.Fatal("pctRank of nothing isn't zero")
+	}
 }
 
 // TestTraceHitsFamilies: queries to IPv6 nodes are counted apart, as
