@@ -6,7 +6,8 @@
 //
 //	go run ./cmd/dhtbench -python /path/to/venv/bin/python -lookups 200
 //
-// Without -python only warren runs; -no-miss skips the miss phase, and
+// Without -python only warren runs. -no-miss skips the miss phase, and
+// -rehit adds a hit phase after it, on a table the walks have filled.
 // -inflight, -alpha, -short and -timeout tune the measured warren node.
 // Above -concurrency 4 the measured warren node's and the storer's lookup
 // cap is raised to concurrency+16, more headroom for the gets (internal
@@ -66,6 +67,7 @@ func main() {
 	concurrency := flag.Int("concurrency", 4, "gets in flight at once")
 	warmup := flag.Duration("warmup", 60*time.Second, "routing-table warm-up before the gets")
 	noMiss := flag.Bool("no-miss", false, "skip the miss phase")
+	rehit := flag.Bool("rehit", false, "after the misses, a second hit phase on items of its own: hits on a table the walks have filled")
 	flag.IntVar(&tune.MaxInflight, "inflight", 0, "warren: most queries in flight per lookup (0: default)")
 	flag.IntVar(&tune.Alpha, "alpha", 0, "warren: active queries per lookup (0: default)")
 	flag.DurationVar(&tune.ShortTimeout, "short", 0, "warren: ceiling of the adaptive short timeout, and when a slow query stops holding the lookup open (0: default)")
@@ -73,6 +75,9 @@ func main() {
 	flag.Parse()
 	if *concurrency < 1 || *lookups < 1 {
 		log.Fatal("-concurrency and -lookups must be at least 1")
+	}
+	if *rehit && *noMiss {
+		log.Fatal("-rehit measures a table the misses have filled: not with -no-miss")
 	}
 	if tune.MaxInflight < 0 || tune.Alpha < 0 || tune.ShortTimeout < 0 || tune.QueryTimeout < 0 {
 		log.Fatal("-inflight, -alpha, -short and -timeout can't be negative (0 means the default)")
@@ -119,12 +124,31 @@ func main() {
 		targets []krpc.NodeID
 		w, lt   []lookup
 		busy    int64 // retries after ErrBusy, one per 50 ms wait per get
+		table   int   // warren's routing table after the phase
+		before  int   // and before it, for rehit, which follows the misses after its items are stored
+		gap     time.Duration
 	}
 	phases := []*phase{{name: "hit", targets: hits}, {name: "miss", targets: misses}}
 	if *noMiss {
 		phases = phases[:1]
 	}
+	if *rehit {
+		phases = append(phases, &phase{name: "rehit"}) // stored just before it, so its items are as fresh as the hits'
+	}
 	for _, ph := range phases {
+		if ph.name == "rehit" {
+			// Set up as the hit phase is: a storer warmed as long as the
+			// first stores the items and is closed before the gets, so its
+			// items are as fresh as the hits' were. It runs after the misses,
+			// so nothing but the measured nodes runs during them; the gap,
+			// and the table it leaves, are reported.
+			missed := time.Now()
+			s := startWarren(seeds, ip, dht.Config{MaxLookups: measured.MaxLookups})
+			s.warm(*warmup / 2)
+			ph.targets = s.store(*lookups, *concurrency)
+			_ = s.n.Close()
+			ph.before, ph.gap = w.size(), time.Since(missed).Round(time.Second)
+		}
 		var wg sync.WaitGroup
 		if lt != nil {
 			wg.Go(func() { ph.lt = lt.batch(ph.name, ph.targets) })
@@ -132,6 +156,7 @@ func main() {
 		busyRetries.Store(0)
 		ph.w = w.gets(ph.targets, *concurrency)
 		ph.busy = busyRetries.Load()
+		ph.table = w.size()
 		wg.Wait()
 	}
 	if lt != nil {
@@ -148,9 +173,12 @@ func main() {
 	}
 	total := func(l lookup) (float64, bool) { return l.ms, true }
 	for _, ph := range phases {
-		fmt.Printf("\nimmutable get, %s: %d targets, %d in flight\n", ph.name, len(ph.targets), *concurrency)
+		fmt.Printf("\nimmutable get, %s: %d targets, %d in flight (warren's table after: %d nodes)\n", ph.name, len(ph.targets), *concurrency, ph.table)
+		if ph.name == "rehit" {
+			fmt.Printf("  began %v after the misses (its items stored meanwhile), warren's table then %d nodes\n", ph.gap, ph.before)
+		}
 		tot := total
-		if ph.name == "hit" {
+		if strings.HasSuffix(ph.name, "hit") {
 			// Time to the value: a hit that came back empty is reported as
 			// not found below, not as a latency.
 			tot = func(l lookup) (float64, bool) { return l.ms, l.found }
@@ -253,13 +281,16 @@ func startWarren(seeds []netip.AddrPort, ip netip.Addr, cfg dht.Config) *warren 
 	return &warren{n}
 }
 
+// size is how many contacts warren's routing table holds.
+func (w *warren) size() int {
+	var s int
+	_ = w.n.Inspect(context.Background(), func(d *dht.Node) { s = len(d.Contacts(1 << 16)) })
+	return s
+}
+
 func (w *warren) warm(warmup time.Duration) []tableSample {
 	start := time.Now()
-	size := func() int {
-		var s int
-		_ = w.n.Inspect(context.Background(), func(d *dht.Node) { s = len(d.Contacts(1 << 16)) })
-		return s
-	}
+	size := w.size
 	var table []tableSample
 	sample := func() {
 		table = append(table, tableSample{int(time.Since(start).Round(time.Second).Seconds()), size()})

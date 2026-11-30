@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -152,6 +153,35 @@ func TestPrefixDiversity(t *testing.T) {
 	tb.heard(id, netip.AddrPortFrom(netip.AddrFrom4([4]byte{9, 9, 9, 1}), 7000), t0)
 	if tb.get(id) != nil {
 		t.Fatal("second identity admitted on the same IP")
+	}
+}
+
+// spread is the nth address in its own /24, so prefix limits don't bind.
+func spread(n int) netip.AddrPort {
+	return netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, byte(n >> 8), byte(n), 1}), 6881)
+}
+
+// TestClosestMatchesSort: closest's running selection returns what
+// sorting the whole table by distance would, for any n.
+func TestClosestMatchesSort(t *testing.T) {
+	r := rng(47)
+	tb := newTable(outsiderID(r), 8, false, func(krpc.NodeID, netip.Addr) bool { return true })
+	for i := range 400 {
+		tb.heard(tb.randomIDInBucket(i%24, r), spread(i), t0)
+	}
+	var all []krpc.NodeInfo
+	tb.each(func(e *entry) { all = append(all, krpc.NodeInfo{ID: e.id, Addr: e.addr}) })
+	for range 20 {
+		target := outsiderID(r)
+		sorted := slices.Clone(all)
+		slices.SortFunc(sorted, func(a, b krpc.NodeInfo) int { return compareID(distance(a.ID, target), distance(b.ID, target)) })
+		for _, n := range []int{0, 1, 8, 32, len(all) - 1, len(all), len(all) + 5} {
+			got := tb.closest(target, n)
+			want := sorted[:min(n, len(sorted))]
+			if !slices.Equal(got, want) {
+				t.Fatalf("closest(%d) differs from a full sort", n)
+			}
+		}
 	}
 }
 
