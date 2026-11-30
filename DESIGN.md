@@ -837,9 +837,48 @@ fails with `ErrBusy` only if the table stays full for 8 seconds.
 
 Against libtorrent in one run (a slower network than the baseline's), the hit
 p90 went from 5.0 to 2.0 times libtorrent's and the p99 from 4.1 to 1.5 times;
-the median stays about twice libtorrent's, the routing-table work still to do.
+the median stays about twice libtorrent's. A larger routing table didn't
+close it (*Larger far buckets*, below): it's in how a lookup runs.
 A miss costs more: about 48 queries, from 29, as it widens and walks past dead
 nodes.
+
+**Larger far buckets (tried, not kept).** libtorrent's extended routing
+table holds K<<4 down to K<<1 contacts (128, 64, 32, 16 at K = 8) in its four
+farthest buckets, which cover 15/16 of the ID space, so a lookup's first hop
+starts closer to its target. Built on warren's Mainline table and measured
+live, side by side with a flat table and libtorrent 2.1.3 (150 lookups a
+phase; `cmd/dhtbench -rehit` adds a hit phase after the misses, on a table
+the walks have filled):
+
+| | far buckets | flat | libtorrent |
+|---|---|---|---|
+| table at 60 s | 139 nodes | 120 nodes | 54 nodes |
+| table after the hits | 370 nodes | 107 nodes | |
+| hit, p50 / p90 | 745 / 1,406 ms | 852 / 1,635 ms | 434 / 739 ms |
+| rehit, p50 / p90 | 775 / 1,418 ms | 799 / 1,492 ms | 357 / 668 ms |
+| queries a hit | 12.0 | 13.4 | |
+
+(In that run the rehit items were stored with the hits', so they were a
+few minutes older when looked up; `-rehit` now stores them just before.)
+A hit took about 1.4 fewer queries (10 %), its latency gains within
+run-to-run noise. Not kept: the larger table made maintenance a trade-off.
+At two pings a tick the far buckets' 240 entries, scanned first, left near
+entries checked late (and four times slower to sweep after a suspected
+partition); a budget scaled with the table sent more pings to long-silent
+entries, feeding the partition detector failing samples. On a community
+overlay, a large far bucket held churned routers long enough to drop the
+shutdown simulation's isolation-mode reads after reopening below 98 %. On
+phones, 208 more contacts is also more maintenance traffic and NAT state.
+libtorrent is about twice as fast with a table under half the size at the
+same point (54 nodes at 60 s, against warren's 120 to 139), and the far
+buckets' table, 3.5 times as large after the hits, bought warren only 10 %
+fewer queries, so the median gap isn't routing-table size: it's in how a
+lookup runs.
+
+What came of it: `table.closest` keeps the best n as it scans rather than
+sorting the table (`BenchmarkTableClosest`: 2.7 µs, from 10.6 µs; answering
+a `find_node`, 5.9 µs and 28 allocations, from 15.2 µs and 35, on the same
+machine), and `cmd/dhtbench -rehit` and the table size after each phase.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1219,10 +1258,15 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       Members fetch only what they're asked to.
 
 **B. DHT speed** (*Performance against libtorrent*): the hit median is
-still about twice libtorrent's, which is routing-table work, not tuning:
-larger far buckets, preferring low-RTT nodes, and evicting only after two
-failures. Measured with `cmd/dhtbench` against libtorrent, one change at a
-time. Independent of A, so it fills the time while step A3's reviews run.
+still about twice libtorrent's. Larger far buckets were tried (*Larger far
+buckets*): about 10 % fewer queries a hit, not worth their maintenance
+cost, and libtorrent is twice as fast with a table under half the size, so
+the gap is in how a lookup runs, not the routing table's size. Next,
+compare what each sends per hit (queries, in flight, when each is sent)
+before choosing a change. Preferring low-RTT nodes and evicting only after
+two failures wait on that. Measured with `cmd/dhtbench` against libtorrent,
+one change at a time. Independent of A, so it fills the time while step
+A3's reviews run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to

@@ -246,20 +246,46 @@ func (t *table) contains(addr netip.AddrPort) bool {
 	return e != nil && e.addr == addr
 }
 
+// closest returns the n entries nearest target, nearest first. For n
+// less than the table (lookups and answers ask for K to 4K) it keeps the
+// best n seen in order as it scans, rather than sorting the whole table;
+// for all of it, it sorts.
 func (t *table) closest(target krpc.NodeID, n int) []krpc.NodeInfo {
 	type item struct {
 		d krpc.NodeID
 		e *entry
 	}
-	var all []item
-	for i := range t.buckets {
-		for _, e := range t.buckets[i].nodes {
-			all = append(all, item{distance(e.id, target), e})
+	if n <= 0 {
+		return []krpc.NodeInfo{}
+	}
+	cmp := func(a, b item) int { return compareID(a.d, b.d) }
+	best := make([]item, 0, min(n, t.len()))
+	if n >= t.len() {
+		for i := range t.buckets {
+			for _, e := range t.buckets[i].nodes {
+				best = append(best, item{distance(e.id, target), e})
+			}
+		}
+		slices.SortFunc(best, cmp)
+	} else {
+		for i := range t.buckets {
+			for _, e := range t.buckets[i].nodes {
+				it := item{distance(e.id, target), e}
+				if len(best) == n && cmp(it, best[n-1]) >= 0 {
+					continue
+				}
+				j, _ := slices.BinarySearchFunc(best, it, cmp)
+				if len(best) < n {
+					best = append(best, item{})
+				}
+				copy(best[j+1:], best[j:len(best)-1])
+				best[j] = it
+			}
 		}
 	}
-	slices.SortFunc(all, func(a, b item) int { return compareID(a.d, b.d) })
-	out := make([]krpc.NodeInfo, 0, min(n, len(all)))
-	for _, it := range all[:min(n, len(all))] {
+	best = best[:min(n, len(best))]
+	out := make([]krpc.NodeInfo, 0, len(best))
+	for _, it := range best {
 		out = append(out, krpc.NodeInfo{ID: it.e.id, Addr: it.e.addr})
 	}
 	return out
