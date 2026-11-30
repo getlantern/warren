@@ -5,7 +5,8 @@ Usage: python -I lt_bench.py WARMUP_SECONDS CONCURRENCY ROUTERS [trace]
 ROUTERS is a comma-separated list of host:port bootstrap routers, the same
 ones the warren node uses. With "trace" (libtorrent 2.1 or later), each
 batch also prints, after its lookups, the get queries it sent and the
-responses to them, as
+responses to get queries (a response may come in a later batch than its
+query), as
 {"t": "pkt", "out": bool, "peer": "host:port", "buf": hex, "at": s}, at is
 the packet's own alert time in seconds (only differences mean anything).
 
@@ -61,7 +62,8 @@ def plain_peer(peer):
     return peer
 
 
-gets = set()  # (transaction, peer) of get queries unanswered, across batches
+gets = {}  # (transaction, peer) -> send time of get queries unanswered, across batches
+GET_LIFE = 60  # seconds a get query is matched for: a lookup's timeout here
 
 
 def traced_record(message, buf, at):
@@ -79,11 +81,11 @@ def traced_record(message, buf, at):
     if out:
         if d.get(b'q') != b'get':
             return None
-        gets.add(key)
+        gets[key] = at
     elif d.get(b'y') not in (b'r', b'e') or key not in gets:
         return None
-    else:
-        gets.discard(key)
+    elif at - gets.pop(key) > GET_LIFE:
+        return None  # to a get too old: a reused transaction, not its answer
     return {'t': 'pkt', 'out': out, 'peer': peer, 'buf': buf.hex(), 'at': at}
 
 
@@ -144,8 +146,10 @@ def batch(label, targets):
                         found = False
                     emit({'t': 'lookup', 'label': label, 'ms': ms, 'found': found})
         if trace:
-            # Only copied here (an alert is gone at the next pop): decoding
-            # waits for the batch's end, so it can't hold up a lookup's time.
+            # Only copied here (an alert is gone at the next pop; message()
+            # is the binding's only way to its direction and peer): decoding
+            # waits for the batch's end. A short live run's packet-timed time
+            # to the value matched this loop's timing to the millisecond.
             for a in alerts:
                 if isinstance(a, lt.dht_pkt_alert):
                     raw.append((a.message(), bytes(a.pkt_buf), a.timestamp().timestamp()))
@@ -157,6 +161,11 @@ def batch(label, targets):
         r = traced_record(m, buf, at)
         if r is not None:
             emit(r)
+    if raw:
+        last = raw[-1][2]
+        for key, sent in list(gets.items()):
+            if last - sent > GET_LIFE:
+                del gets[key]
     emit({'t': 'batch', 'label': label})
 
 

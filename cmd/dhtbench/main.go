@@ -454,9 +454,10 @@ func startLibtorrent(python, script string, warmup time.Duration, concurrency in
 	if trace {
 		// Checked before warren warms up, not after: the script refuses a
 		// binding older than 2.1, whose alert times are whole seconds.
-		probe := exec.Command(python, "-I", "-c", "import libtorrent as lt, sys; sys.exit(tuple(int(x) for x in lt.__version__.split('.')[:2]) < (2, 1))")
+		probe := exec.Command(python, "-I", "-c", "import libtorrent as lt, sys; v = lt.__version__; sys.exit(0 if tuple(int(x) for x in v.split('.')[:2]) >= (2, 1) else 'libtorrent ' + v)")
+		probe.Stderr = os.Stderr // an import error, or the version found
 		if err := probe.Run(); err != nil {
-			log.Fatalf("-trace needs libtorrent 2.1 or later (%v)", err)
+			log.Fatalf("-trace needs libtorrent 2.1 or later in %s (%v)", python, err)
 		}
 		args = append(args, "trace")
 	}

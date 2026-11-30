@@ -915,10 +915,11 @@ func TestTap(t *testing.T) {
 		t.Fatalf("get: %v %q", err, got)
 	}
 	mu.Lock()
-	if gets == 0 || values == 0 {
-		t.Fatalf("tap saw %d get queries and %d value replies", gets, values)
+	g, vs := gets, values
+	mu.Unlock() // before failing: the tap still runs, and takes mu
+	if g == 0 || vs == 0 {
+		t.Fatalf("tap saw %d get queries and %d value replies", g, vs)
 	}
-	mu.Unlock()
 	nodes[5].SetTap(nil)
 	// A flush already running took the tap before it was removed: once the
 	// loop has run something after it, none is.
