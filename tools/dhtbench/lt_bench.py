@@ -3,8 +3,9 @@
 Usage: python -I lt_bench.py WARMUP_SECONDS CONCURRENCY ROUTERS [trace]
 
 ROUTERS is a comma-separated list of host:port bootstrap routers, the same
-ones the warren node uses. With "trace", each batch also prints the get
-queries it sends and the responses it receives, as
+ones the warren node uses. With "trace" (libtorrent 2.1 or later), each
+batch also prints, after its lookups, the get queries it sent and the
+responses to them, as
 {"t": "pkt", "out": bool, "peer": "host:port", "buf": hex, "at": s}, at is
 the packet's own alert time in seconds (only differences mean anything).
 
@@ -34,6 +35,9 @@ if concurrency < 1:
 
 routers = sys.argv[3]
 trace = len(sys.argv) > 4 and sys.argv[4] == 'trace'
+if trace and tuple(int(x) for x in lt.__version__.split('.')[:2]) < (2, 1):
+    # Older bindings convert alert times through time_t: whole seconds.
+    sys.exit('trace needs libtorrent 2.1 or later, for sub-second alert times')
 
 s = lt.session({
     'listen_interfaces': '0.0.0.0:0',
@@ -47,24 +51,30 @@ s = lt.session({
 tracing = False  # packet alerts are turned on at the first batch, not in warm-up
 
 
-def emit_packet(a):
-    """Prints a traced packet: a get query sent, or any response received
-    (the reader matches responses to queries by transaction and peer)."""
+def traced_packet(a, gets):
+    """Returns a traced packet's record: a get query sent, or the response
+    to one (matched by transaction and peer, as the reader does), else None.
+    gets holds the get queries still unanswered."""
     m = a.message()  # "==> [peer] {...}" sent, "<== [peer] {...}" received
     out = m.startswith('==>')
     peer = m[5:m.index('] ', 5)]
     try:
         d = lt.bdecode(a.pkt_buf)
     except Exception:
-        return
+        return None
     if not isinstance(d, dict):
-        return
-    if out and d.get(b'q') != b'get':
-        return
-    if not out and d.get(b'y') not in (b'r', b'e'):
-        return
-    emit({'t': 'pkt', 'out': out, 'peer': peer, 'buf': bytes(a.pkt_buf).hex(),
-          'at': a.timestamp().timestamp()})
+        return None
+    key = (d.get(b't'), peer)
+    if out:
+        if d.get(b'q') != b'get':
+            return None
+        gets.add(key)
+    elif d.get(b'y') not in (b'r', b'e') or key not in gets:
+        return None
+    else:
+        gets.discard(key)
+    return {'t': 'pkt', 'out': out, 'peer': peer, 'buf': bytes(a.pkt_buf).hex(),
+            'at': a.timestamp().timestamp()}
 
 
 def table_size():
@@ -99,6 +109,7 @@ def batch(label, targets):
                           'alert_queue_size': 1 << 20})
         tracing = True
     pending = {}  # target hex -> start time
+    traced, gets = [], set()  # packet records, written after the lookups
     queue = list(targets)
     while queue or pending:
         while queue and len(pending) < concurrency:
@@ -107,10 +118,9 @@ def batch(label, targets):
             pending[t] = time.monotonic()  # timed from the call, as warren's are
             s.dht_get_immutable_item(target)
         s.wait_for_alert(200)
-        for a in s.pop_alerts():
-            if trace and isinstance(a, lt.dht_pkt_alert):
-                emit_packet(a)
-                continue
+        alerts = s.pop_alerts()
+        # Lookups first, so tracing's work doesn't delay their timing.
+        for a in alerts:
             if isinstance(a, lt.dht_immutable_item_alert):
                 t = str(a.target)
                 if t in pending:
@@ -123,10 +133,18 @@ def batch(label, targets):
                         # 2.0's binding raises reading a missing item.
                         found = False
                     emit({'t': 'lookup', 'label': label, 'ms': ms, 'found': found})
+        if trace:
+            for a in alerts:
+                if isinstance(a, lt.dht_pkt_alert):
+                    r = traced_packet(a, gets)
+                    if r is not None:
+                        traced.append(r)
         for t, began in list(pending.items()):
             if time.monotonic() - began > 60:
                 emit({'t': 'lookup', 'label': label, 'ms': -1, 'found': False})
                 del pending[t]
+    for r in traced:
+        emit(r)
     emit({'t': 'batch', 'label': label})
 
 

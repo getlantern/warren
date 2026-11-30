@@ -101,8 +101,7 @@ func main() {
 	w := startWarren(seeds, ip, measured)
 	var tr *tracer
 	if *trace {
-		tr = newTracer()
-		w.n.SetTap(tr.tap)
+		tr = newTracer() // tapping only the hit phases, as libtorrent's trace covers its batches
 	}
 	var lt *libtorrent
 	if *python != "" {
@@ -161,7 +160,11 @@ func main() {
 			wg.Go(func() { ph.lt = lt.batch(ph.name, ph.targets) })
 		}
 		busyRetries.Store(0)
+		if tr != nil && strings.HasSuffix(ph.name, "hit") {
+			w.n.SetTap(tr.tap)
+		}
 		ph.w = w.gets(ph.targets, *concurrency)
+		w.n.SetTap(nil)
 		ph.busy = busyRetries.Load()
 		ph.table = w.size()
 		wg.Wait()
