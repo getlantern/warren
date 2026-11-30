@@ -229,8 +229,9 @@ func main() {
 		if lt != nil {
 			lp = lt.pkts
 		}
-		// An unanswered query is counted in flight for each side's own short
-		// timeout: how long its lookup waits on it actively.
+		// Each side's own timeouts: an unanswered query counts in flight for
+		// its short timeout, and a reply after its query timeout isn't an
+		// answer.
 		wLapse, wLife := dht.DefaultShortTimeout, dht.DefaultQueryTimeout
 		if tune.ShortTimeout > 0 {
 			wLapse = tune.ShortTimeout
@@ -241,7 +242,7 @@ func main() {
 		for _, ph := range phases {
 			if strings.HasSuffix(ph.name, "hit") {
 				reportTrace(ph.name, traceHits(wp, ph.targets, wLapse.Seconds(), wLife.Seconds()),
-					traceHits(lp, ph.targets, ltShortTimeout.Seconds(), ltQueryTimeout.Seconds()), wLapse)
+					traceHits(lp, ph.targets, ltShortTimeout.Seconds(), ltQueryTimeout.Seconds()), wLapse, wLife)
 			}
 		}
 	}

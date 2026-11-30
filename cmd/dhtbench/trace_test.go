@@ -245,5 +245,16 @@ func TestTraceHitsLife(t *testing.T) {
 	hs := traceHits([]packet{q("a", p1, 0), q("b", p2, 4), r("a", p1, 5, ""), r("b", p2, 6, "1:x")}, []krpc.NodeID{target}, 1, 3)
 	if len(hs) != 1 || hs[0].timeouts != 1 || hs[0].queries != 2 {
 		t.Fatalf("traced %+v, want 2 queries, a's late reply not its answer", hs)
+	} // A value only after the timeout: no hit at all.
+	if hs := traceHits([]packet{q("a", p1, 0), r("a", p1, 5, "1:x")}, []krpc.NodeID{target}, 1, 3); len(hs) != 0 {
+		t.Fatalf("a value after the query timeout made a hit: %+v", hs)
+	}
+	// At exactly the timeout, still an answer.
+	if hs := traceHits([]packet{q("a", p1, 0), r("a", p1, 3, "1:x")}, []krpc.NodeID{target}, 1, 3); len(hs) != 1 {
+		t.Fatalf("a value at the query timeout made no hit: %+v", hs)
+	}
+	// An unanswered query is in flight no longer than the query timeout.
+	if hs := traceHits([]packet{q("a", p1, 0), q("b", p2, 0.6), r("b", p2, 0.7, "1:x")}, []krpc.NodeID{target}, 1, 0.5); len(hs) != 1 || hs[0].inflight != 1 {
+		t.Fatalf("traced %+v, want one hit with 1 in flight (a given up on at 0.5)", hs)
 	}
 }

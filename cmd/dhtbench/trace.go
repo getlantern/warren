@@ -70,6 +70,7 @@ type hitTrace struct {
 // within life seconds of it (its query timeout: later, the side has given
 // up on it, and a reused transaction ID could be another query's).
 func traceHits(pkts []packet, targets []krpc.NodeID, lapse, life float64) []hitTrace {
+	lapse = min(lapse, life) // given up on, it's in flight no longer
 	want := map[krpc.NodeID]bool{}
 	for _, t := range targets {
 		want[t] = true
@@ -230,7 +231,7 @@ func median(xs []float64) float64 {
 // giving up on it, after which a reply isn't its answer.
 const (
 	ltShortTimeout = time.Second
-	ltQueryTimeout = 15 * time.Second
+	ltQueryTimeout = 15 * time.Second // also GET_LIFE in tools/dhtbench/lt_bench.py, which drops later replies
 )
 
 // pctRank is the p50 and nearest-rank p90 of xs, zero for none.
@@ -245,9 +246,10 @@ func pctRank(xs []float64) (p50, p90 float64) {
 
 // reportTrace prints the hits' traces side by side: each row the p50 (and
 // p90) over the hits of one measure.
-func reportTrace(name string, w, lt []hitTrace, wLapse time.Duration) {
+func reportTrace(name string, w, lt []hitTrace, wLapse, wLife time.Duration) {
 	fmt.Printf("\ntraced %s (per found get, up to the value's reply): p50 / p90 over %d warren and %d libtorrent hits\n", name, len(w), len(lt))
-	fmt.Printf("(an unanswered query counts in flight for its side's short timeout: warren %v, libtorrent %v)\n", wLapse, ltShortTimeout)
+	fmt.Printf("(an unanswered query counts in flight for its side's short timeout, warren %v and libtorrent %v;\n", min(wLapse, wLife), ltShortTimeout)
+	fmt.Printf(" a reply after its side's query timeout, warren %v and libtorrent %v, counts as unanswered)\n", wLife, ltQueryTimeout)
 	rows := []struct {
 		label string
 		f     func(hitTrace) float64

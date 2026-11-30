@@ -63,7 +63,7 @@ def plain_peer(peer):
 
 
 gets = {}  # (transaction, peer) -> send time of get queries unanswered, across batches
-GET_LIFE = 15  # seconds a get query is matched for: libtorrent's query timeout (rpc_manager)
+GET_LIFE = 15  # seconds a get query is matched for: libtorrent's query timeout (rpc_manager); ltQueryTimeout in cmd/dhtbench/trace.go
 
 
 def traced_record(message, buf, at):
