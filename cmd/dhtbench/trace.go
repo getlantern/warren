@@ -32,8 +32,8 @@ type tracer struct {
 
 func newTracer() *tracer { return &tracer{start: time.Now()} }
 
-// tap keeps what traceHits reads, as lt_bench.py does: get queries sent
-// and responses received. It runs on the node's goroutine, so it filters
+// tap keeps what traceHits reads: get queries sent and responses
+// received (lt_bench.py keeps only responses to gets). It runs on the node's goroutine, so it filters
 // on bytes rather than decoding (traceHits decodes what it keeps).
 func (t *tracer) tap(out bool, peer netip.AddrPort, data []byte, at time.Time) {
 	if out && !bytes.Contains(data, []byte("1:q3:get")) ||
@@ -65,9 +65,11 @@ type hitTrace struct {
 
 // traceHits reconstructs, from one implementation's packets, each get
 // for a target in targets that found its value. An unanswered query counts
-// in flight for lapse seconds: warren's short timeout, after which the
-// lookup no longer waits on it actively.
-func traceHits(pkts []packet, targets []krpc.NodeID, lapse float64) []hitTrace {
+// in flight for lapse seconds (that side's short timeout, after which its
+// lookup no longer waits on it actively), and a reply answers a query only
+// within life seconds of it (its query timeout: later, the side has given
+// up on it, and a reused transaction ID could be another query's).
+func traceHits(pkts []packet, targets []krpc.NodeID, lapse, life float64) []hitTrace {
 	want := map[krpc.NodeID]bool{}
 	for _, t := range targets {
 		want[t] = true
@@ -112,6 +114,9 @@ func traceHits(pkts []packet, targets []krpc.NodeID, lapse float64) []hitTrace {
 		}
 		if q := open[k]; q != nil && (m.Y == krpc.Response || m.Y == krpc.Err) {
 			delete(open, k)
+			if p.at-q.sent > life {
+				continue // given up on by then: not its answer
+			}
 			q.answered = p.at
 			if m.Y == krpc.Err {
 				q.failed = true
@@ -220,9 +225,13 @@ func median(xs []float64) float64 {
 	return s[(len(s)-1)/2]
 }
 
-// ltShortTimeout is libtorrent's: how long its lookups wait on a query
-// before widening past it (rpc_manager's short timeout, fixed).
-const ltShortTimeout = time.Second
+// ltShortTimeout and ltQueryTimeout are libtorrent's (rpc_manager's, fixed):
+// how long its lookups wait on a query before widening past it, and before
+// giving up on it, after which a reply isn't its answer.
+const (
+	ltShortTimeout = time.Second
+	ltQueryTimeout = 15 * time.Second
+)
 
 // pctRank is the p50 and nearest-rank p90 of xs, zero for none.
 func pctRank(xs []float64) (p50, p90 float64) {

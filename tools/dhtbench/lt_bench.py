@@ -63,7 +63,7 @@ def plain_peer(peer):
 
 
 gets = {}  # (transaction, peer) -> send time of get queries unanswered, across batches
-GET_LIFE = 60  # seconds a get query is matched for: a lookup's timeout here
+GET_LIFE = 15  # seconds a get query is matched for: libtorrent's query timeout (rpc_manager)
 
 
 def traced_record(message, buf, at):
@@ -148,8 +148,7 @@ def batch(label, targets):
         if trace:
             # Only copied here (an alert is gone at the next pop; message()
             # is the binding's only way to its direction and peer): decoding
-            # waits for the batch's end. A short live run's packet-timed time
-            # to the value matched this loop's timing to the millisecond.
+            # waits for the batch's end.
             for a in alerts:
                 if isinstance(a, lt.dht_pkt_alert):
                     raw.append((a.message(), bytes(a.pkt_buf), a.timestamp().timestamp()))

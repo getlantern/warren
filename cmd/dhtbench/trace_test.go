@@ -47,7 +47,7 @@ func TestTraceHits(t *testing.T) {
 		query("x", other, 6, 0.00),      // another get, never found
 		reply("x", far, 6, 0.10, false),
 	}
-	hs := traceHits(pkts, []krpc.NodeID{target, other}, 1)
+	hs := traceHits(pkts, []krpc.NodeID{target, other}, 1, 60)
 	if len(hs) != 1 {
 		t.Fatalf("%d hits traced, want the one found", len(hs))
 	}
@@ -110,7 +110,7 @@ func TestTraceHitsLapseErrorsOrder(t *testing.T) {
 		reply("h", far, 6, 1.7, false),
 		reply("e", near, 5, 2.0, true),
 	}
-	hs := traceHits(pkts, []krpc.NodeID{target}, 1)
+	hs := traceHits(pkts, []krpc.NodeID{target}, 1, 60)
 	if len(hs) != 1 {
 		t.Fatalf("%d hits traced", len(hs))
 	}
@@ -159,7 +159,7 @@ func TestTraceHitsFamilies(t *testing.T) {
 		return packet{true, p, krpc.AppendMarshal(nil, &m), at}
 	}
 	m := krpc.Msg{T: []byte("a"), Y: krpc.Response, R: krpc.Return{ID: target, V: []byte("1:x")}}
-	hs := traceHits([]packet{q("a", v4, 0), q("b", v6, 0.01), q("c", v6, 0.02), {false, v4, krpc.AppendMarshal(nil, &m), 0.1}}, []krpc.NodeID{target}, 1)
+	hs := traceHits([]packet{q("a", v4, 0), q("b", v6, 0.01), q("c", v6, 0.02), {false, v4, krpc.AppendMarshal(nil, &m), 0.1}}, []krpc.NodeID{target}, 1, 60)
 	if len(hs) != 1 || hs[0].queries != 3 || hs[0].v6 != 2 {
 		t.Fatalf("traced %+v, want 3 queries, 2 to IPv6", hs)
 	}
@@ -178,7 +178,7 @@ func TestTraceHitsLapse(t *testing.T) {
 		return packet{true, peer(i), krpc.AppendMarshal(nil, &m), at}
 	}
 	m := krpc.Msg{T: []byte("c"), Y: krpc.Response, R: krpc.Return{ID: target, V: []byte("1:x")}}
-	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 1.2), q("c", 3, 1.3), {false, peer(3), krpc.AppendMarshal(nil, &m), 1.4}}, []krpc.NodeID{target}, 1)
+	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 1.2), q("c", 3, 1.3), {false, peer(3), krpc.AppendMarshal(nil, &m), 1.4}}, []krpc.NodeID{target}, 1, 60)
 	if len(hs) != 1 || hs[0].inflight != 2 {
 		t.Fatalf("traced %+v, want one hit with 2 in flight", hs)
 	}
@@ -200,7 +200,7 @@ func TestTraceHitsWrongValue(t *testing.T) {
 		m := krpc.Msg{T: []byte(tid), Y: krpc.Response, R: krpc.Return{ID: target, V: []byte(v)}}
 		return packet{false, peer(i), krpc.AppendMarshal(nil, &m), at}
 	}
-	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 0.05), r("a", 1, 0.1, "1:y"), r("b", 2, 0.4, "1:x")}, []krpc.NodeID{target}, 1)
+	hs := traceHits([]packet{q("a", 1, 0), q("b", 2, 0.05), r("a", 1, 0.1, "1:y"), r("b", 2, 0.4, "1:x")}, []krpc.NodeID{target}, 1, 60)
 	if len(hs) != 1 || hs[0].toValue < 399 || hs[0].toValue > 401 {
 		t.Fatalf("traced %+v, want the hit ending at the right value, 400 ms", hs)
 	}
@@ -221,5 +221,29 @@ func TestTracerKeeps(t *testing.T) {
 	tr.tap(false, p, enc(krpc.Msg{T: []byte("d"), Y: krpc.Query, Q: "ping", A: krpc.Args{ID: id}}), now)
 	if got := len(tr.packets()); got != 3 {
 		t.Fatalf("kept %d packets, want the get, the response and the error", got)
+	}
+}
+
+// TestTraceHitsLife: a reply after the query's timeout isn't its answer
+// (the side has given up on it; a reused transaction could be another's).
+func TestTraceHitsLife(t *testing.T) {
+	var me krpc.NodeID
+	target := krpc.NodeID(sha1.Sum([]byte("1:x")))
+	p1, p2 := netip.MustParseAddrPort("10.0.6.1:6881"), netip.MustParseAddrPort("10.0.6.2:6881")
+	q := func(tid string, p netip.AddrPort, at float64) packet {
+		m := krpc.Msg{T: []byte(tid), Y: krpc.Query, Q: "get", A: krpc.Args{ID: me, Target: &target}}
+		return packet{true, p, krpc.AppendMarshal(nil, &m), at}
+	}
+	r := func(tid string, p netip.AddrPort, at float64, v string) packet {
+		m := krpc.Msg{T: []byte(tid), Y: krpc.Response, R: krpc.Return{ID: target}}
+		if v != "" {
+			m.R.V = []byte(v)
+		}
+		return packet{false, p, krpc.AppendMarshal(nil, &m), at}
+	}
+	// a's reply comes 5 s on, past a 3 s query timeout: unanswered.
+	hs := traceHits([]packet{q("a", p1, 0), q("b", p2, 4), r("a", p1, 5, ""), r("b", p2, 6, "1:x")}, []krpc.NodeID{target}, 1, 3)
+	if len(hs) != 1 || hs[0].timeouts != 1 || hs[0].queries != 2 {
+		t.Fatalf("traced %+v, want 2 queries, a's late reply not its answer", hs)
 	}
 }

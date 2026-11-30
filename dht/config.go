@@ -84,8 +84,12 @@ type Config struct {
 	MaxRelayPairs int
 }
 
-// DefaultShortTimeout is ShortTimeout when it's zero.
-const DefaultShortTimeout = time.Second
+// DefaultShortTimeout and DefaultQueryTimeout are ShortTimeout and
+// QueryTimeout when they're zero.
+const (
+	DefaultShortTimeout = time.Second
+	DefaultQueryTimeout = 3 * time.Second
+)
 
 func (c *Config) setDefaults() {
 	def := func(v *int, d int) {
@@ -110,7 +114,7 @@ func (c *Config) setDefaults() {
 	c.MaxTransactions = min(c.MaxTransactions, 1<<15) // set or not
 	def(&c.MaxItems, 4096)
 	def(&c.EvictAfterFailures, 2)
-	dur(&c.QueryTimeout, 3*time.Second)
+	dur(&c.QueryTimeout, DefaultQueryTimeout)
 	dur(&c.ShortTimeout, DefaultShortTimeout)
 	dur(&c.LookupTimeout, 30*time.Second)
 	dur(&c.ItemLifetime, 2*time.Hour)
