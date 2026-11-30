@@ -259,11 +259,12 @@ func (n *Node) mirrorClaim(b content.Blob) (func(), bool) {
 	}, true
 }
 
-// whole reports whether the store holds every piece of b: a partial one
-// is fetched on from what's held.
+// whole reports whether the store holds every piece of b intact, as far
+// as is known: a partial one is fetched on from what's held, and one with
+// a piece known bad is fetched again, which replaces it.
 func (n *Node) whole(b content.Blob) bool {
 	held, ok := n.cfg.Store.Info(b.ID)
-	if !ok || held != b {
+	if !ok || held != b || n.hub.Damaged(b.ID) {
 		return false
 	}
 	pieces, err := content.Pieces(b.Size, b.PieceSize)

@@ -1328,3 +1328,25 @@ func TestMirrorRotate(t *testing.T) {
 		t.Fatalf("not benched after mirrorRotate: %v", n.fetcher.turns)
 	}
 }
+
+// TestMirrorRefetchesDamaged: a blob held whole by count, but with a piece
+// known bad, isn't whole to a mirror: it's fetched again.
+func TestMirrorRefetchesDamaged(t *testing.T) {
+	store := content.NewMemStore()
+	n := &Node{cfg: Config{Store: store}}
+	n.hub = transfer.New(transfer.Config{Store: store})
+	b := content.Blob{ID: content.ID{4}, Size: 10, PieceSize: content.MinPieceSize}
+	if err := store.Put(b, 0, make([]byte, content.PieceLen(b.Size, b.PieceSize, 0)), []content.Hash{{9}}); err != nil {
+		t.Fatal(err)
+	}
+	if !n.whole(b) {
+		t.Fatal("a blob held whole, not known bad, isn't whole")
+	}
+	// A fetch's resume checks the stored proof, and finds the piece bad.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = n.hub.Fetch(ctx, b)
+	if n.whole(b) {
+		t.Fatal("a blob with a piece known bad counts as whole")
+	}
+}

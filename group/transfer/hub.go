@@ -1292,6 +1292,15 @@ func (h *Hub) badCopy(b content.Blob, i uint32) bool {
 	return h.cfg.Store.Has(b.ID, i) && !h.intact(b, i)
 }
 
+// Damaged reports whether any held piece of blob id is known bad (its
+// stored proof failed when served or resumed): held whole by count, it
+// still needs fetching, which replaces those pieces.
+func (h *Hub) Damaged(id content.ID) bool {
+	h.badMu.Lock()
+	defer h.badMu.Unlock()
+	return len(h.bad[id]) > 0
+}
+
 // isBad reports whether piece i of id is known bad.
 func (h *Hub) isBad(id content.ID, i uint32) bool {
 	h.badMu.Lock()

@@ -1194,7 +1194,8 @@ line, B runs alongside it, C waits on device time, D is maintenance.
    4. mirrors (built): a node whose member has the `mirror` role (it holds
       `G` but no epoch keys) keeps its content streams open while it is
       one, and fetches, one at a time, the blobs the members' inventories
-      list (`transfer.Hub.Known`) that it doesn't hold whole and that fit
+      list (`transfer.Hub.Known`) that it doesn't hold whole (a blob with
+      a piece known bad, `transfer.Hub.Damaged`, isn't) and that fit
       `Config.Budget` as stored, verified against each blob's ID; it serves
       them as any member does. Each pick is from the inventories as they
       are then: listing peers take turns, the smallest of each one's
