@@ -884,27 +884,30 @@ machine), and `cmd/dhtbench -rehit` and the table size after each phase.
 get queries and the responses to them (warren's from a tap on its driver,
 `driver.Node.SetTap`; libtorrent's from its DHT packet alerts) and parses
 both the same way, rebuilding what each found get sent up to the value's
-reply. Measured live (150 hits a phase, libtorrent 2.1.3), p50:
+reply. Both count a send when it's attempted, as libtorrent's packet log
+does; an unanswered query counts in flight for its side's short timeout
+(1 s for both by default). Measured live (150 hits a phase, libtorrent
+2.1.3; both on IPv4 only, as the bench binds them), p50 / p90:
 
 | | warren | libtorrent |
 |---|---|---|
-| ms to the value | 985 | 471 |
-| queries sent | 14 | 31 |
-| of those unanswered | 5 | 13 |
-| most in flight | 6 | 17 |
-| sent in the first 100 ms | 3 | 11 to 15 |
-| median round trip | 180 ms | 151 ms |
-| first responders' common prefix with the target | 3 bits | 6 to 7 bits |
+| ms to the value | 922 / 1,764 | 513 / 781 |
+| queries sent | 13 / 19 | 29 / 41 |
+| of those unanswered | 4 / 8 | 13 / 18 |
+| most in flight | 5 / 7 | 17 / 21 |
+| sent in the first 100 ms | 3 / 5 | 10 / 16 |
+| median round trip | 180 / 233 ms | 173 / 199 ms |
+| first responders' common prefix with the target | 3 / 7 bits | 6 / 8 bits |
 
-The rehit phase, after the misses, has the same shape (888 against 372 ms;
-13 against 29 queries). libtorrent is faster by sending more at once: it
-opens 11 to 15 queries in the first 100 ms where warren opens its `Alpha`
-of 3, keeps about three times as many in flight, and pays for it in twice
-the queries and more than twice the unanswered ones. Round trips are close,
-and its first responders are nearer the target, consistent with sampling
-many more nodes at the start rather than a better table. warren's lookups
-rarely reach their in-flight cap (16): what holds them back is how few they
-start and how slowly they widen.
+The rehit phase, after the misses, has the same shape (925 against 364 ms;
+4 against 16 queries in the first 100 ms). libtorrent is faster by sending
+more at once: it opens 10 to 16 queries in the first 100 ms where warren
+opens its `Alpha` of 3, keeps about three times as many in flight, and pays
+for it in twice the queries and three times the unanswered ones. Round
+trips are close, and its first responders are nearer the target,
+consistent with sampling many more nodes at the start rather than a better
+table. warren's lookups rarely reach their in-flight cap (16): what holds
+them back is how few they start and how slowly they widen.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1286,7 +1289,7 @@ line, B runs alongside it, C waits on device time, D is maintenance.
 **B. DHT speed** (*Performance against libtorrent*): the hit median is
 still about twice libtorrent's. Larger far buckets were tried (*Larger far
 buckets*) and not kept, and lookup traces (*Lookup traces*) show where the
-gap is: libtorrent opens 11 to 15 queries in a lookup's first 100 ms to
+gap is: libtorrent opens 10 to 16 queries in a lookup's first 100 ms to
 warren's 3, and keeps about three times as many in flight. Next, raise
 warren's starting parallelism (`Alpha`, and how fast a lookup widens),
 measured with `-trace` against libtorrent, weighing each step's latency
