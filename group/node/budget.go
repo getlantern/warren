@@ -26,6 +26,57 @@ type usage struct {
 	// member published may be missing the blob just sealed.
 	publishing int
 	published  uint64
+	// evicted is when blobs were last evicted, for a mirror not to fetch
+	// them back while that would only evict others, until fetched whole
+	// again; kept for at most maxEvicted.
+	evicted map[content.ID]time.Time
+}
+
+const (
+	// maxFailed bounds a mirror's failed fetches.
+	maxFailed = 4096
+	// maxEvicted bounds usage.evicted: as many blobs as the hub keeps of a
+	// peer's inventory (its per-session cap, 1<<16).
+	maxEvicted = 1 << 16
+)
+
+// remember records k at now in m, which holds at most bound (if it's
+// positive): past that, those older than expire (if it's set) go, and
+// then, if it's still at the bound, the oldest down to bound less a 16th,
+// so a full map is sorted once in that many calls, not on each. What was
+// recorded last is kept longest.
+func remember[K comparable](m map[K]time.Time, k K, now time.Time, expire time.Duration, bound int) {
+	if _, ok := m[k]; !ok && bound > 0 && len(m) >= bound {
+		if expire > 0 {
+			for j, at := range m {
+				if now.Sub(at) >= expire {
+					delete(m, j)
+				}
+			}
+		}
+		if keep := bound - max(bound/16, 1); len(m) >= bound {
+			type entry struct {
+				k  K
+				at time.Time
+			}
+			all := make([]entry, 0, len(m))
+			for j, at := range m {
+				all = append(all, entry{j, at})
+			}
+			slices.SortFunc(all, func(a, b entry) int { return a.at.Compare(b.at) })
+			for _, e := range all[:len(all)-keep] {
+				delete(m, e.k)
+			}
+		}
+	}
+	m[k] = now
+}
+
+// fetchedWhole records blob id held whole again: no longer evicted.
+func (n *Node) fetchedWhole(id content.ID) {
+	n.usage.mu.Lock()
+	delete(n.usage.evicted, id)
+	n.usage.mu.Unlock()
 }
 
 // publish marks a PublishBlob running until the returned func is called.
@@ -194,6 +245,10 @@ func (n *Node) evict(ctx context.Context) error {
 		}
 		if err == nil {
 			delete(u.last, h.b.ID)
+			if u.evicted == nil {
+				u.evicted = map[content.ID]time.Time{}
+			}
+			remember(u.evicted, h.b.ID, time.Now(), 0, maxEvicted) // no expiry: an evicted blob waits for room
 		}
 		u.mu.Unlock()
 		if err != nil {

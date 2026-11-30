@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -811,5 +812,541 @@ func TestEvictWaitsOutUnknownOwn(t *testing.T) {
 	}
 	if n := len(b.cfg.Store.Blobs()); n != 2 {
 		t.Fatalf("eviction with this member's own blobs untellable left %d of 2 blobs", n)
+	}
+}
+
+// mirrorGroup is newGroup with a mirror, me(6), added.
+func mirrorGroup(t *testing.T) (*group, *keys.Identity) {
+	t.Helper()
+	x := newGroup(t)
+	m := me(6)
+	if _, err := (&roster.Writer{R: x.r, Me: x.owner}).Add(m.Public(), "mirror", roster.Mirror, keys.PublicKey{}); err != nil {
+		t.Fatal(err)
+	}
+	return x, m
+}
+
+// TestMirror: a mirror fetches what members hold without being asked, and
+// serves it once its publisher has gone.
+func TestMirror(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) { c.mirrorEvery = 200 * time.Millisecond })
+	d, id := publishData(t, a, 2*content.DefaultPieceSize)
+	eventually(t, "the mirror never fetched the member's blob", func() bool {
+		b, ok := m.cfg.Store.Info(id)
+		n, _ := content.Pieces(b.Size, b.PieceSize)
+		return ok && len(m.cfg.Store.Pieces(id)) == int(n)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ann := ownAnnouncement(t, ctx, a, id)
+	if err := a.Leave(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	if err := b.Fetch(ctx, ann); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := content.Read(b.cfg.Store, ann, &got); err != nil || !bytes.Equal(got.Bytes(), d) {
+		t.Fatalf("the blob fetched from the mirror reads back wrong: %v", err)
+	}
+}
+
+// TestMirrorBudget: a mirror with room for one blob of two keeps one and
+// doesn't fetch back what it evicted.
+func TestMirrorBudget(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	stored := int64(content.PieceLen(content.DefaultPieceSize, content.DefaultPieceSize, 0))
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
+		c.mirrorEvery = 200 * time.Millisecond
+		c.Budget = stored
+	})
+	_, id1 := publishData(t, a, content.DefaultPieceSize)
+	_, id2 := publishData(t, a, content.DefaultPieceSize)
+	_, big := publishData(t, a, 2*content.DefaultPieceSize) // past the budget: never fetched
+	held := func(id content.ID) bool { _, ok := m.cfg.Store.Info(id); return ok }
+	eventually(t, "the mirror never evicted one of two blobs", func() bool {
+		m.usage.mu.Lock()
+		defer m.usage.mu.Unlock()
+		return len(m.usage.evicted) > 0
+	})
+	time.Sleep(time.Second)      // the eviction pass settles
+	progress := m.hub.Progress() // pieces stored: a fetch back would add some, whatever state it leaves
+	time.Sleep(2 * time.Second)  // rounds enough to fetch the evicted one back, if it would
+	if got := m.hub.Progress(); got != progress {
+		t.Fatalf("the mirror stored %d pieces after settling: it fetched an evicted blob back", got-progress)
+	}
+	m.usage.mu.Lock()
+	evictions := len(m.usage.evicted)
+	m.usage.mu.Unlock()
+	if evictions != 1 || held(id1) == held(id2) {
+		t.Fatalf("the mirror churned: %d evictions, holds first %v, second %v", evictions, held(id1), held(id2))
+	}
+	if held(big) {
+		t.Fatal("the mirror fetched a blob larger than its budget")
+	}
+}
+
+// TestMembersDontMirror: a member fetches nothing it isn't asked to.
+func TestMembersDontMirror(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.mirrorEvery = 100 * time.Millisecond })
+	_, id := publishData(t, a, content.DefaultPieceSize)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := b.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+	if _, ok := b.cfg.Store.Info(id); ok {
+		t.Fatal("a member fetched a blob unasked")
+	}
+}
+
+// listing is a hub whose inventory lists blobs of the given sizes, a piece
+// of each held (with no proof, as if sealed there), linked to h as p.
+func listing(t *testing.T, ctx context.Context, h *transfer.Hub, me, p keys.PublicKey, sizes ...uint64) []content.Blob {
+	t.Helper()
+	store := content.NewMemStore()
+	var out []content.Blob
+	for _, size := range sizes {
+		b := content.Blob{Size: size, PieceSize: content.MinPieceSize}
+		if _, err := rand.Read(b.ID[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(b, 0, []byte{1}, nil); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, b)
+	}
+	ph := transfer.New(transfer.Config{Store: store})
+	ca, cb := net.Pipe()
+	go func() { _ = ph.Serve(ctx, me, ca) }()
+	go func() { _ = h.Serve(ctx, p, cb) }()
+	return out
+}
+
+// TestMirrorNext: a mirror's peers take turns, the smallest of each one's
+// first; blobs held whole, failed lately, too big for the budget as
+// stored, or evicted while what's free of it can't hold them, are left; a
+// partial one isn't.
+func TestMirrorNext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := content.NewMemStore()
+	n := &Node{cfg: Config{Store: store, Me: me(6)}}
+	n.hub = transfer.New(transfer.Config{Store: store})
+	p1, p2 := me(20).Public(), me(21).Public()
+	if bytes.Compare(p1[:], p2[:]) > 0 {
+		p1, p2 = p2, p1
+	}
+	const ps = content.MinPieceSize
+	small := listing(t, ctx, n.hub, n.cfg.Me.Public(), p1, 10, 20, 3*ps-1)
+	big := listing(t, ctx, n.hub, n.cfg.Me.Public(), p2, 3*ps)
+	eventually(t, "the inventories never arrived", func() bool { return len(n.hub.Known()) == 4 })
+	st := &mirroring{failed: map[content.Blob]time.Time{}}
+	now := time.Now()
+	pick := func() content.Blob {
+		t.Helper()
+		b, ok := n.mirrorNext(st, now)
+		if !ok {
+			t.Fatal("nothing picked")
+		}
+		return b
+	}
+	if b := pick(); b != small[0] {
+		t.Fatalf("first pick %v, want the first peer's smallest", b)
+	}
+	if b := pick(); b != big[0] {
+		t.Fatalf("second pick %v, want the second peer's turn", b)
+	}
+	// The first two are held whole, the third evicted, the big one failed.
+	if err := store.Put(small[0], 0, make([]byte, 10), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(small[1], 0, make([]byte, 20), nil); err != nil {
+		t.Fatal(err)
+	}
+	n.usage.evicted = map[content.ID]time.Time{}
+	remember(n.usage.evicted, small[2].ID, now, 0, maxEvicted)
+	remember(st.failed, big[0], now, mirrorSkip, maxFailed)
+	// Room for either as stored, but not, beside what's held, the evicted one.
+	n.cfg.Budget = 3*ps + 100
+	if b, ok := n.mirrorNext(st, now); ok {
+		t.Fatalf("picked %v: every one is held, evicted or failed", b)
+	}
+	delete(st.failed, big[0])
+	if err := store.Put(big[0], 0, make([]byte, ps), nil); err != nil {
+		t.Fatal(err)
+	}
+	if b := pick(); b != big[0] {
+		t.Fatalf("pick %v, want the partly held one", b)
+	}
+	// Budget exactly the big one's plaintext: as stored it doesn't fit.
+	n.cfg.Budget = int64(big[0].Size)
+	if b, ok := n.mirrorNext(st, now); ok {
+		t.Fatalf("picked %v past the budget as stored", b)
+	}
+	// With room for it, the evicted one is fetched again; partly fetched
+	// back, only what's missing needs room.
+	remember(st.failed, big[0], now, mirrorSkip, maxFailed)
+	stored2, _ := content.StoredLen(small[2].Size, small[2].PieceSize)
+	n.cfg.Budget = n.storedBytes() + int64(stored2) + 10
+	if b := pick(); b != small[2] {
+		t.Fatalf("with room, picked %v, want the evicted one", b)
+	}
+	if err := store.Put(small[2], 0, make([]byte, ps), nil); err != nil {
+		t.Fatal(err)
+	}
+	if b := pick(); b != small[2] {
+		t.Fatalf("partly fetched back, picked %v, want it resumed", b)
+	}
+}
+
+// TestMirrorFetchStalls: a mirror's fetch of a blob no one serves gives up
+// once nothing new is stored for the stall time.
+func TestMirrorFetchStalls(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) { c.mirrorStall = 500 * time.Millisecond })
+	// Partly held (sealed here, as far as the store says), the rest
+	// served by no one.
+	b := content.Blob{ID: content.ID{1}, Size: 2 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	if err := m.cfg.Store.Put(b, 0, make([]byte, content.MinPieceSize), nil); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.mirrorFetch(b) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a fetch no one served succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a fetch no one served didn't stall out")
+	}
+	m.usage.mu.Lock()
+	_, used := m.usage.last[b.ID]
+	m.usage.mu.Unlock()
+	if used {
+		t.Fatal("a fetch that stored nothing counted as a use: a dead partial would never age out")
+	}
+}
+
+// TestIsMirror: a mirror is one only as of a refresh that folded.
+func TestIsMirror(t *testing.T) {
+	n := &Node{cfg: Config{Me: me(6)}}
+	for _, c := range []struct {
+		v    *rolesView
+		want bool
+	}{
+		{&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Mirror}}, true},
+		{&rolesView{roles: map[keys.PublicKey]roster.Role{me(6).Public(): roster.Member}}, false},
+		{&rolesView{err: errors.New("refresh failed")}, false},
+	} {
+		n.roles.Store(c.v)
+		if got := n.isMirror(); got != c.want {
+			t.Fatalf("isMirror with %+v: %v", c.v, got)
+		}
+	}
+}
+
+// TestFetchedBackForgetsEviction: a blob fetched whole again is no longer
+// counted evicted.
+func TestFetchedBackForgetsEviction(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	_, id := publishData(t, a, content.DefaultPieceSize)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ann := announced(t, ctx, b, x.m1.Public(), id)
+	b.usage.mu.Lock()
+	b.usage.evicted = map[content.ID]time.Time{id: time.Now()}
+	b.usage.mu.Unlock()
+	if err := b.Fetch(ctx, ann); err != nil {
+		t.Fatal(err)
+	}
+	b.usage.mu.Lock()
+	_, still := b.usage.evicted[id]
+	b.usage.mu.Unlock()
+	if still {
+		t.Fatal("a blob fetched whole again still counts as evicted")
+	}
+	// The same when it's fetched whole by a reader.
+	_, id2 := publishData(t, a, content.DefaultPieceSize)
+	ann2 := announced(t, ctx, b, x.m1.Public(), id2)
+	b.usage.mu.Lock()
+	b.usage.evicted[id2] = time.Now()
+	b.usage.mu.Unlock()
+	r, err := b.Open(ctx, ann2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+	<-r.fetched
+	_ = r.Close()
+	b.usage.mu.Lock()
+	_, still = b.usage.evicted[id2]
+	b.usage.mu.Unlock()
+	if still {
+		t.Fatal("a blob a reader fetched whole still counts as evicted")
+	}
+}
+
+// TestRemember: past its bound, what's expired goes, and if that made no
+// room, the oldest down to the bound less a 16th, exactly, ties or not;
+// what was recorded last stays.
+func TestRemember(t *testing.T) {
+	now := time.Now()
+	keep := maxFailed - maxFailed/16
+	fill := func(same bool) map[int]time.Time {
+		m := map[int]time.Time{}
+		for k := range maxFailed {
+			if same {
+				m[k] = now
+			} else {
+				m[k] = now.Add(time.Duration(k) * time.Millisecond)
+			}
+		}
+		return m
+	}
+	m := fill(false)
+	remember(m, -1, now.Add(time.Hour), 0, maxFailed)
+	cut := maxFailed - keep
+	_, lastGone := m[cut-1]
+	_, nextKept := m[cut]
+	_, added := m[-1]
+	if lastGone || !nextKept || !added || len(m) != keep+1 {
+		t.Fatalf("past the bound: oldest gone %v, next kept %v, added %v, len %d", !lastGone, nextKept, added, len(m))
+	}
+	m = fill(true)
+	remember(m, -1, now.Add(time.Hour), 0, maxFailed)
+	if len(m) != keep+1 {
+		t.Fatalf("with every time the same, %d kept, want %d", len(m), keep+1)
+	}
+	// Expired ones make room: nothing recent goes.
+	m = fill(false)
+	m[2], m[3] = now.Add(-mirrorSkip), now.Add(-mirrorSkip)
+	remember(m, -2, now.Add(time.Second), mirrorSkip, maxFailed)
+	_, kept0 := m[0]
+	_, kept2 := m[2]
+	if !kept0 || kept2 || len(m) != maxFailed-1 {
+		t.Fatalf("expired gone %v, recent kept %v, len %d", !kept2, kept0, len(m))
+	}
+	// Below the bound, nothing goes.
+	remember(m, -3, now.Add(time.Second), mirrorSkip, maxFailed)
+	if len(m) != maxFailed {
+		t.Fatalf("below the bound, len %d, want %d", len(m), maxFailed)
+	}
+	// No bound, no pruning (and no panic).
+	z := map[int]time.Time{}
+	remember(z, 1, now, 0, 0)
+	if len(z) != 1 {
+		t.Fatalf("unbounded: len %d", len(z))
+	}
+}
+
+// TestMirrorTurnEnds: a fetch still progressing when its turn ends is left
+// for a later turn, not counted a failure, at the turn set (not stretched
+// by the stall); the stall waits a piece's time at the minimum rate, not
+// just the base stall.
+func TestMirrorTurnEnds(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	a := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.Rate = 128 << 10 }) // a piece every 2s
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
+		c.mirrorEvery = time.Hour // fetched by hand below
+		c.mirrorStall = time.Second
+		c.mirrorTurn = 5 * time.Second
+	})
+	_, id := publishData(t, a, 12*content.DefaultPieceSize)
+	var b content.Blob
+	eventually(t, "the mirror never learned of the blob", func() bool {
+		for k := range m.hub.Known() {
+			if k.ID == id {
+				b = k
+				return true
+			}
+		}
+		return false
+	})
+	start := time.Now()
+	err := m.mirrorFetch(b)
+	if !errors.Is(err, errTurn) {
+		t.Fatalf("a fetch progressing slowly ended with %v, want its turn's end", err)
+	}
+	if took := time.Since(start); took > 8*time.Second {
+		t.Fatalf("a 5s turn took %v: stretched by the stall", took)
+	}
+	if got := len(m.cfg.Store.Pieces(id)); got == 0 || got >= 12 {
+		t.Fatalf("the turn kept %d of 12 pieces", got)
+	}
+	m.usage.mu.Lock()
+	_, used := m.usage.last[id]
+	m.usage.mu.Unlock()
+	if !used {
+		t.Fatal("a partly fetched blob counts as never used: the first to be evicted")
+	}
+}
+
+// TestMirrorFetchEndsOnFailedRefresh: a refresh that fails mid-fetch ends
+// the fetch as no longer a mirror (not a failure to remember), since it
+// closed the streams too.
+func TestMirrorFetchEndsOnFailedRefresh(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
+		c.mirrorEvery = time.Hour
+		c.mirrorStall = time.Hour // only the role can end it
+	})
+	done := make(chan error, 1)
+	go func() {
+		done <- m.mirrorFetch(content.Blob{ID: content.ID{2}, Size: 10, PieceSize: content.MinPieceSize})
+	}()
+	eventually(t, "the fetch never started", func() bool {
+		m.fetcher.mu.Lock()
+		defer m.fetcher.mu.Unlock()
+		return m.fetcher.running > 0
+	})
+	failed := &rolesView{err: errors.New("refresh failed")}
+	deadline := time.After(10 * time.Second)
+	for {
+		m.roles.Store(failed) // again each time: a real refresh may restore the role meanwhile
+		select {
+		case err := <-done:
+			if !errors.Is(err, errNotMirror) {
+				t.Fatalf("a fetch through a failed refresh ended with %v", err)
+			}
+			return
+		case <-deadline:
+			t.Fatal("a fetch outlived a failed refresh")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// TestMirrorClaim: a mirror's claim on a blob refuses one evicted that
+// what's free of the budget can't hold, and pins one it can.
+func TestMirrorClaim(t *testing.T) {
+	store := content.NewMemStore()
+	const ps = content.MinPieceSize
+	held := content.Blob{ID: content.ID{1}, Size: ps, PieceSize: ps}
+	if err := store.Put(held, 0, make([]byte, ps), nil); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{cfg: Config{Store: store, Budget: 2*ps + 32}}
+	b := content.Blob{ID: content.ID{2}, Size: 2 * ps, PieceSize: ps}
+	n.usage.evicted = map[content.ID]time.Time{b.ID: time.Now()}
+	if _, ok := n.mirrorClaim(b); ok {
+		t.Fatal("claimed an evicted blob with no room for it")
+	}
+	n.cfg.Budget = 4*ps + 64
+	unclaim, ok := n.mirrorClaim(b)
+	if !ok {
+		t.Fatal("refused an evicted blob with room for it")
+	}
+	if n.usage.active[b.ID] != 1 {
+		t.Fatal("a claim didn't pin the blob")
+	}
+	unclaim()
+	if n.usage.active[b.ID] != 0 {
+		t.Fatal("an unclaim left the blob pinned")
+	}
+}
+
+// TestMirrorNextAfterTurn: a blob whose turn just ended isn't picked
+// straight again while another can be, even listed by every peer; with
+// nothing else, it is.
+func TestMirrorNextAfterTurn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := content.NewMemStore()
+	n := &Node{cfg: Config{Store: store, Me: me(6)}}
+	n.hub = transfer.New(transfer.Config{Store: store})
+	p1, p2 := me(20).Public(), me(21).Public()
+	if bytes.Compare(p1[:], p2[:]) > 0 {
+		p1, p2 = p2, p1
+	}
+	slow := listing(t, ctx, n.hub, n.cfg.Me.Public(), p1, 10)[0]
+	other := listing(t, ctx, n.hub, n.cfg.Me.Public(), p2, 1000)[0]
+	eventually(t, "the inventories never arrived", func() bool { return len(n.hub.Known()) == 2 })
+	st := &mirroring{failed: map[content.Blob]time.Time{}, last: p2, ended: slow}
+	if b, ok := n.mirrorNext(st, time.Now()); !ok || b != other {
+		t.Fatalf("after its turn ended, picked %v, want the other", b)
+	}
+	if err := store.Put(other, 0, make([]byte, 1000), nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := n.mirrorNext(st, time.Now()); !ok || b != slow {
+		t.Fatalf("with nothing else, picked %v %v, want the turn-ended one", b, ok)
+	}
+}
+
+// TestMirrorTurnWithoutPieces: a turn that ends with nothing stored is a
+// stall, so a blob no one serves is remembered as failed even when its
+// stall time outlasts the turn.
+func TestMirrorTurnWithoutPieces(t *testing.T) {
+	seed := network(t, 10)
+	x, mk := mirrorGroup(t)
+	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
+		c.mirrorEvery = time.Hour
+		c.mirrorStall = time.Hour
+		c.mirrorTurn = 500 * time.Millisecond
+	})
+	err := m.mirrorFetch(content.Blob{ID: content.ID{3}, Size: 10, PieceSize: content.MinPieceSize})
+	if !errors.Is(err, errStalled) {
+		t.Fatalf("a turn that stored nothing ended with %v, want a stall", err)
+	}
+}
+
+// TestMirrorRotate: every mirrorRotate a mirror sends the members it's
+// dialing to the back of the line, progress or not, so others get turns.
+func TestMirrorRotate(t *testing.T) {
+	n := &Node{}
+	a, b := me(30).Public(), me(31).Public()
+	n.fetcher.dialing = map[keys.PublicKey]*dialWorker{a: nil, b: nil}
+	st := &mirroring{}
+	now := time.Now()
+	n.mirrorRotate(st, now) // mirroring begins: the clock starts
+	n.mirrorRotate(st, now.Add(mirrorRotate-time.Second))
+	if len(n.fetcher.turns) != 0 {
+		t.Fatal("benched before mirrorRotate passed")
+	}
+	n.mirrorRotate(st, now.Add(mirrorRotate))
+	if n.fetcher.turns[a] == 0 || n.fetcher.turns[b] == 0 {
+		t.Fatalf("not benched after mirrorRotate: %v", n.fetcher.turns)
+	}
+}
+
+// TestMirrorRefetchesDamaged: a blob held whole by count, but with a piece
+// known bad, isn't whole to a mirror: it's fetched again.
+func TestMirrorRefetchesDamaged(t *testing.T) {
+	store := content.NewMemStore()
+	n := &Node{cfg: Config{Store: store}}
+	n.hub = transfer.New(transfer.Config{Store: store})
+	b := content.Blob{ID: content.ID{4}, Size: 10, PieceSize: content.MinPieceSize}
+	if err := store.Put(b, 0, make([]byte, content.PieceLen(b.Size, b.PieceSize, 0)), []content.Hash{{9}}); err != nil {
+		t.Fatal(err)
+	}
+	if !n.whole(b) {
+		t.Fatal("a blob held whole, not known bad, isn't whole")
+	}
+	// A fetch's resume checks the stored proof, and finds the piece bad.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = n.hub.Fetch(ctx, b)
+	if n.whole(b) {
+		t.Fatal("a blob with a piece known bad counts as whole")
 	}
 }

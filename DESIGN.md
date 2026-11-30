@@ -1127,7 +1127,9 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          for a piece a newer bitfield retracted is no disown
          (`swarm.Fetch.NotHave`), for two such bitfields a fetch, so
          turning serving off (or evicting, which withdraws a blob the same
-         way, `transfer.Hub.Withdraw`) strikes no one, and retracting can't
+         way, `transfer.Hub.Withdraw`, though to every member, so those
+         not fetching it drop it from what they know this side holds)
+         strikes no one, and retracting can't
          be cycled to dodge strikes. A peer whose requests time out but
          that delivered within the timeout is slow, not stalled: its
          requests go back to the rest, unstruck, so a rate cap below what
@@ -1189,7 +1191,32 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       corrective `rekey` itself on its next `Tick` (`Join` ticks, so
       straight away for one joining an exposed roster, though a failure
       there doesn't fail the join). Content blobs join the queue in step 6;
-   4. mirrors, once content and swarming exist.
+   4. mirrors (built): a node whose member has the `mirror` role (it holds
+      `G` but no epoch keys) keeps its content streams open while it is
+      one, and fetches, one at a time, the blobs the members' inventories
+      list (`transfer.Hub.Known`) that it doesn't hold whole (a blob with
+      a piece known bad, `transfer.Hub.Damaged`, isn't) and that fit
+      `Config.Budget` as stored, verified against each blob's ID; it serves
+      them as any member does. Each pick is from the inventories as they
+      are then: listing peers take turns, the smallest of each one's
+      first. A turn's fetch ends after 2 minutes (resumed on a later
+      turn, and the blob not picked straight again if another can be), or
+      once it stores no new piece for 30 s (or a piece's time at 32 KiB/s,
+      if longer: 128 s for the largest, 4 MiB), when the description is
+      left for an hour, as it is after a turn that stored nothing; so a
+      peer listing blobs no one serves, or serving slowly, holds the
+      others' up by at most a turn.
+      A fetch that stops partway counts as a use, so the budget doesn't
+      evict it first. A blob it evicted is fetched back only once what's
+      free of the budget holds what's missing of it, so a budget smaller
+      than what the group holds doesn't churn. With nothing to
+      fetch it looks again every 5 s. Every 5 minutes it sends the
+      members its content streams are with to the back of the line, so in
+      a group larger than its picks (8) every member's inventory reaches
+      it, even while the picked ones keep it busy. It learns of a peer's
+      blobs only through the hub's session inventory, so no more than its
+      cap (65536) from any one peer.
+      Members fetch only what they're asked to.
 
 **B. DHT speed** (*Performance against libtorrent*): the hit median is
 still about twice libtorrent's, which is routing-table work, not tuning:

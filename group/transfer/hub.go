@@ -386,6 +386,7 @@ type session struct {
 	werr       error // the write that failed, if one did
 
 	inventory  map[content.ID]content.Blob // what the peer holds
+	capped     bool                        // its inventory reached maxInventory: it may hold blobs not listed
 	interested map[content.ID]bool         // blobs it asked us for (Have goes to it)
 	next       uint32                      // our next request ID
 	reqs       map[uint32]reqKey           // our requests outstanding to it
@@ -551,9 +552,17 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 		defer close(written)
 		s.write()
 	}()
-	for _, page := range inventoryPages(h.cfg.Store.Blobs()) {
-		s.send(kindInventory, page)
-	}
+	// Snapshot and queue under put, as a bitfield is: a Withdraw is either
+	// queued after these pages (so the peer drops the blob) or deletes it
+	// before the snapshot. Apart from reading, so a store call holding put
+	// (a piece being stored) doesn't hold the session's frames up too.
+	go func() {
+		h.put.Lock()
+		defer h.put.Unlock()
+		for _, page := range inventoryPages(h.cfg.Store.Blobs()) {
+			s.send(kindInventory, page)
+		}
+	}()
 	err := s.read()
 	_ = conn.Close()
 	close(s.gone)
@@ -642,6 +651,8 @@ func (s *session) handle(kind byte, body []byte) error {
 		for _, b := range inv { // pages add to what's known
 			if _, ok := s.inventory[b.ID]; ok || len(s.inventory) < maxInventory {
 				s.inventory[b.ID] = b
+			} else {
+				s.capped = true
 			}
 		}
 		for _, b := range inv {
@@ -682,14 +693,38 @@ func (s *session) handle(kind byte, body []byte) error {
 			return ErrFrame
 		}
 		h.mu.Lock()
+		listed, had := s.inventory[id]
+		if had && s.live() {
+			// An empty bitfield (a withdrawal, or serving off) takes the blob
+			// out of what the peer is known to hold, until an inventory lists
+			// it again.
+			if n, err := content.Pieces(listed.Size, listed.PieceSize); err == nil {
+				if bf, err := swarm.DecodeBitfield(rest, n); err == nil && bf.Count() == 0 {
+					if len(s.inventory) >= maxInventory {
+						s.capped = true // below the cap after this, but still holding unlisted blobs, perhaps
+					}
+					delete(s.inventory, id)
+				}
+			}
+		}
 		ft := h.fetch[id]
 		if ft == nil || !s.live() {
 			h.mu.Unlock()
 			return nil // no longer fetching it
 		}
+		if had && listed != ft.blob {
+			h.mu.Unlock()
+			return nil // about the peer's description, not the one fetched (sent to all on a withdrawal)
+		}
 		bf, err := swarm.DecodeBitfield(rest, ft.f.Have().Len())
 		if err != nil {
 			h.mu.Unlock()
+			if !had {
+				// Unlisted (asked past its inventory's cap, or a withdrawal
+				// sent to all): a wrong length is a description other than
+				// the one fetched, not a bad frame.
+				return nil
+			}
 			return ErrFrame
 		}
 		if ft.f.Unchanged(s.peer, bf) { // a repeat buys no whole-blob work under mu
@@ -943,6 +978,22 @@ func (h *Hub) haves(id content.ID, i uint32) []out {
 	return msgs
 }
 
+// Known is the blobs the peers' inventories list, by description (peers
+// may describe one ID differently, and only the true one fetches), each
+// with the peers listing it: what a blind mirror, which reads no
+// announcements, learns to fetch from.
+func (h *Hub) Known() map[content.Blob][]Peer {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := map[content.Blob][]Peer{}
+	for p, s := range h.peers {
+		for _, b := range s.inventory {
+			out[b] = append(out[b], p)
+		}
+	}
+	return out
+}
+
 // Advertise tells every peer the store now holds blob b (sealed here, say,
 // rather than fetched), so a peer's fetch of it can ask us. Sessions begun
 // later list it in their inventory anyway.
@@ -1118,9 +1169,10 @@ func (h *Hub) refuseOff(s *session, r serveReq) bool {
 }
 
 // Withdraw stops offering blob id and runs del, which deletes it from the
-// store: every peer interested in it is sent an empty bitfield first,
-// under put, so the refusals its requests get after are read as for
-// pieces retracted, not disowns.
+// store: every peer is sent an empty bitfield first, under put, so the
+// refusals an interested one's requests get after are read as for pieces
+// retracted, not disowns, and the rest drop it from what they know this
+// side holds (Known).
 func (h *Hub) Withdraw(id content.ID, del func() error) error {
 	h.put.Lock()
 	defer h.put.Unlock()
@@ -1130,14 +1182,15 @@ func (h *Hub) Withdraw(id content.ID, del func() error) error {
 		h.mu.Lock()
 		var msgs []out
 		for _, s := range h.peers {
-			if s.interested[id] {
-				msgs = append(msgs, out{s, kindBitfield, empty})
-			}
+			msgs = append(msgs, out{s, kindBitfield, empty})
 		}
 		h.send(msgs) // under mu: frames go in the order of the changes they carry
 		h.mu.Unlock()
 	}
 	err := del()
+	if b, held := h.blob(id); err != nil && held && !h.off.Load() {
+		h.announce(b) // still held: peers told it's gone learn it isn't (serving on again re-sends it otherwise)
+	}
 	wake := make(chan struct{})
 	close(*h.offWake.Swap(&wake)) // sends waiting on the rate look again: this blob's are refused
 	h.trees.drop(id)
@@ -1237,6 +1290,15 @@ func (h *Hub) intact(b content.Blob, i uint32) bool {
 // proof.
 func (h *Hub) badCopy(b content.Blob, i uint32) bool {
 	return h.cfg.Store.Has(b.ID, i) && !h.intact(b, i)
+}
+
+// Damaged reports whether any held piece of blob id is known bad (its
+// stored proof failed when served or resumed): held whole by count, it
+// still needs fetching, which replaces those pieces.
+func (h *Hub) Damaged(id content.ID) bool {
+	h.badMu.Lock()
+	defer h.badMu.Unlock()
+	return len(h.bad[id]) > 0
 }
 
 // isBad reports whether piece i of id is known bad.
@@ -1341,7 +1403,7 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 	for _, s := range h.peers {
 		// A peer whose inventory filled the cap may hold blobs we didn't
 		// keep: ask it anyway; it answers only if it holds this one.
-		if ib, ok := s.inventory[b.ID]; ok && ib == b || !ok && len(s.inventory) >= maxInventory {
+		if ib, ok := s.inventory[b.ID]; ok && ib == b || !ok && (s.capped || len(s.inventory) >= maxInventory) {
 			msgs = append(msgs, out{s, kindInterest, b.ID[:]})
 		}
 	}
