@@ -320,10 +320,11 @@ func reportIdle(w *warren, d time.Duration) {
 	w.n.SetTap(c.tap)
 	time.Sleep(d)
 	w.n.SetTap(nil)
+	table := w.size() // before taking c.mu: a tap call already under way waits for it on the node's loop, which Inspect needs
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	per := float64(time.Hour) / float64(d)
-	fmt.Printf("\nidle for %v, per hour (table %d nodes at the end):\n", d, w.size())
+	fmt.Printf("\nidle for %v, per hour (table %d nodes at the end):\n", d, table)
 	fmt.Printf("  sent     %8.0f datagrams %10.0f bytes\n", float64(c.outPkts)*per, float64(c.outBytes)*per)
 	fmt.Printf("  received %8.0f datagrams %10.0f bytes\n", float64(c.inPkts)*per, float64(c.inBytes)*per)
 	names := make([]string, 0, len(c.queries))
