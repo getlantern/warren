@@ -55,10 +55,10 @@ type Config struct {
 	K int
 	// Alpha is how many queries a lookup keeps active (not yet past the
 	// adaptive short timeout), in every lookup, internal ones included.
-	// Zero means 5: in live traces against libtorrent, 5 cut a hit's median
-	// by about 10 % and its p90 by about 13 % against 3, for about half
-	// again the queries, missing no more values in one run each; 8 and up
-	// lost values (DESIGN.md, *Lookup parallelism*).
+	// Zero means 8: in live traces against libtorrent (DESIGN.md, *Lookup
+	// parallelism*), a hit took about 1.5 times libtorrent's median at 8,
+	// against 1.7 at 5 and 1.1 to 1.2 at 12, for 28 queries against 20
+	// and 37. An idle node's own traffic didn't change with it.
 	Alpha        int
 	MaxInflight  int
 	QueryTimeout time.Duration
@@ -116,7 +116,7 @@ func (c *Config) setDefaults() {
 		}
 	}
 	def(&c.K, 8)
-	def(&c.Alpha, 5)
+	def(&c.Alpha, 8)
 	def(&c.MaxInflight, 16)
 	def(&c.MaxLookups, 16)
 	def(&c.MaxCandidates, 512)

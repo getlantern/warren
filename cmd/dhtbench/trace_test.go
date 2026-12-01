@@ -258,3 +258,23 @@ func TestTraceHitsLife(t *testing.T) {
 		t.Fatalf("traced %+v, want one hit with 1 in flight (a given up on at 0.5)", hs)
 	}
 }
+
+// TestIdleCount: the idle counter tallies datagrams and bytes each way and
+// queries sent by method.
+func TestIdleCount(t *testing.T) {
+	var id krpc.NodeID
+	enc := func(m krpc.Msg) []byte { return krpc.AppendMarshal(nil, &m) }
+	p := netip.MustParseAddrPort("10.0.7.1:6881")
+	c := &idleCount{queries: map[string]int{}}
+	fn, ping := enc(krpc.Msg{T: []byte("a"), Y: krpc.Query, Q: "find_node", A: krpc.Args{ID: id, Target: &id}}), enc(krpc.Msg{T: []byte("b"), Y: krpc.Query, Q: "ping", A: krpc.Args{ID: id}})
+	reply := enc(krpc.Msg{T: []byte("a"), Y: krpc.Response, R: krpc.Return{ID: id}})
+	c.tap(true, p, fn, time.Now())
+	c.tap(true, p, ping, time.Now())
+	c.tap(false, p, reply, time.Now())
+	if c.outPkts != 2 || c.inPkts != 1 || c.outBytes != len(fn)+len(ping) || c.inBytes != len(reply) {
+		t.Fatalf("counted %+v", c)
+	}
+	if c.queries["find_node"] != 1 || c.queries["ping"] != 1 {
+		t.Fatalf("queries %v", c.queries)
+	}
+}

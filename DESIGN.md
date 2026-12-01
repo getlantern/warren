@@ -967,6 +967,16 @@ measure), warren found every value at 5, 8 and 12:
 An earlier run at 12 had it at 1.06 times (536 against 506 ms): one run
 each is noisy, but the order holds.
 
+**Default `Alpha` (built).** `Alpha` defaults to 8, from 5: a hit about
+1.5 times libtorrent's median (against 1.7 at 5 and 1.1 to 1.2 at 12) for 28
+queries (against 20 and 37). It costs only on lookups the app makes: a
+read-only node left idle (`cmd/dhtbench -readonly -idle`, three side by side
+for 40 minutes) sent about the same at 5, 8 and 12, 9,600 to 12,000
+datagrams an hour (1.0 to 1.3 MB sent, about as much received), nearly all
+`get_peers` lookups, with 900 to 960 maintenance pings. That idle traffic is
+itself far more than bucket refreshes should cost, about 2.5 MB an hour on a
+phone doing nothing, and is the next thing to look at.
+
 ## Phase 0: measure first (`natprobe/`, built)
 
 `natprobe` uses **public Mainline nodes as reflectors**: BEP 42 responses carry the
@@ -1346,15 +1356,16 @@ line, B runs alongside it, C waits on device time, D is maintenance.
 
 **B. DHT speed** (*Performance against libtorrent*): larger far buckets
 were tried (*Larger far buckets*) and not kept; lookup traces (*Lookup
-traces*) showed libtorrent sends more at once; `Alpha` is now 5, and the
-candidate-list limit that lost values at higher `Alpha` is raised (*Lookup
-parallelism*), after which warren found every value at each `Alpha` tried
-(5, 8 and 12), and at 12 comes within 1.06 to 1.24 times libtorrent's
-median. Next: choose the default `Alpha` from 5, 8 and 12, weighing latency
-against queries per lookup (20 at 5, 28 at 8, 37 at 12), and measure what
-internal lookups cost a read-only phone. Preferring low-RTT nodes and
-evicting only after two failures come after. Independent of A, so it fills
-the time while step A3's reviews run.
+traces*) showed libtorrent sends more at once; `Alpha` was raised to 5, and
+the candidate-list limit that lost values at higher `Alpha` is raised
+(*Lookup parallelism*), after which warren found every value at each
+`Alpha` tried (5, 8 and 12), and at 12 comes within 1.06 to 1.24 times
+libtorrent's median. `Alpha` now defaults to 8 (*Default `Alpha`*). Next:
+an idle read-only node sends about 3 `get_peers` queries a second, far more
+than bucket refreshes should; trace what starts those lookups and cut what
+isn't needed. Preferring low-RTT nodes and evicting only after two failures
+come after. Independent of A, so it fills the time while step A3's reviews
+run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
