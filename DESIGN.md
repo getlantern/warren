@@ -555,10 +555,12 @@ native memory, and needs a device.
 
 The DHT is effectively free at rest. A lookup's candidate list holds up to
 `MaxCandidates` (512) entries, so 16 concurrent lookups at worst hold about
-8,000 candidates, roughly 1.5 MiB; the measurements above are of an idle node.
-The transfer cost is the receive buffer, about 3.8 MiB per end with caps
-versus about 12 MiB with the defaults, so **the caps are mandatory**. They
-still allow about 100 Mbps at 200 ms round-trip time.
+8,000 candidates, roughly 1.5 MiB, plus the addresses of failed candidates
+given up (kept so they aren't asked again, one per query that failed); the
+measurements above are of an idle node. The transfer cost is the receive
+buffer, about 3.8 MiB per end with caps versus about 12 MiB with the defaults,
+so **the caps are mandatory**. They still allow about 100 Mbps at 200 ms
+round-trip time.
 
 **Open files.** The open and birthday strategies want up to 64 extra sockets
 a punch, and with `MaxInbound` inbound punches over two families an

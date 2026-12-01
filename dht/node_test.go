@@ -267,9 +267,11 @@ func TestWideLookupTakesNearer(t *testing.T) {
 		id[0] ^= 0x80
 		id[1], id[2] = byte(i>>8), byte(i)
 		l.add(n, id, true, addr(i+1))
-		if c := l.byAddr(addr(i + 1)); c != nil {
-			c.state = responded
+		c := l.byAddr(addr(i + 1))
+		if c == nil {
+			t.Fatalf("candidate %d refused with %d held", i+1, len(l.cands))
 		}
+		c.state = responded
 	}
 	near := target
 	near[19] ^= 1
@@ -305,6 +307,14 @@ func TestFullListGivesUpFailed(t *testing.T) {
 	l.add(n, at(0x30), true, addr(2))
 	if l.byAddr(addr(2)) != nil {
 		t.Fatal("an evicted failed candidate came back")
+	}
+	// A failed candidate goes before an unqueried farthest, a nearer
+	// newcomer notwithstanding.
+	l.byAddr(addr(3)).state = failed
+	l.byAddr(addr(10)).state = unqueried
+	l.add(n, at(0x05), true, addr(12))
+	if l.byAddr(addr(3)) != nil || l.byAddr(addr(10)) == nil {
+		t.Fatal("an unqueried candidate went before a failed one")
 	}
 	l.byAddr(addr(10)).state = responded
 	l.add(n, at(0x20), true, addr(11))

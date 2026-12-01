@@ -119,26 +119,26 @@ func (l *lookup) add(n *Node, id krpc.NodeID, idKnown bool, addr netip.AddrPort)
 		}
 	}
 	if len(l.cands) >= n.cfg.MaxCandidates {
+		// A failed candidate is never asked again, nor in a frontier or a
+		// put's replicas: the farthest one's place goes to the newcomer
+		// first. It stays known (and counted toward its prefix), so it
+		// isn't added back. Where queries mostly fail, a censored network
+		// say, failed candidates would otherwise fill the list. Else an
+		// unqueried farthest gives way to a nearer newcomer.
+		i := len(l.cands) - 1
+		for i >= 0 && l.cands[i].state != failed {
+			i--
+		}
 		last := l.cands[len(l.cands)-1]
 		switch {
+		case i >= 0:
+			l.cands = slices.Delete(l.cands, i, i+1)
 		case last.state == unqueried && compareID(c.dist, last.dist) < 0:
 			l.cands = l.cands[:len(l.cands)-1]
 			delete(l.ips, l.t.key(last.addr))
 			l.pfx[prefixOf(last.addr.Addr())]--
 		default:
-			// A failed candidate is never asked again, nor in a frontier or
-			// a put's replicas: the farthest one's place goes to the
-			// newcomer. It stays known (and counted toward its prefix), so
-			// it isn't added back. Where queries mostly fail, a censored
-			// network say, failed candidates would otherwise fill the list.
-			i := len(l.cands) - 1
-			for i >= 0 && l.cands[i].state != failed {
-				i--
-			}
-			if i < 0 {
-				return
-			}
-			l.cands = slices.Delete(l.cands, i, i+1)
+			return
 		}
 	}
 	l.ips[k] = true
