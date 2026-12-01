@@ -952,4 +952,13 @@ func TestLookupSeedUnmapped(t *testing.T) {
 	if len(sends) != 1 || sends[0].To != v4 {
 		t.Fatalf("%d sends, want the seed queried at its unmapped address", len(sends))
 	}
+	var q krpc.Msg
+	if err := krpc.Unmarshal(sends[0].Data, &q); err != nil {
+		t.Fatal(err)
+	}
+	reply := krpc.Msg{T: q.T, Y: krpc.Response, R: krpc.Return{ID: outsiderID(r)}}
+	n.HandlePacket(t0, v4, krpc.AppendMarshal(nil, &reply))
+	if c := n.lookups[0].byAddr(v4); c == nil || c.state != responded {
+		t.Fatal("the seed's reply wasn't matched")
+	}
 }

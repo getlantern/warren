@@ -667,7 +667,7 @@ func (n *Node) handleReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
 // enters only once it answers. It leaves half the verification pings to
 // unknown queriers (handleQuery).
 func (n *Node) refreshReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
-	for _, ni := range referrals(from, m) {
+	for _, ni := range replyReferrals(from, m) {
 		a := ni.Addr
 		if n.verifying() >= 4 || n.pending(n.tableFor(ni.ID), a) {
 			continue
@@ -681,11 +681,11 @@ func (n *Node) refreshReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
 	}
 }
 
-// referrals are the nodes a reply from from names that this node's socket
+// replyReferrals are the nodes a reply from from names that this node's socket
 // can reach: unmapped (one listed IPv4-mapped is the IPv4 node it maps, and
 // its reply comes from the unmapped address), with a valid address and
 // port, and of from's family (each family runs its own node and socket).
-func referrals(from netip.AddrPort, m *krpc.Msg) []krpc.NodeInfo {
+func replyReferrals(from netip.AddrPort, m *krpc.Msg) []krpc.NodeInfo {
 	v4 := from.Addr().Unmap().Is4()
 	var out []krpc.NodeInfo
 	for _, ni := range slices.Concat(m.R.Nodes, m.R.Nodes6) {
@@ -717,7 +717,7 @@ func (n *Node) lookupReply(now time.Time, l *lookup, from netip.AddrPort, m *krp
 	c.state = responded
 	c.token = m.R.Token
 	l.responded(now, c, n.cfg.K)
-	for _, ni := range referrals(from, m) {
+	for _, ni := range replyReferrals(from, m) {
 		l.add(n, ni.ID, true, ni.Addr)
 	}
 	if l.kind == getItem && l.key != nil {
