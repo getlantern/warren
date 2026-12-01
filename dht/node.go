@@ -323,22 +323,28 @@ func (n *Node) Bootstrap(now time.Time, seeds []netip.AddrPort) (OpID, error) {
 	for i, s := range seeds {
 		infos[i].Addr = s
 	}
-	return n.selfLookup(now, infos)
+	return n.selfLookup(now, infos, false)
 }
 
 // Rejoin looks up our own ID starting from previously known contacts, such
 // as a saved Snapshot. They are candidates, not trusted routing entries:
-// each enters the table only after it answers.
+// each enters the table only after it answers. It stands in for the lookup
+// toward our own ID a partition asks for.
 func (n *Node) Rejoin(now time.Time, contacts []krpc.NodeInfo) (OpID, error) {
-	return n.selfLookup(now, contacts)
+	return n.selfLookup(now, contacts, true)
 }
 
 // selfLookup looks up our own ID from seeds, which counts as maintenance's
-// lookup toward it, as libtorrent's bootstrap does.
-func (n *Node) selfLookup(now time.Time, seeds []krpc.NodeInfo) (OpID, error) {
+// periodic lookup toward it, as libtorrent's bootstrap does, and with
+// recover as the one a partition asks for too. A Bootstrap doesn't: it may
+// be from an invite's hints, unrelated to the partition.
+func (n *Node) selfLookup(now time.Time, seeds []krpc.NodeInfo, recover bool) (OpID, error) {
 	op, err := n.start(now, n.primary, findNode, n.cfg.ID, record{}, seeds, false)
 	if err == nil {
 		n.primary.selfRefreshed = now
+		if recover {
+			n.primary.selfDue = false
+		}
 	}
 	return op, err
 }
@@ -1122,7 +1128,7 @@ func (n *Node) onPartition(now time.Time) {
 			continue
 		}
 		t.selfDue = true
-		for i := range t.buckets {
+		for i := range t.refreshDepth() - 1 {
 			t.buckets[i].forced = true
 		}
 	}
@@ -1153,8 +1159,9 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 	// ones, which libtorrent fills from inbound queries a read-only node
 	// doesn't get, so a bucket short of the last with fewer than k nodes free
 	// of failures gets a lookup each RefreshInterval, a tick each; after a
-	// partition, and while isolated, every bucket does.
-	if t.selfDue || (t.ltDepth() < 4 && now.Sub(t.selfRefreshed) >= n.cfg.RefreshInterval) {
+	// partition, and while isolated, every bucket does, and while isolated
+	// the lookup toward our own ID runs each interval however deep the table.
+	if t.selfDue || ((t.ltDepth() < 4 || n.iso.isolated) && now.Sub(t.selfRefreshed) >= n.cfg.RefreshInterval) {
 		if n.startInternal(now, t, findNode, t.nearSelf(n.cfg.Rand), record{}) != nil {
 			t.selfRefreshed, t.selfDue = now, false
 			return

@@ -724,6 +724,40 @@ func TestFillPass(t *testing.T) {
 	if i := n.main.fillDue(later, n.cfg.RefreshInterval, true); i != 0 {
 		t.Fatalf("bucket %d due while isolated, want 0", i)
 	}
+	// Only buckets the fill reaches were forced, so none is left forced.
+	for i := range n.main.buckets {
+		if n.main.buckets[i].forced {
+			t.Fatalf("bucket %d still forced after the partition's fills", i)
+		}
+	}
+	// While isolated, a deep table looks up toward our own ID each interval.
+	n.lookups = nil
+	n.iso.isolated = true
+	n.cfg.Domestic = func(netip.Addr) bool { return true } // candidates while isolated
+	n.main.selfRefreshed = part
+	if refreshSends(t, n, later); len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
+		t.Fatal("an isolated node with a deep table didn't look up toward our own ID")
+	}
+}
+
+func TestRejoinStandsInForPartitionLookup(t *testing.T) {
+	r := rng(171)
+	n := New(Config{ID: outsiderID(r), Rand: rng(172), Unrestricted: true})
+	n.main.heard(outsiderID(r), addr(1), t0)
+	seeds := []krpc.NodeInfo{{ID: outsiderID(r), Addr: addr(500)}}
+	n.onPartition(t0)
+	if _, err := n.Bootstrap(t0, []netip.AddrPort{addr(501)}); err != nil {
+		t.Fatal(err)
+	}
+	if !n.main.selfDue {
+		t.Fatal("a Bootstrap, perhaps from an invite, stood in for the partition's lookup")
+	}
+	if _, err := n.Rejoin(t0, seeds); err != nil {
+		t.Fatal(err)
+	}
+	if n.main.selfDue {
+		t.Fatal("Rejoin left the partition's lookup toward our own ID due")
+	}
 }
 
 func TestSelfLookupStampedOnlyWhenStarted(t *testing.T) {

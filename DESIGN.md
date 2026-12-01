@@ -1021,17 +1021,19 @@ from inbound queries a read-only phone doesn't get. So a bucket short of
 the last with fewer than K nodes free of failures gets a lookup to fill it
 each `RefreshInterval`, a tick each, by its own timer, from when the table
 first reaches it; after a partition every such bucket does at once, full or
-not, after the lookup toward our own ID, and while isolated every one does
-each interval; tables are then back to 45 or 46 nodes, and no reader lost
-the record on any seed. (Targeting the queried node's own bucket also
-refilled them, but its targets would differ from libtorrent's on the wire.)
-A lookup refused for want of a slot stays due, and the tick sends a single
-query meanwhile. Measured idle side by side (`dhtbench -readonly -idle
-30m`, one run on Starlink, before buckets got their own fill timers), a
-read-only node sent 2,606 datagrams an hour (1,722 `get_peers`, 884 pings),
-from 6,052 (5,906 and 146): 0.25 MB sent and 0.37 MB received an hour, from
-0.67 and 0.86. Its table held 178 nodes at the end, against 174. Single
-refreshes alone, before the fill, sent 1,472 an hour in an earlier run.
+not, after the lookup toward our own ID (which a `Rejoin` stands in for, a
+`Bootstrap` from an invite's hints not), and while isolated every one does
+each interval, as does the lookup toward our own ID however deep the table;
+tables are then back to 45 or 46 nodes, and no reader lost the record on
+any seed. (Targeting the queried node's own bucket also refilled them, but
+its targets would differ from libtorrent's on the wire.) A lookup refused
+for want of a slot stays due, and the tick sends a single query meanwhile.
+Measured idle side by side (`dhtbench -readonly -idle 30m`, one run on
+Starlink, before buckets got their own fill timers), a read-only node sent
+2,606 datagrams an hour (1,722 `get_peers`, 884 pings), from 6,052 (5,906
+and 146): 0.25 MB sent and 0.37 MB received an hour, from 0.67 and 0.86.
+Its table held 178 nodes at the end, against 174. Single refreshes alone,
+before the fill, sent 1,472 an hour in an earlier run.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
