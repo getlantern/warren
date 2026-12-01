@@ -412,7 +412,9 @@ func TestSingleRefresh(t *testing.T) {
 	}
 	queried := map[netip.AddrPort]bool{}
 	now := t0.Add(time.Second)
-	n.main.filled = now // the fill pass is tested below
+	for i := range n.main.buckets { // the fill pass is tested below
+		n.main.buckets[i].filled = now
+	}
 	for tick := range len(byAddr) {
 		ms := refreshSends(t, n, now.Add(time.Duration(tick)*n.cfg.MaintenanceInterval))
 		if len(n.lookups) != 0 || len(ms) != 1 {
@@ -611,8 +613,7 @@ func TestRefusedRefreshLookupStaysDue(t *testing.T) {
 	if refreshSends(t, n, now.Add(n.cfg.MaintenanceInterval)); len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
 		t.Fatal("the refused lookup toward our own ID didn't start once a slot was free")
 	}
-	next := n.main.fillNext
-	if refreshSends(t, n, now.Add(2*n.cfg.MaintenanceInterval)); n.main.fillNext != next {
+	if refreshSends(t, n, now.Add(2*n.cfg.MaintenanceInterval)); !n.main.buckets[0].forced {
 		t.Fatal("a fill lookup refused for want of a slot was counted as done")
 	}
 }
@@ -664,15 +665,7 @@ func TestRefreshPingsSparingly(t *testing.T) {
 func TestFillPass(t *testing.T) {
 	r := rng(121)
 	n := New(Config{ID: outsiderID(r), Rand: rng(122), Unrestricted: true, QuestionableAfter: 4 * time.Hour})
-	// At the first tick the table is one node deep: the pass marked then
-	// covers nothing.
-	n.main.heard(n.main.randomIDInBucket(0, r), addr(1), t0)
 	n.main.selfRefreshed = t0 // as after a bootstrap: no lookup toward our ID due
-	refreshSends(t, n, t0)
-	if n.main.fillDue {
-		t.Fatal("a pass over a one-bucket table was still due")
-	}
-	n.lookups = nil
 	for b := range 6 {
 		for i := range 8 {
 			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+2), t0)
@@ -686,36 +679,50 @@ func TestFillPass(t *testing.T) {
 	if d := n.main.refreshDepth(); d != 9 {
 		t.Fatalf("refresh depth %d, want 9", d)
 	}
-	// A lookup toward our own ID finishing marks a pass over the table as
-	// deep as it is then: buckets 6 and 7 have room, short of the last, 8.
-	l := n.startInternal(t0, n.main, findNode, n.main.nearSelf(n.cfg.Rand), record{})
-	l.cands[0].state = responded
-	n.finish(t0, l)
-	n.lookups = nil
+	// Buckets 6 and 7 have room, short of the last, 8: each is looked up in
+	// at once, a tick each, then not again until the interval.
 	_, _ = n.Drain()
-	for i := 6; i <= 7; i++ {
+	at := t0.Add(time.Second)
+	for _, want := range []int{6, 7, -1} {
 		n.lookups = nil
-		refreshSends(t, n, t0.Add(time.Duration(i)*n.cfg.MaintenanceInterval))
-		if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != i {
-			t.Fatalf("%d lookups where one filling bucket %d was due", len(n.lookups), i)
+		refreshSends(t, n, at)
+		at = at.Add(n.cfg.MaintenanceInterval)
+		if want < 0 {
+			if len(n.lookups) != 0 {
+				t.Fatal("the fill went on past the buckets with room")
+			}
+		} else if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != want {
+			t.Fatalf("%d lookups where one filling bucket %d was due", len(n.lookups), want)
 		}
 	}
 	n.lookups = nil
-	if refreshSends(t, n, t0.Add(8*n.cfg.MaintenanceInterval)); len(n.lookups) != 0 {
-		t.Fatal("the fill pass went on past the buckets with room")
+	if refreshSends(t, n, at.Add(n.cfg.RefreshInterval/2)); len(n.lookups) != 0 {
+		t.Fatal("a bucket was filled again within the interval")
 	}
 
-	// A pass of every bucket after a partition isn't cut down to the
-	// buckets with room when the interval comes round.
-	n.lookups = nil
-	part := t0.Add(time.Hour)
+	// After a partition every bucket short of the last is looked up in, full
+	// ones and ones just filled too, after a lookup toward our own ID.
+	part := at.Add(time.Minute)
 	n.onPartition(part)
-	n.main.selfDue = false
-	refreshSends(t, n, part) // bucket 0
-	n.main.filled = part.Add(-n.cfg.RefreshInterval)
-	n.lookups = nil
-	if refreshSends(t, n, part.Add(n.cfg.MaintenanceInterval)); len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 1 {
-		t.Fatal("the interval's pass restarted, or skipped full buckets, while a pass of every bucket was under way")
+	for i := -1; i <= 7; i++ {
+		n.lookups = nil
+		refreshSends(t, n, part.Add(time.Duration(i+1)*n.cfg.MaintenanceInterval))
+		if i < 0 {
+			if len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
+				t.Fatal("after a partition, no lookup toward our own ID first")
+			}
+		} else if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != i {
+			t.Fatalf("after a partition, %d lookups where one in bucket %d was due", len(n.lookups), i)
+		}
+	}
+
+	// While isolated, every bucket is due each interval, full ones too.
+	later := part.Add(n.cfg.RefreshInterval + time.Minute)
+	if i := n.main.fillDue(later, n.cfg.RefreshInterval, false); i != 6 {
+		t.Fatalf("bucket %d due, want 6, the first with room", i)
+	}
+	if i := n.main.fillDue(later, n.cfg.RefreshInterval, true); i != 0 {
+		t.Fatalf("bucket %d due while isolated, want 0", i)
 	}
 }
 
@@ -758,32 +765,14 @@ func TestFillPassRules(t *testing.T) {
 			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
 		}
 	}
-	n.main.selfRefreshed, n.main.filled = t0, t0
-	// A lookup toward our own ID that got no answer marks no pass.
-	l := n.startInternal(t0, n.main, findNode, n.main.nearSelf(n.cfg.Rand), record{})
-	n.finish(t0, l)
-	n.lookups = nil
-	if n.main.fillDue {
-		t.Fatal("a lookup toward our own ID with no answer marked a fill pass")
-	}
+	n.main.selfRefreshed = t0
 	// A bucket of k nodes, two of them failing, has room.
 	for _, e := range n.main.buckets[2].nodes[:2] {
 		e.fails = 1
 	}
-	n.main.markFill(t0, false)
 	_, _ = n.Drain()
 	if refreshSends(t, n, t0.Add(time.Second)); len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 2 {
-		t.Fatal("the fill pass skipped a bucket whose failing nodes leave it room")
-	}
-
-	// Rejoin after a partition is the lookup toward our own ID it asks for.
-	n.lookups = nil
-	n.onPartition(t0)
-	if _, err := n.Rejoin(t0, []krpc.NodeInfo{{ID: outsiderID(r), Addr: addr(500)}}); err != nil {
-		t.Fatal(err)
-	}
-	if n.main.selfDue {
-		t.Fatal("Rejoin left the partition's lookup toward our own ID due")
+		t.Fatal("the fill skipped a bucket whose failing nodes leave it room")
 	}
 }
 
@@ -797,5 +786,12 @@ func TestQuerierVerifiedOnce(t *testing.T) {
 	}
 	if n.verifying() != 1 {
 		t.Fatalf("%d verification pings to a querier that queried 3 times, want 1", n.verifying())
+	}
+	// The table takes one identity per IP, so other ports are the same querier.
+	for p := range 3 {
+		query(t, n, netip.AddrPortFrom(from.Addr(), uint16(7000+p)), krpc.Msg{Q: "ping", A: krpc.Args{ID: id}})
+	}
+	if n.verifying() != 1 {
+		t.Fatalf("%d verification pings to one IP on several ports, want 1", n.verifying())
 	}
 }

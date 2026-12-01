@@ -338,7 +338,7 @@ func (n *Node) Rejoin(now time.Time, contacts []krpc.NodeInfo) (OpID, error) {
 func (n *Node) selfLookup(now time.Time, seeds []krpc.NodeInfo) (OpID, error) {
 	op, err := n.start(now, n.primary, findNode, n.cfg.ID, record{}, seeds, false)
 	if err == nil {
-		n.primary.selfRefreshed, n.primary.selfDue = now, false
+		n.primary.selfRefreshed = now
 	}
 	return op, err
 }
@@ -510,11 +510,6 @@ func (n *Node) finish(now time.Time, l *lookup) {
 	l.finished = true
 	switch l.kind {
 	case findNode:
-		if commonPrefix(l.target, l.t.self) >= 128 && len(l.closestResponded(1)) > 0 {
-			// Our neighbourhood is found and the table's depth known: fill
-			// its far buckets.
-			l.t.markFill(now, false)
-		}
 		n.complete(now, l, LookupDone{Op: l.op, Target: l.target, Closest: l.closestResponded(n.cfg.K), Queried: l.queried, Failures: l.failures, Timing: l.timing(now)})
 	case getItem:
 		g := GetDone{Op: l.op, Target: l.target, Value: l.value, Queried: l.queried, Failures: l.failures, Timing: l.timing(now)}
@@ -670,7 +665,7 @@ func (n *Node) handleReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
 func (n *Node) refreshReply(now time.Time, m *krpc.Msg) {
 	for _, ni := range slices.Concat(m.R.Nodes, m.R.Nodes6) {
 		a := netip.AddrPortFrom(ni.Addr.Addr().Unmap(), ni.Addr.Port())
-		if !a.Addr().IsValid() || a.Port() == 0 || n.verifying() >= 4 || n.pending(a) {
+		if !a.Addr().IsValid() || a.Port() == 0 || n.verifying() >= 4 || n.pending(n.tableFor(ni.ID), a) {
 			continue
 		}
 		if n.iso.isolated && !n.isDomestic(a.Addr()) {
@@ -733,7 +728,7 @@ func (n *Node) handleQuery(now time.Time, from netip.AddrPort, q *krpc.Msg) {
 		return
 	}
 	t := n.tableFor(q.A.ID)
-	if !q.RO && t.wantsVerify(q.A.ID, from) && n.verifying() < 8 && !n.pending(from) {
+	if !q.RO && t.wantsVerify(q.A.ID, from) && n.verifying() < 8 && !n.pending(t, from) {
 		n.send(now, from, "ping", krpc.Args{}, &txn{kind: txPing, verify: true})
 	}
 	r := krpc.Msg{T: q.T, Y: krpc.Response, IP: from, V: n.cfg.Version, R: krpc.Return{ID: n.cfg.ID, P: int(from.Port())}}
@@ -808,10 +803,12 @@ func (n *Node) handleQuery(now time.Time, from netip.AddrPort, q *krpc.Msg) {
 	n.sends = append(n.sends, Send{To: from, Data: krpc.AppendMarshal(nil, &r)})
 }
 
-// pending reports whether a query to a awaits its answer.
-func (n *Node) pending(a netip.AddrPort) bool {
-	for _, t := range n.txns {
-		if t.to == a {
+// pending reports whether a query to a, or to the address t would take
+// for it (its IP, unless unrestricted), awaits its answer.
+func (n *Node) pending(t *table, a netip.AddrPort) bool {
+	k := t.key(a)
+	for _, x := range n.txns {
+		if t.key(x.to) == k {
 			return true
 		}
 	}
@@ -1115,7 +1112,8 @@ func (n *Node) replicateHeld(now time.Time) {
 }
 
 // onPartition makes each table's next maintenance a lookup toward our own
-// ID, which refills it faster than one query a tick, and
+// ID and then one in every bucket short of the last, which refill it faster
+// than one query a tick, and
 // republishes everything we own, so records move onto the surviving side
 // quickly.
 func (n *Node) onPartition(now time.Time) {
@@ -1123,7 +1121,10 @@ func (n *Node) onPartition(now time.Time) {
 		if t == nil {
 			continue
 		}
-		t.markFill(now, true)
+		t.selfDue = true
+		for i := range t.buckets {
+			t.buckets[i].forced = true
+		}
 	}
 	for _, o := range n.owned {
 		o.next = now
@@ -1150,28 +1151,18 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 	// toward our own ID every RefreshInterval; otherwise one query a tick, to
 	// the node queried least recently. Those fill deeper buckets, never far
 	// ones, which libtorrent fills from inbound queries a read-only node
-	// doesn't get, so each RefreshInterval, and after each lookup toward our
-	// own ID, a fill pass looks up in each bucket short of the last with
-	// fewer than k live nodes, a tick each; after a partition, and while
-	// isolated, in every bucket.
-	if now.Sub(t.filled) >= n.cfg.RefreshInterval {
-		t.markFill(now, n.iso.isolated)
-	}
+	// doesn't get, so a bucket short of the last with fewer than k nodes free
+	// of failures gets a lookup each RefreshInterval, a tick each; after a
+	// partition, and while isolated, every bucket does.
 	if t.selfDue || (t.ltDepth() < 4 && now.Sub(t.selfRefreshed) >= n.cfg.RefreshInterval) {
 		if n.startInternal(now, t, findNode, t.nearSelf(n.cfg.Rand), record{}) != nil {
 			t.selfRefreshed, t.selfDue = now, false
 			return
 		}
 		// Refused for want of a slot: still due, and a single query meanwhile.
-	} else if t.fillDue {
-		d := t.refreshDepth() // as deep as the table is now, not when marked
-		for t.fillNext < d-1 && !t.fillAll && t.live(t.fillNext) >= t.k {
-			t.fillNext++
-		}
-		if t.fillNext >= d-1 {
-			t.fillDue = false
-		} else if n.startInternal(now, t, findNode, t.randomIDInBucket(t.fillNext, n.cfg.Rand), record{}) != nil {
-			t.fillNext++
+	} else if i := t.fillDue(now, n.cfg.RefreshInterval, n.iso.isolated); i >= 0 {
+		if n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{}) != nil {
+			t.buckets[i].filled, t.buckets[i].forced = now, false
 			return
 		}
 	}

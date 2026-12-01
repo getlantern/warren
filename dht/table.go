@@ -28,6 +28,11 @@ type entry struct {
 type bucket struct {
 	nodes []*entry
 	cache []*entry
+	// filled is when maintenance last looked up in the bucket to fill it,
+	// and forced asks for that lookup however full it is (after a
+	// partition).
+	filled time.Time
+	forced bool
 }
 
 // table is a Kademlia routing table with libtorrent-style IP restrictions:
@@ -46,13 +51,6 @@ type table struct {
 	// and selfDue asks for that lookup next (after a partition).
 	selfRefreshed time.Time
 	selfDue       bool
-	// fillDue asks for a fill pass: a lookup in each bucket short of the
-	// last with fewer than k live nodes, or every one (fillAll), from
-	// fillNext up. filled is when it was last marked.
-	fillDue  bool
-	fillAll  bool
-	fillNext int
-	filled   time.Time
 }
 
 func newTable(self krpc.NodeID, k int, unrestricted bool, accept func(krpc.NodeID, netip.Addr) bool) *table {
@@ -366,19 +364,17 @@ func (t *table) nearSelf(r *rand.Rand) krpc.NodeID {
 	return id
 }
 
-// markFill asks for a fill pass. With all (after a partition, and while
-// isolated) it covers every bucket, after a lookup toward our own ID. A
-// pass still under way carries on where it is, and stays one of every
-// bucket if it was.
-func (t *table) markFill(now time.Time, all bool) {
-	t.fillAll = all || (t.fillDue && t.fillAll)
-	if !t.fillDue { // a pass under way goes on as deep as the table is
-		t.fillNext = 0
+// fillDue is the first bucket short of the last a lookup should fill, or
+// -1: one forced, or not looked up in for interval with fewer than k nodes
+// free of failures (any, while isolated).
+func (t *table) fillDue(now time.Time, interval time.Duration, isolated bool) int {
+	for i := range t.refreshDepth() - 1 {
+		b := &t.buckets[i]
+		if b.forced || now.Sub(b.filled) >= interval && (isolated || t.live(i) < t.k) {
+			return i
+		}
 	}
-	t.fillDue, t.filled = true, now
-	if all {
-		t.selfDue = true
-	}
+	return -1
 }
 
 // live is how many of bucket i's nodes have no failures outstanding.
