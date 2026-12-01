@@ -10,11 +10,13 @@
 // -rehit adds a hit phase after it, on a table the walks have filled, and
 // -trace rebuilds each hit's queries on both sides from their packets.
 // -inflight, -alpha, -short and -timeout tune the measured warren node.
+// -idle measures the warren node's own traffic, with no gets, for a while
+// after its warm-up, and -readonly makes it a read-only node as a phone is.
 // Above -concurrency 4 the measured warren node's and the storer's lookup
 // cap is raised to concurrency+16, more headroom for the gets (internal
 // lookups can still use all but 4 slots, so it is not a guarantee).
-// Both nodes are full (not read-only) nodes, bootstrapped from the public
-// routers.
+// Both nodes are full nodes (with -readonly, the warren node is read-only),
+// bootstrapped from the public routers.
 package main
 
 import (
@@ -69,6 +71,8 @@ func main() {
 	concurrency := flag.Int("concurrency", 4, "gets in flight at once")
 	warmup := flag.Duration("warmup", 60*time.Second, "routing-table warm-up before the gets")
 	noMiss := flag.Bool("no-miss", false, "skip the miss phase")
+	idle := flag.Duration("idle", 0, "after the warm-up, measure warren's own traffic idle for this long (no gets), per hour, and stop")
+	flag.BoolVar(&tune.ReadOnly, "readonly", false, "warren: a read-only node (BEP 43), as a phone runs: it queries but never answers")
 	trace := flag.Bool("trace", false, "trace each hit's queries on both sides: queries sent, in flight, unanswered and round trips up to the value, and how close the first responders are")
 	rehit := flag.Bool("rehit", false, "after the misses, a second hit phase on items of its own: hits on a table the walks have filled")
 	flag.IntVar(&tune.MaxInflight, "inflight", 0, "warren: most queries in flight per lookup (0: default)")
@@ -78,6 +82,9 @@ func main() {
 	flag.Parse()
 	if *concurrency < 1 || *lookups < 1 {
 		log.Fatal("-concurrency and -lookups must be at least 1")
+	}
+	if *idle > 0 && (*python != "" || *trace || *rehit || *noMiss) {
+		log.Fatal("-idle measures the warren node alone, with no gets: not with -python, -trace, -rehit or -no-miss")
 	}
 	if *rehit && *noMiss {
 		log.Fatal("-rehit measures a table the misses have filled: not with -no-miss")
@@ -110,6 +117,10 @@ func main() {
 	}
 	defer func() { _ = w.n.Close() }()
 	wTable := w.warm(*warmup)
+	if *idle > 0 {
+		reportIdle(w, *idle)
+		return
+	}
 	var ltTable []tableSample
 	if lt != nil {
 		ltTable = lt.ready()

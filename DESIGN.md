@@ -909,19 +909,19 @@ only, as the bench binds them), p50 / p90:
 The rehit phase, after the misses, has the same shape (925 against 364 ms;
 4 against 16 queries in the first 100 ms). libtorrent is faster by sending
 more at once: it opens 10 to 16 queries in the first 100 ms where warren
-opens its `Alpha` of 3 (raised to 5 since, see *Lookup parallelism*), keeps
-about three times as many in flight, and pays for it in twice the queries
-and three times the unanswered ones. Round trips are close, and its first
-responders are nearer the target, consistent with sampling many more nodes
-at the start rather than a better table. warren's lookups rarely reach
-their in-flight cap (16): what holds them back is how few they start and
-how slowly they widen.
+opens its `Alpha` of 3 (raised since, see *Lookup parallelism* and *Default
+`Alpha`*), keeps about three times as many in flight, and pays for it in
+twice the queries and three times the unanswered ones. Round trips are
+close, and its first responders are nearer the target, consistent with
+sampling many more nodes at the start rather than a better table. warren's
+lookups rarely reach their in-flight cap (16): what holds them back is how
+few they start and how slowly they widen.
 
-**Lookup parallelism (built).** `Alpha` defaults to 5, from 3. Swept live
-with `-trace`, one run at a time with libtorrent alongside as a check on
-the network (on Starlink, so slower overall than the runs above; one run
-each, of the up to 150 items a run's storer manages to store), p50 per
-found get:
+**Lookup parallelism (built).** `Alpha` was raised to 5, from 3 (it's 8
+now, *Default `Alpha`*). Swept live with `-trace`, one run at a time with
+libtorrent alongside as a check on the network (on Starlink, so slower
+overall than the runs above; one run each, of the up to 150 items a run's
+storer manages to store), p50 per found get:
 
 | warren | ms to the value | queries | most in flight | found |
 |---|---|---|---|---|
@@ -939,8 +939,8 @@ candidate-list limit raised since (below). Counting only responders toward
 K (libtorrent's frontier rule, tried as an option) changed in flight and
 queries by at most one at any `Alpha`, so it wasn't kept. The default
 applies to every lookup, internal ones included (bucket refreshes,
-republishes), so their queries rise by about half too; what that costs a
-read-only phone in an hour hasn't been measured.
+republishes), so their queries rise by about half too (but see *Default
+`Alpha`*: an idle node's traffic barely moved with it).
 
 Why: a lookup held at most `MaxCandidates` (128) candidates, and a full
 list took a new one only in place of an unqueried farthest. A wide lookup's
@@ -966,6 +966,17 @@ measure), warren found every value at 5, 8 and 12:
 
 An earlier run at 12 had it at 1.06 times (536 against 506 ms): one run
 each is noisy, but the order holds.
+
+**Default `Alpha` (built).** `Alpha` defaults to 8, from 5: a hit about 1.5
+times libtorrent's median (against 1.7 at 5 and 1.1 to 1.2 at 12) for 28
+queries (against 20 and 37). Internal lookups use it too, but on a
+read-only node left idle (`cmd/dhtbench -readonly -idle 40m`, three side by
+side, one run at each) it made no measurable difference: it sent about the
+same at 5, 8 and 12, 9,600 to 12,000 datagrams an hour (1.0 to 1.3 MB sent,
+about as much received), nearly all `get_peers` lookups, with 900 to 960
+maintenance pings. That idle traffic is itself far more than bucket
+refreshes should cost, about 2.5 MB an hour on a phone doing nothing, and
+is the next thing to look at.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1346,15 +1357,16 @@ line, B runs alongside it, C waits on device time, D is maintenance.
 
 **B. DHT speed** (*Performance against libtorrent*): larger far buckets
 were tried (*Larger far buckets*) and not kept; lookup traces (*Lookup
-traces*) showed libtorrent sends more at once; `Alpha` is now 5, and the
-candidate-list limit that lost values at higher `Alpha` is raised (*Lookup
-parallelism*), after which warren found every value at each `Alpha` tried
-(5, 8 and 12), and at 12 comes within 1.06 to 1.24 times libtorrent's
-median. Next: choose the default `Alpha` from 5, 8 and 12, weighing latency
-against queries per lookup (20 at 5, 28 at 8, 37 at 12), and measure what
-internal lookups cost a read-only phone. Preferring low-RTT nodes and
-evicting only after two failures come after. Independent of A, so it fills
-the time while step A3's reviews run.
+traces*) showed libtorrent sends more at once; `Alpha` was raised to 5, and
+the candidate-list limit that lost values at higher `Alpha` is raised
+(*Lookup parallelism*), after which warren found every value at each
+`Alpha` tried (5, 8 and 12), and at 12 comes within 1.06 to 1.24 times
+libtorrent's median. `Alpha` now defaults to 8 (*Default `Alpha`*). Next:
+an idle read-only node sends about 3 `get_peers` queries a second, far more
+than bucket refreshes should; trace what starts those lookups and cut what
+isn't needed. Preferring low-RTT nodes and evicting only after two failures
+come after. Independent of A, so it fills the time while step A3's reviews
+run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to

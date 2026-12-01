@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"net/netip"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -277,5 +278,61 @@ func reportTrace(name string, w, lt []hitTrace, wLapse, wLife time.Duration) {
 	fmt.Printf("%-32s %14s %14s\n", "", "warren", "libtorrent")
 	for _, r := range rows {
 		fmt.Printf("%-32s %14s %14s\n", r.label, pct(w, r.f), pct(lt, r.f))
+	}
+}
+
+// idleCount is warren's traffic while idle: datagrams and bytes each way,
+// and queries sent by method.
+type idleCount struct {
+	mu                sync.Mutex
+	outPkts, inPkts   int
+	outBytes, inBytes int
+	queries           map[string]int
+}
+
+func (c *idleCount) tap(out bool, _ netip.AddrPort, data []byte, _ time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !out {
+		c.inPkts++
+		c.inBytes += len(data)
+		return
+	}
+	c.outPkts++
+	c.outBytes += len(data)
+	if !bytes.Contains(data, []byte("1:y1:q")) {
+		return // a response or error, not a query
+	}
+	for _, q := range []string{"find_node", "get_peers", "get", "put", "ping", "announce_peer"} {
+		if bytes.Contains(data, []byte("1:q"+strconv.Itoa(len(q))+":"+q)) {
+			c.queries[q]++
+			return
+		}
+	}
+	c.queries["other"]++
+}
+
+// reportIdle counts warren's own traffic for d after its warm-up, with no
+// gets, and prints it per hour: the background cost of refreshes,
+// maintenance pings and the like.
+func reportIdle(w *warren, d time.Duration) {
+	c := &idleCount{queries: map[string]int{}}
+	w.n.SetTap(c.tap)
+	time.Sleep(d)
+	w.n.SetTap(nil)
+	table := w.size() // before taking c.mu: a tap call already under way waits for it on the node's loop, which Inspect needs
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	per := float64(time.Hour) / float64(d)
+	fmt.Printf("\nidle for %v, per hour (table %d nodes at the end):\n", d, table)
+	fmt.Printf("  sent     %8.0f datagrams %10.0f bytes\n", float64(c.outPkts)*per, float64(c.outBytes)*per)
+	fmt.Printf("  received %8.0f datagrams %10.0f bytes\n", float64(c.inPkts)*per, float64(c.inBytes)*per)
+	names := make([]string, 0, len(c.queries))
+	for q := range c.queries {
+		names = append(names, q)
+	}
+	slices.Sort(names)
+	for _, q := range names {
+		fmt.Printf("  %-13s %8.0f queries\n", q, float64(c.queries[q])*per)
 	}
 }

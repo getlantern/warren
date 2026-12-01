@@ -569,7 +569,7 @@ func TestLowOrderRecordKeyNotUsable(t *testing.T) {
 	}
 }
 
-// TestDefaultAlpha: by default a lookup opens five queries at once.
+// TestDefaultAlpha: by default a lookup opens eight queries at once.
 func TestDefaultAlpha(t *testing.T) {
 	r := rng(96)
 	n := New(Config{ID: outsiderID(r), Rand: rng(97)})
@@ -588,7 +588,7 @@ func TestDefaultAlpha(t *testing.T) {
 			gets++
 		}
 	}
-	if gets != 5 {
-		t.Fatalf("a lookup opened %d queries, want 5", gets)
+	if gets != 8 {
+		t.Fatalf("a lookup opened %d queries, want 8", gets)
 	}
 }
