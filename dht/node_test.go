@@ -322,3 +322,134 @@ func TestFullListGivesUpFailed(t *testing.T) {
 		t.Fatal("a full list with none failed took a newcomer")
 	}
 }
+
+// TestRefreshDepth: maintenance refreshes up to where a libtorrent table's
+// last bucket would be, the first holding, with every deeper one, k or
+// fewer nodes; a lone node far deeper (an ID sharing many bits with ours)
+// doesn't make every empty bucket down to it one to refresh.
+func TestRefreshDepth(t *testing.T) {
+	r := rng(70)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	n := 0
+	for b := range 20 { // buckets 0-19 full
+		for range 8 {
+			tb.heard(tb.randomIDInBucket(b, r), addr(n+1), t0)
+			n++
+		}
+	}
+	for range 3 { // a few in bucket 20
+		tb.heard(tb.randomIDInBucket(20, r), addr(n+1), t0)
+		n++
+	}
+	if d := tb.refreshDepth(); d != 21 {
+		t.Fatalf("refresh depth %d, want 21 (buckets 0-20: 19 and 20 together hold more than k, so 20, with three, is the last)", d)
+	}
+	tb.heard(tb.randomIDInBucket(121, r), addr(n+1), t0) // one node 121 bits like ours
+	if tb.depth() != 122 {
+		t.Fatalf("depth %d, want 122", tb.depth())
+	}
+	if d := tb.refreshDepth(); d != 21 {
+		t.Fatalf("refresh depth %d with a lone deep node, want 21", d)
+	}
+	empty := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	if empty.refreshDepth() != 0 {
+		t.Fatal("an empty table has buckets to refresh")
+	}
+}
+
+// TestMaintenanceRefreshesToRefreshDepth: over a refresh interval of
+// ticks, maintenance starts one lookup per bucket up to the refresh depth,
+// the last first, toward our own ID (which covers every deeper bucket),
+// and none past it, a lone deep node notwithstanding; a table with k or
+// fewer nodes is refreshed by looking up our own ID and its far half.
+func TestMaintenanceRefreshesToRefreshDepth(t *testing.T) {
+	r := rng(71)
+	refreshes := func(n *Node) []krpc.NodeID {
+		start := t0.Add(n.cfg.RefreshInterval) // every bucket due
+		for tick := range 100 {                // under a refresh interval: each bucket once
+			n.maintainTable(start.Add(time.Duration(tick)*n.cfg.MaintenanceInterval), n.main)
+			_, _ = n.Drain()
+		}
+		var targets []krpc.NodeID
+		for _, l := range n.lookups {
+			targets = append(targets, l.target)
+		}
+		return targets
+	}
+	n := New(Config{ID: outsiderID(r), Rand: rng(72), Unrestricted: true, MaxLookups: 400})
+	i := 0
+	for b := range 20 {
+		for range 8 {
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(i+1), t0)
+			i++
+		}
+	}
+	n.main.heard(n.main.randomIDInBucket(121, r), addr(i+1), t0)
+	got := refreshes(n)
+	if len(got) != 22 {
+		t.Fatalf("%d refresh lookups, want 22 (toward our ID, then buckets 0-20)", len(got))
+	}
+	if !nearSelf(n.cfg.ID, got[0]) {
+		t.Fatal("the last bucket wasn't refreshed first, toward our own ID")
+	}
+	seen := map[int]bool{}
+	for _, target := range got[1:] {
+		seen[min(commonPrefix(n.cfg.ID, target), 159)] = true
+	}
+	for b := range 21 {
+		if !seen[b] {
+			t.Fatalf("bucket %d wasn't refreshed", b)
+		}
+	}
+
+	small := New(Config{ID: outsiderID(r), Rand: rng(73), Unrestricted: true, MaxLookups: 400})
+	for b := range 5 {
+		small.main.heard(small.main.randomIDInBucket(b, r), addr(500+b), t0)
+	}
+	got = refreshes(small)
+	if len(got) != 2 || !nearSelf(small.cfg.ID, got[0]) || commonPrefix(small.cfg.ID, got[1]) != 0 {
+		t.Fatalf("a small table's refreshes were %d lookups, want one toward our own ID and one in the far half", len(got))
+	}
+}
+
+func TestRefusedRefreshStaysDue(t *testing.T) {
+	r := rng(81)
+	// MaxLookups 5 leaves one slot for internal lookups.
+	n := New(Config{ID: outsiderID(r), Rand: rng(82), Unrestricted: true, MaxLookups: 5})
+	for b := range 5 {
+		n.main.heard(n.main.randomIDInBucket(b, r), addr(600+b), t0)
+	}
+	now := t0.Add(n.cfg.RefreshInterval)
+	n.maintainTable(now, n.main)
+	if len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
+		t.Fatalf("%d lookups after the first pass, want the one toward our own ID alone", len(n.lookups))
+	}
+	n.maintainTable(now.Add(n.cfg.MaintenanceInterval), n.main)
+	if len(n.lookups) != 1 {
+		t.Fatalf("%d lookups with no slot free, want 1", len(n.lookups))
+	}
+	// The table grows past one bucket before a slot frees: the retry is
+	// still the far half that was refused.
+	for i := range 4 {
+		n.main.heard(n.main.randomIDInBucket(1, r), addr(610+i), now)
+	}
+	if d := n.main.refreshDepth(); d < 2 {
+		t.Fatalf("refresh depth %d, want the table grown past one bucket", d)
+	}
+	n.lookups = nil
+	n.maintainTable(now.Add(2*n.cfg.MaintenanceInterval), n.main)
+	if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 0 {
+		t.Fatal("the refused far-half refresh wasn't started once a slot was free")
+	}
+	n.lookups = nil
+	n.maintainTable(now.Add(3*n.cfg.MaintenanceInterval), n.main)
+	if len(n.lookups) != 0 {
+		t.Fatalf("%d lookups after the refused refresh ran, want none until a bucket is due", len(n.lookups))
+	}
+}
+
+// nearSelf reports whether target is a refresh toward self: its first 16
+// bytes, not the whole ID.
+func nearSelf(self, target krpc.NodeID) bool {
+	return target != self && commonPrefix(self, target) >= 128
+}

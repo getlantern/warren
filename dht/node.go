@@ -1064,8 +1064,10 @@ func (n *Node) replicateHeld(now time.Time) {
 	}
 }
 
-// onPartition refreshes every bucket and republishes everything we own, so
-// records move onto the surviving side quickly.
+// onPartition marks every bucket due for refresh (those maintenance
+// refreshes: to the refresh depth, the last toward our own ID) and
+// republishes everything we own, so records move onto the surviving side
+// quickly.
 func (n *Node) onPartition(now time.Time) {
 	for _, t := range []*table{n.comm, n.main} {
 		if t == nil {
@@ -1074,6 +1076,7 @@ func (n *Node) onPartition(now time.Time) {
 		for i := range t.buckets {
 			t.buckets[i].changed = time.Time{}
 		}
+		t.retry = nil
 	}
 	for _, o := range n.owned {
 		o.next = now
@@ -1096,12 +1099,41 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 			pings--
 		}
 	})
-	for i := 0; i < t.depth(); i++ {
-		if now.Sub(t.buckets[i].changed) >= n.cfg.RefreshInterval {
+	// The last bucket stands for every one deeper: a lookup toward our own ID
+	// refreshes them all (libtorrent's does too, while its table is
+	// shallow). Its timer is that bucket's alone, an approximation:
+	// the deeper ones it covers aren't stamped. It's checked first, so after
+	// a partition our neighbourhood is refreshed before the rest.
+	d := t.refreshDepth()
+	if t.retry != nil {
+		// A refresh refused for want of a slot, to the target it had.
+		if n.startInternal(now, t, findNode, *t.retry, record{}) != nil {
+			t.retry = nil
+		}
+		return
+	}
+	for j := range d {
+		i := (d - 1 + j) % d // d-1 first, then 0, 1, ...
+		if now.Sub(t.buckets[i].changed) < n.cfg.RefreshInterval {
+			continue
+		}
+		// A bucket is due until its refresh starts, so a lookup refused
+		// for want of a slot is tried again on a later pass.
+		if i == d-1 {
+			// One lookup in its own range covers the rest.
+			if n.startInternal(now, t, findNode, t.nearSelf(n.cfg.Rand), record{}) == nil {
+				break
+			}
 			t.buckets[i].changed = now
-			n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{})
+			if target := t.randomIDInBucket(i, n.cfg.Rand); n.startInternal(now, t, findNode, target, record{}) == nil {
+				t.retry = &target
+			}
 			break
 		}
+		if n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{}) != nil {
+			t.buckets[i].changed = now
+		}
+		break
 	}
 }
 

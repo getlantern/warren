@@ -41,6 +41,9 @@ type table struct {
 	// byIP indexes live entries by IP, or by full address when unrestricted.
 	byIP   map[netip.AddrPort]*entry
 	prefix map[ipPrefix]int
+	// retry is the target of the last bucket's own-range refresh, when it
+	// was refused for want of a lookup slot.
+	retry *krpc.NodeID
 }
 
 func newTable(self krpc.NodeID, k int, unrestricted bool, accept func(krpc.NodeID, netip.Addr) bool) *table {
@@ -301,6 +304,26 @@ func (t *table) each(f func(*entry)) {
 	}
 }
 
+// refreshDepth is how many buckets maintenance refreshes: up to the first
+// whose nodes and every deeper bucket's number k or fewer, where a
+// libtorrent table, splitting only a full last bucket, would end, all of
+// those in one last bucket (refreshed by looking up our own ID, so its
+// deeper nodes are too). One node whose ID happens to share many bits
+// with ours (some nodes mimic the IDs they're queried with) would
+// otherwise make every empty bucket down to it one to refresh: depth
+// 122, a refresh lookup every few seconds.
+func (t *table) refreshDepth() int {
+	d := t.depth()
+	tail := 0
+	for i := d - 1; i >= 0; i-- {
+		tail += len(t.buckets[i].nodes)
+		if tail > t.k {
+			return min(i+2, d) // bucket i+1 holds the last k or fewer
+		}
+	}
+	return min(1, d)
+}
+
 // depth is one past the deepest non-empty bucket: buckets beyond it are
 // empty because no closer node exists, not for lack of refresh.
 func (t *table) depth() int {
@@ -322,6 +345,17 @@ func (t *table) randomIDInBucket(i int, r *rand.Rand) krpc.NodeID {
 		case r.IntN(2) == 1:
 			id[j/8] ^= bit
 		}
+	}
+	return id
+}
+
+// nearSelf is our own ID with its last 4 bytes random: a lookup toward it
+// finds our closest nodes without querying for our ID itself, which
+// libtorrent never does (make_id_secret).
+func (t *table) nearSelf(r *rand.Rand) krpc.NodeID {
+	id := t.self
+	for i := 16; i < 20; i++ {
+		id[i] = byte(r.IntN(256))
 	}
 	return id
 }
