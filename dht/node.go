@@ -317,7 +317,8 @@ func (n *Node) ping(now time.Time, e *entry) {
 
 // ---- operations ----
 
-// Bootstrap looks up our own ID starting from seeds whose IDs are unknown.
+// Bootstrap looks up toward our own ID (its last 4 bytes random) starting
+// from seeds whose IDs are unknown.
 func (n *Node) Bootstrap(now time.Time, seeds []netip.AddrPort) (OpID, error) {
 	infos := make([]krpc.NodeInfo, len(seeds))
 	for i, s := range seeds {
@@ -326,7 +327,7 @@ func (n *Node) Bootstrap(now time.Time, seeds []netip.AddrPort) (OpID, error) {
 	return n.selfLookup(now, infos)
 }
 
-// Rejoin looks up our own ID starting from previously known contacts, such
+// Rejoin looks up toward our own ID starting from previously known contacts, such
 // as a saved Snapshot. They are candidates, not trusted routing entries:
 // each enters the table only after it answers.
 func (n *Node) Rejoin(now time.Time, contacts []krpc.NodeInfo) (OpID, error) {
@@ -1115,10 +1116,10 @@ func (n *Node) replicateHeld(now time.Time) {
 }
 
 // onPartition makes each table's next maintenance a lookup toward our own
-// ID and then one in every bucket short of the last, which refill it faster
-// than one query a tick, and
-// republishes everything we own, so records move onto the surviving side
-// quickly.
+// ID and, for a RefreshInterval, a fill lookup in each bucket short of the
+// last not filled since, full or not (fillDue), which refill it faster than
+// one query a tick, and republishes everything we own, so records move onto
+// the surviving side quickly.
 func (n *Node) onPartition(now time.Time) {
 	for _, t := range []*table{n.comm, n.main} {
 		if t == nil {

@@ -48,8 +48,8 @@ type table struct {
 	// and selfDue asks for that lookup next (after a partition).
 	selfRefreshed time.Time
 	selfDue       bool
-	// partitioned is when a partition was last suspected: a bucket not
-	// filled since gets a fill lookup however full it is.
+	// partitioned is when a partition was last suspected: for an interval
+	// after, a bucket not filled since gets a fill lookup however full.
 	partitioned time.Time
 }
 
@@ -365,12 +365,13 @@ func (t *table) nearSelf(r *rand.Rand) krpc.NodeID {
 }
 
 // fillDue is the first bucket short of the last a lookup should fill, or
-// -1: one not filled since a partition, or not for interval with fewer than
-// k nodes free of failures (any, while isolated).
+// -1: within interval of a partition, one not filled since it; otherwise one
+// not filled for interval with fewer than k nodes free of failures (any,
+// while isolated).
 func (t *table) fillDue(now time.Time, interval time.Duration, isolated bool) int {
 	for i := range t.refreshDepth() - 1 {
 		b := &t.buckets[i]
-		if b.filled.Before(t.partitioned) || now.Sub(b.filled) >= interval && (isolated || t.live(i) < t.k) {
+		if !b.filled.After(t.partitioned) && now.Sub(t.partitioned) < interval || now.Sub(b.filled) >= interval && (isolated || t.live(i) < t.k) {
 			return i
 		}
 	}

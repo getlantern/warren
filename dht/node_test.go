@@ -735,6 +735,17 @@ func TestFillPass(t *testing.T) {
 		t.Fatalf("bucket %d due, want 8, full but not filled since the partition", i)
 	}
 	n.main.buckets[8].filled = part.Add(10 * n.cfg.MaintenanceInterval)
+	// A partition forces fills only for an interval: a bucket coming into
+	// range long after is judged by the ordinary rule.
+	if n.main.fillDue(part.Add(n.cfg.RefreshInterval), n.cfg.RefreshInterval, false) == 0 {
+		t.Fatal("a full bucket was forced an interval after the partition")
+	}
+	// A bucket filled at the very instant of a partition is filled again.
+	n.main.buckets[0].filled = n.main.partitioned
+	if i := n.main.fillDue(part.Add(11*n.cfg.MaintenanceInterval), n.cfg.RefreshInterval, false); i != 0 {
+		t.Fatalf("bucket %d due, want 0, filled at the partition's instant", i)
+	}
+	n.main.buckets[0].filled = part.Add(11 * n.cfg.MaintenanceInterval)
 	// While isolated, a deep table looks up toward our own ID each interval.
 	n.lookups = nil
 	n.iso.isolated = true
@@ -765,6 +776,9 @@ func TestSelfLookupStandsInForPartitionLookup(t *testing.T) {
 		}
 		if l := n.lookups[0]; !nearSelf(n.cfg.ID, l.target) {
 			t.Fatalf("rejoin=%v looked up our exact ID, not toward it", rejoin)
+		}
+		if n.main.partitioned != t0 {
+			t.Fatalf("rejoin=%v dropped the partition's fills", rejoin)
 		}
 	}
 }
