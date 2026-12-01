@@ -967,15 +967,16 @@ measure), warren found every value at 5, 8 and 12:
 An earlier run at 12 had it at 1.06 times (536 against 506 ms): one run
 each is noisy, but the order holds.
 
-**Default `Alpha` (built).** `Alpha` defaults to 8, from 5: a hit about
-1.5 times libtorrent's median (against 1.7 at 5 and 1.1 to 1.2 at 12) for 28
-queries (against 20 and 37). It costs only on lookups the app makes: a
-read-only node left idle (`cmd/dhtbench -readonly -idle`, three side by side
-for 40 minutes) sent about the same at 5, 8 and 12, 9,600 to 12,000
-datagrams an hour (1.0 to 1.3 MB sent, about as much received), nearly all
-`get_peers` lookups, with 900 to 960 maintenance pings. That idle traffic is
-itself far more than bucket refreshes should cost, about 2.5 MB an hour on a
-phone doing nothing, and is the next thing to look at.
+**Default `Alpha` (built).** `Alpha` defaults to 8, from 5: a hit about 1.5
+times libtorrent's median (against 1.7 at 5 and 1.1 to 1.2 at 12) for 28
+queries (against 20 and 37). Internal lookups use it too, but on a
+read-only node left idle (`cmd/dhtbench -readonly -idle 40m`, three side by
+side, one run at each) it made no measurable difference: it sent about the
+same at 5, 8 and 12, 9,600 to 12,000 datagrams an hour (1.0 to 1.3 MB sent,
+about as much received), nearly all `get_peers` lookups, with 900 to 960
+maintenance pings. That idle traffic is itself far more than bucket
+refreshes should cost, about 2.5 MB an hour on a phone doing nothing, and
+is the next thing to look at.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
