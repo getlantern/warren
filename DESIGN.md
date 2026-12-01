@@ -1048,6 +1048,21 @@ buckets deep. Single runs vary with how many mimicking nodes a table meets:
 an earlier build without the bound sent 2,606 an hour in one run and 13,624
 in another.
 
+**Eviction (tried, not kept).** A node is evicted after two timeouts in a
+row (`EvictAfterFailures`, 2), and at its first while a partition is
+suspected; a newcomer can take a failing node's place sooner. libtorrent's
+rule (`routing_table::node_failed`) was tried: a node swapped at its first
+timeout when its bucket has a replacement cached, and kept, failing, up to
+20 timeouts (`dht_max_fail_count`) when it doesn't, so a lossy link doesn't
+empty buckets; failing nodes left out of lookups and answers, as
+libtorrent's `find_node` leaves out nodes not confirmed. Measured idle side
+by side, the table held 179 nodes on both, and traffic differed within what
+runs vary by. Review found what keeping dead nodes costs warren's
+maintenance: a dead node pinged up to 20 times from the stale-ping budget,
+its timeouts enough to suggest a partition, a live node hidden from lookups
+for up to 15 minutes after one lost reply, and a bucket of failing nodes
+never refilled. With no gain to show for it, it wasn't kept.
+
 ## Phase 0: measure first (`natprobe/`, built)
 
 `natprobe` uses **public Mainline nodes as reflectors**: BEP 42 responses carry the
@@ -1436,9 +1451,9 @@ read-only node's refreshes are cut to the buckets a libtorrent table would
 have (*Refresh depth*), and then made libtorrent's, one query a tick, which
 with lookups filling far buckets that aren't full cut its idle traffic by
 half to three quarters, to 2,000 to 2,700 datagrams an hour (*Single
-refresh*). Next: preferring low-RTT nodes, and evicting only after two
-failures. Independent of A, so it fills the time while step A3's reviews
-run.
+refresh*). libtorrent's eviction rule was tried and not kept (*Eviction*).
+Next: preferring low-RTT nodes. Independent of A, so it fills the time
+while step A3's reviews run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
