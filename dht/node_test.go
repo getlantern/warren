@@ -613,7 +613,7 @@ func TestRefusedRefreshLookupStaysDue(t *testing.T) {
 	if refreshSends(t, n, now.Add(n.cfg.MaintenanceInterval)); len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
 		t.Fatal("the refused lookup toward our own ID didn't start once a slot was free")
 	}
-	if refreshSends(t, n, now.Add(2*n.cfg.MaintenanceInterval)); !n.main.buckets[0].forced {
+	if refreshSends(t, n, now.Add(2*n.cfg.MaintenanceInterval)); !n.main.buckets[0].filled.Before(n.main.partitioned) {
 		t.Fatal("a fill lookup refused for want of a slot was counted as done")
 	}
 }
@@ -724,12 +724,17 @@ func TestFillPass(t *testing.T) {
 	if i := n.main.fillDue(later, n.cfg.RefreshInterval, true); i != 0 {
 		t.Fatalf("bucket %d due while isolated, want 0", i)
 	}
-	// Only buckets the fill reaches were forced, so none is left forced.
-	for i := range n.main.buckets {
-		if n.main.buckets[i].forced {
-			t.Fatalf("bucket %d still forced after the partition's fills", i)
-		}
+	// A bucket the table deepens past after the partition, full, is due too.
+	for i := range 6 {
+		n.main.heard(n.main.randomIDInBucket(8, r), addr(400+i), part)
 	}
+	if d := n.main.refreshDepth(); d < 10 {
+		t.Fatalf("refresh depth %d, want the table deepened past bucket 8", d)
+	}
+	if i := n.main.fillDue(part.Add(10*n.cfg.MaintenanceInterval), n.cfg.RefreshInterval, false); i != 8 {
+		t.Fatalf("bucket %d due, want 8, full but not filled since the partition", i)
+	}
+	n.main.buckets[8].filled = part.Add(10 * n.cfg.MaintenanceInterval)
 	// While isolated, a deep table looks up toward our own ID each interval.
 	n.lookups = nil
 	n.iso.isolated = true
@@ -740,23 +745,27 @@ func TestFillPass(t *testing.T) {
 	}
 }
 
-func TestRejoinStandsInForPartitionLookup(t *testing.T) {
+func TestSelfLookupStandsInForPartitionLookup(t *testing.T) {
 	r := rng(171)
-	n := New(Config{ID: outsiderID(r), Rand: rng(172), Unrestricted: true})
-	n.main.heard(outsiderID(r), addr(1), t0)
-	seeds := []krpc.NodeInfo{{ID: outsiderID(r), Addr: addr(500)}}
-	n.onPartition(t0)
-	if _, err := n.Bootstrap(t0, []netip.AddrPort{addr(501)}); err != nil {
-		t.Fatal(err)
-	}
-	if !n.main.selfDue {
-		t.Fatal("a Bootstrap, perhaps from an invite, stood in for the partition's lookup")
-	}
-	if _, err := n.Rejoin(t0, seeds); err != nil {
-		t.Fatal(err)
-	}
-	if n.main.selfDue {
-		t.Fatal("Rejoin left the partition's lookup toward our own ID due")
+	for _, rejoin := range []bool{false, true} {
+		n := New(Config{ID: outsiderID(r), Rand: rng(172), Unrestricted: true})
+		n.main.heard(outsiderID(r), addr(1), t0)
+		n.onPartition(t0)
+		var err error
+		if rejoin {
+			_, err = n.Rejoin(t0, []krpc.NodeInfo{{ID: outsiderID(r), Addr: addr(500)}})
+		} else {
+			_, err = n.Bootstrap(t0, []netip.AddrPort{addr(501)})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.main.selfDue {
+			t.Fatalf("rejoin=%v left the partition's lookup toward our own ID due", rejoin)
+		}
+		if l := n.lookups[0]; !nearSelf(n.cfg.ID, l.target) {
+			t.Fatalf("rejoin=%v looked up our exact ID, not toward it", rejoin)
+		}
 	}
 }
 

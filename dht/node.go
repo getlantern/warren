@@ -323,28 +323,25 @@ func (n *Node) Bootstrap(now time.Time, seeds []netip.AddrPort) (OpID, error) {
 	for i, s := range seeds {
 		infos[i].Addr = s
 	}
-	return n.selfLookup(now, infos, false)
+	return n.selfLookup(now, infos)
 }
 
 // Rejoin looks up our own ID starting from previously known contacts, such
 // as a saved Snapshot. They are candidates, not trusted routing entries:
-// each enters the table only after it answers. It stands in for the lookup
-// toward our own ID a partition asks for.
+// each enters the table only after it answers.
 func (n *Node) Rejoin(now time.Time, contacts []krpc.NodeInfo) (OpID, error) {
-	return n.selfLookup(now, contacts, true)
+	return n.selfLookup(now, contacts)
 }
 
-// selfLookup looks up our own ID from seeds, which counts as maintenance's
-// periodic lookup toward it, as libtorrent's bootstrap does, and with
-// recover as the one a partition asks for too. A Bootstrap doesn't: it may
-// be from an invite's hints, unrelated to the partition.
-func (n *Node) selfLookup(now time.Time, seeds []krpc.NodeInfo, recover bool) (OpID, error) {
-	op, err := n.start(now, n.primary, findNode, n.cfg.ID, record{}, seeds, false)
+// selfLookup looks up toward our own ID (its last 4 bytes random, as
+// libtorrent's bootstrap does) from seeds and the primary table's closest
+// nodes. It is that table's maintenance lookup toward our own ID, due
+// periodically or after a partition; a community node's main table still
+// runs its own.
+func (n *Node) selfLookup(now time.Time, seeds []krpc.NodeInfo) (OpID, error) {
+	op, err := n.start(now, n.primary, findNode, n.primary.nearSelf(n.cfg.Rand), record{}, seeds, false)
 	if err == nil {
-		n.primary.selfRefreshed = now
-		if recover {
-			n.primary.selfDue = false
-		}
+		n.primary.selfRefreshed, n.primary.selfDue = now, false
 	}
 	return op, err
 }
@@ -1127,10 +1124,7 @@ func (n *Node) onPartition(now time.Time) {
 		if t == nil {
 			continue
 		}
-		t.selfDue = true
-		for i := range t.refreshDepth() - 1 {
-			t.buckets[i].forced = true
-		}
+		t.selfDue, t.partitioned = true, now
 	}
 	for _, o := range n.owned {
 		o.next = now
@@ -1169,7 +1163,7 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 		// Refused for want of a slot: still due, and a single query meanwhile.
 	} else if i := t.fillDue(now, n.cfg.RefreshInterval, n.iso.isolated); i >= 0 {
 		if n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{}) != nil {
-			t.buckets[i].filled, t.buckets[i].forced = now, false
+			t.buckets[i].filled = now
 			return
 		}
 	}
