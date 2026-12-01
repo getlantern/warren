@@ -553,9 +553,12 @@ iPhoneOS SDK). These are Go heap and stack figures, what warren allocates; the
 process's `phys_footprint`, which jetsam judges, also counts the runtime and
 native memory, and needs a device.
 
-The DHT is effectively free. The transfer cost is the receive buffer, about
-3.8 MiB per end with caps versus about 12 MiB with the defaults, so **the caps
-are mandatory**. They still allow about 100 Mbps at 200 ms round-trip time.
+The DHT is effectively free at rest. A lookup's candidate list holds up to
+`MaxCandidates` (512) entries, so 16 concurrent lookups at worst hold about
+8,000 candidates, roughly 1.5 MiB; the measurements above are of an idle node.
+The transfer cost is the receive buffer, about 3.8 MiB per end with caps
+versus about 12 MiB with the defaults, so **the caps are mandatory**. They
+still allow about 100 Mbps at 200 ms round-trip time.
 
 **Open files.** The open and birthday strategies want up to 64 extra sockets
 a punch, and with `MaxInbound` inbound punches over two families an
@@ -939,16 +942,19 @@ read-only phone in an hour hasn't been measured.
 
 Why: a lookup held at most `MaxCandidates` (128) candidates, and a full
 list takes a new one only in place of an unqueried farthest. A wide
-lookup's replies (about 35 queries at 12, up to 8 referrals each) filled
-the list, its far end with nodes already queried, so every nearer referral
-after was refused and the lookup settled on the closest it had, short of
-the nodes holding the value. `MaxCandidates` is now 512, room for a wide
-lookup's referrals; a policy for giving up queried candidates in a full
-list was tried first, and every version of it traded one loss (a nearer
-referral refused, a domestic replica dropped) for another. Rerun with the
-larger list, warren found every value at 8 (722 ms against libtorrent's 551
-in the same run, 28 queries) and at 12 (536 against 506 ms, p90 750 against
-772, 33 against 30 queries, 16 in flight against 17).
+lookup's replies (at 12, a median of 33 queries and a p90 of 41, up to 8
+referrals each) filled the list, its far end with nodes already queried, so
+every nearer referral after was refused and the lookup settled on the
+closest it had, short of the nodes holding the value. `MaxCandidates` is
+now 512, room for a wide lookup's referrals, and a full list also gives a
+newcomer a failed candidate's place (never asked again, nor in a frontier
+or a put's replicas), so where queries mostly fail failures can't fill it;
+a broader policy, giving up answered candidates too, was tried first, and
+every version of it traded one loss (a nearer referral refused, a domestic
+replica dropped) for another. Rerun with the larger list, warren found
+every value at 8 (722 ms against libtorrent's 551 in the same run, 28
+queries) and at 12 (536 against 506 ms, p90 750 against 772, 33 against 30
+queries, 16 in flight against 17).
 
 ## Phase 0: measure first (`natprobe/`, built)
 
