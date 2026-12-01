@@ -894,3 +894,72 @@ func TestRefreshReplySkipsOtherFamily(t *testing.T) {
 		t.Fatalf("%d sends, want one ping, to the referral of the responder's family", len(sends))
 	}
 }
+
+// A lookup referral listed as an IPv4-mapped IPv6 address is the IPv4 node
+// it maps: queried at the unmapped address, so its reply, which arrives
+// unmapped, is matched. A referral of the other family is out of the
+// socket's reach and skipped.
+func TestLookupReferralAddresses(t *testing.T) {
+	r := rng(201)
+	n := New(Config{ID: outsiderID(r), Rand: rng(202), Unrestricted: true, Alpha: 1})
+	seed := krpc.NodeInfo{ID: outsiderID(r), Addr: addr(1)}
+	if _, err := n.Rejoin(t0, []krpc.NodeInfo{seed}); err != nil {
+		t.Fatal(err)
+	}
+	l := n.lookups[0]
+	_, _ = n.Drain()
+	v4 := addr(2)
+	mapped := krpc.NodeInfo{ID: outsiderID(r), Addr: netip.AddrPortFrom(netip.AddrFrom16(v4.Addr().As16()), v4.Port())}
+	v6 := krpc.NodeInfo{ID: outsiderID(r), Addr: netip.MustParseAddrPort("[2001:db8::7]:6881")}
+	n.lookupReply(t0, l, seed.Addr, &krpc.Msg{Y: krpc.Response, R: krpc.Return{ID: seed.ID, Nodes6: []krpc.NodeInfo{mapped, v6}}})
+	if c := l.byAddr(v6.Addr); c != nil {
+		t.Fatal("an IPv6 referral was taken by an IPv4 node's lookup")
+	}
+	c := l.byAddr(v4)
+	if c == nil {
+		t.Fatal("the IPv4-mapped referral wasn't taken at its unmapped address")
+	}
+	sends, _ := n.Drain() // lookupReply stepped the lookup: Alpha 1, the referral next
+	var q krpc.Msg
+	for _, s := range sends {
+		if s.To == v4 {
+			if err := krpc.Unmarshal(s.Data, &q); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if q.T == nil {
+		t.Fatal("the mapped referral wasn't queried at its unmapped address")
+	}
+	reply := krpc.Msg{T: q.T, Y: krpc.Response, R: krpc.Return{ID: mapped.ID}}
+	n.HandlePacket(t0, v4, krpc.AppendMarshal(nil, &reply))
+	if c.state != responded {
+		t.Fatal("the mapped referral's reply was dropped")
+	}
+}
+
+// A seed given IPv4-mapped, as from net.UDPAddr's AddrPort on a 16-byte
+// IPv4 address, is queried at its unmapped address, so its reply is matched.
+func TestLookupSeedUnmapped(t *testing.T) {
+	r := rng(211)
+	n := New(Config{ID: outsiderID(r), Rand: rng(212), Unrestricted: true})
+	v4 := addr(3)
+	mapped := netip.AddrPortFrom(netip.AddrFrom16(v4.Addr().As16()), v4.Port())
+	if _, err := n.Bootstrap(t0, []netip.AddrPort{mapped}); err != nil {
+		t.Fatal(err)
+	}
+	l := n.lookups[0] // finishes, and leaves n.lookups, once its only seed answers
+	sends, _ := n.Drain()
+	if len(sends) != 1 || sends[0].To != v4 {
+		t.Fatalf("%d sends, want the seed queried at its unmapped address", len(sends))
+	}
+	var q krpc.Msg
+	if err := krpc.Unmarshal(sends[0].Data, &q); err != nil {
+		t.Fatal(err)
+	}
+	reply := krpc.Msg{T: q.T, Y: krpc.Response, R: krpc.Return{ID: outsiderID(r)}}
+	n.HandlePacket(t0, v4, krpc.AppendMarshal(nil, &reply))
+	if c := l.byAddr(v4); c == nil || c.state != responded {
+		t.Fatal("the seed's reply wasn't matched")
+	}
+}

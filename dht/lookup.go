@@ -96,6 +96,9 @@ const maxLookupPerPrefix = 8
 
 func (l *lookup) add(n *Node, id krpc.NodeID, idKnown bool, addr netip.AddrPort) {
 	ip := addr.Addr().Unmap()
+	// Kept unmapped: a reply comes from the unmapped address (HandlePacket
+	// unmaps), so a candidate queried at a mapped one never matched it.
+	addr = netip.AddrPortFrom(ip, addr.Port())
 	k := l.t.key(addr)
 	if !ip.IsValid() || addr.Port() == 0 || l.ips[k] || (idKnown && id == n.cfg.ID) {
 		return
