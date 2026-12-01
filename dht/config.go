@@ -58,7 +58,8 @@ type Config struct {
 	// Zero means 8: in live traces against libtorrent (DESIGN.md, *Lookup
 	// parallelism*), a hit took about 1.5 times libtorrent's median at 8,
 	// against 1.7 at 5 and 1.1 to 1.2 at 12, for 28 queries against 20
-	// and 37. An idle node's own traffic didn't change with it.
+	// and 37. A read-only node's idle traffic, one 40-minute run at each,
+	// didn't move with it.
 	Alpha        int
 	MaxInflight  int
 	QueryTimeout time.Duration

@@ -277,4 +277,8 @@ func TestIdleCount(t *testing.T) {
 	if c.queries["find_node"] != 1 || c.queries["ping"] != 1 {
 		t.Fatalf("queries %v", c.queries)
 	}
+	c.tap(true, p, reply, time.Now()) // a response sent, as a full node answers
+	if c.outPkts != 3 || len(c.queries) != 2 {
+		t.Fatalf("a response counted as a query: %v", c.queries)
+	}
 }

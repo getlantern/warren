@@ -15,8 +15,8 @@
 // Above -concurrency 4 the measured warren node's and the storer's lookup
 // cap is raised to concurrency+16, more headroom for the gets (internal
 // lookups can still use all but 4 slots, so it is not a guarantee).
-// Both nodes are full (not read-only) nodes, bootstrapped from the public
-// routers.
+// Both nodes are full nodes (with -readonly, the warren node is read-only),
+// bootstrapped from the public routers.
 package main
 
 import (
@@ -82,6 +82,9 @@ func main() {
 	flag.Parse()
 	if *concurrency < 1 || *lookups < 1 {
 		log.Fatal("-concurrency and -lookups must be at least 1")
+	}
+	if *idle > 0 && (*python != "" || *trace || *rehit || *noMiss) {
+		log.Fatal("-idle measures the warren node alone, with no gets: not with -python, -trace, -rehit or -no-miss")
 	}
 	if *rehit && *noMiss {
 		log.Fatal("-rehit measures a table the misses have filled: not with -no-miss")

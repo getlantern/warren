@@ -300,6 +300,9 @@ func (c *idleCount) tap(out bool, _ netip.AddrPort, data []byte, _ time.Time) {
 	}
 	c.outPkts++
 	c.outBytes += len(data)
+	if !bytes.Contains(data, []byte("1:y1:q")) {
+		return // a response or error, not a query
+	}
 	for _, q := range []string{"find_node", "get_peers", "get", "put", "ping", "announce_peer"} {
 		if bytes.Contains(data, []byte("1:q"+strconv.Itoa(len(q))+":"+q)) {
 			c.queries[q]++
