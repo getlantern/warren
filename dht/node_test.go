@@ -948,6 +948,7 @@ func TestLookupSeedUnmapped(t *testing.T) {
 	if _, err := n.Bootstrap(t0, []netip.AddrPort{mapped}); err != nil {
 		t.Fatal(err)
 	}
+	l := n.lookups[0] // finishes, and leaves n.lookups, once its only seed answers
 	sends, _ := n.Drain()
 	if len(sends) != 1 || sends[0].To != v4 {
 		t.Fatalf("%d sends, want the seed queried at its unmapped address", len(sends))
@@ -958,7 +959,7 @@ func TestLookupSeedUnmapped(t *testing.T) {
 	}
 	reply := krpc.Msg{T: q.T, Y: krpc.Response, R: krpc.Return{ID: outsiderID(r)}}
 	n.HandlePacket(t0, v4, krpc.AppendMarshal(nil, &reply))
-	if c := n.lookups[0].byAddr(v4); c == nil || c.state != responded {
+	if c := l.byAddr(v4); c == nil || c.state != responded {
 		t.Fatal("the seed's reply wasn't matched")
 	}
 }
