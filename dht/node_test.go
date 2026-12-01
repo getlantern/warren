@@ -919,8 +919,7 @@ func TestLookupReferralAddresses(t *testing.T) {
 	if c == nil {
 		t.Fatal("the IPv4-mapped referral wasn't taken at its unmapped address")
 	}
-	n.step(t0, l)
-	sends, _ := n.Drain()
+	sends, _ := n.Drain() // lookupReply stepped the lookup: Alpha 1, the referral next
 	var q krpc.Msg
 	for _, s := range sends {
 		if s.To == v4 {
@@ -936,5 +935,21 @@ func TestLookupReferralAddresses(t *testing.T) {
 	n.HandlePacket(t0, v4, krpc.AppendMarshal(nil, &reply))
 	if c.state != responded {
 		t.Fatal("the mapped referral's reply was dropped")
+	}
+}
+
+// A seed given IPv4-mapped, as from net.UDPAddr's AddrPort on a 16-byte
+// IPv4 address, is queried at its unmapped address, so its reply is matched.
+func TestLookupSeedUnmapped(t *testing.T) {
+	r := rng(211)
+	n := New(Config{ID: outsiderID(r), Rand: rng(212), Unrestricted: true})
+	v4 := addr(3)
+	mapped := netip.AddrPortFrom(netip.AddrFrom16(v4.Addr().As16()), v4.Port())
+	if _, err := n.Bootstrap(t0, []netip.AddrPort{mapped}); err != nil {
+		t.Fatal(err)
+	}
+	sends, _ := n.Drain()
+	if len(sends) != 1 || sends[0].To != v4 {
+		t.Fatalf("%d sends, want the seed queried at its unmapped address", len(sends))
 	}
 }
