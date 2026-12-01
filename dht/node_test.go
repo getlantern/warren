@@ -386,17 +386,17 @@ func TestMaintenanceRefreshesToRefreshDepth(t *testing.T) {
 	}
 	n.main.heard(n.main.randomIDInBucket(121, r), addr(i+1), t0)
 	got := refreshes(n)
-	if len(got) != 21 {
-		t.Fatalf("%d refresh lookups, want 21 (buckets 0-20)", len(got))
+	if len(got) != 22 {
+		t.Fatalf("%d refresh lookups, want 22 (toward our ID, then buckets 0-20)", len(got))
 	}
-	if got[0] != n.cfg.ID {
-		t.Fatal("the last bucket wasn't refreshed first, by looking up our own ID")
+	if !nearSelf(n.cfg.ID, got[0]) {
+		t.Fatal("the last bucket wasn't refreshed first, toward our own ID")
 	}
 	seen := map[int]bool{}
 	for _, target := range got[1:] {
 		seen[min(commonPrefix(n.cfg.ID, target), 159)] = true
 	}
-	for b := range 20 {
+	for b := range 21 {
 		if !seen[b] {
 			t.Fatalf("bucket %d wasn't refreshed", b)
 		}
@@ -407,7 +407,41 @@ func TestMaintenanceRefreshesToRefreshDepth(t *testing.T) {
 		small.main.heard(small.main.randomIDInBucket(b, r), addr(500+b), t0)
 	}
 	got = refreshes(small)
-	if len(got) != 2 || got[0] != small.cfg.ID || commonPrefix(small.cfg.ID, got[1]) != 0 {
-		t.Fatalf("a small table's refreshes were %d lookups, want our own ID and one in the far half", len(got))
+	if len(got) != 2 || !nearSelf(small.cfg.ID, got[0]) || commonPrefix(small.cfg.ID, got[1]) != 0 {
+		t.Fatalf("a small table's refreshes were %d lookups, want one toward our own ID and one in the far half", len(got))
 	}
+}
+
+func TestRefusedRefreshStaysDue(t *testing.T) {
+	r := rng(81)
+	// MaxLookups 5 leaves one slot for internal lookups.
+	n := New(Config{ID: outsiderID(r), Rand: rng(82), Unrestricted: true, MaxLookups: 5})
+	for b := range 5 {
+		n.main.heard(n.main.randomIDInBucket(b, r), addr(600+b), t0)
+	}
+	now := t0.Add(n.cfg.RefreshInterval)
+	n.maintainTable(now, n.main)
+	if len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
+		t.Fatalf("%d lookups after the first pass, want the one toward our own ID alone", len(n.lookups))
+	}
+	n.maintainTable(now.Add(n.cfg.MaintenanceInterval), n.main)
+	if len(n.lookups) != 1 {
+		t.Fatalf("%d lookups with no slot free, want 1", len(n.lookups))
+	}
+	n.lookups = nil
+	n.maintainTable(now.Add(2*n.cfg.MaintenanceInterval), n.main)
+	if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 0 {
+		t.Fatal("the refused far-half refresh wasn't started once a slot was free")
+	}
+	n.lookups = nil
+	n.maintainTable(now.Add(3*n.cfg.MaintenanceInterval), n.main)
+	if len(n.lookups) != 0 {
+		t.Fatalf("%d lookups after both refreshes ran, want none until the interval", len(n.lookups))
+	}
+}
+
+// nearSelf reports whether target is a refresh toward self: its first 16
+// bytes, not the whole ID.
+func nearSelf(self, target krpc.NodeID) bool {
+	return target != self && commonPrefix(self, target) >= 128
 }

@@ -989,10 +989,12 @@ to refresh, each every 15 minutes. Measured idle side by side (`dhtbench
 from 7,694, in one run, and 7,120 against 7,110 in a second: it saves
 something only while the table holds such a deep node, and prevents the
 worst case (the 120 buckets seen live). The last bucket refreshed stands
-for every deeper one, so its refresh looks up our own ID, first when
-several are due. What's left, about 7,000 queries an hour on an idle phone,
-is the refreshes themselves: each is a full lookup to a random target in
-its bucket, about 45 queries, for about 21 buckets every 15 minutes.
+for every deeper one, so it gets two lookups, first when several are due:
+one toward our own ID (with its last 4 bytes random, as libtorrent's
+`make_id_secret` does, so we never query for our ID itself) and one to a
+random target in its own range. What's left, about 7,000 queries an hour on
+an idle phone, is the refreshes themselves: each a full lookup, about 22
+every 15 minutes, so about 80 queries a lookup at the rate measured.
 libtorrent refreshes instead with one query a tick, to the node it queried
 least recently, for a target in that node's bucket
 (`routing_table::next_refresh`, `node::send_single_refresh`), and a full

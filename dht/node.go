@@ -1065,7 +1065,7 @@ func (n *Node) replicateHeld(now time.Time) {
 }
 
 // onPartition marks every bucket due for refresh (those maintenance
-// refreshes: to the refresh depth, the last by looking up our own ID) and
+// refreshes: to the refresh depth, the last toward our own ID) and
 // republishes everything we own, so records move onto the surviving side
 // quickly.
 func (n *Node) onPartition(now time.Time) {
@@ -1076,6 +1076,7 @@ func (n *Node) onPartition(now time.Time) {
 		for i := range t.buckets {
 			t.buckets[i].changed = time.Time{}
 		}
+		t.lastDue = false
 	}
 	for _, o := range n.owned {
 		o.next = now
@@ -1098,26 +1099,38 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 			pings--
 		}
 	})
-	// The last bucket stands for every one deeper: a lookup of our own ID
-	// refreshes them all (libtorrent looks up its own ID too, while its
-	// table is shallow). Its timer is that bucket's alone, an approximation:
+	// The last bucket stands for every one deeper: a lookup toward our own ID
+	// refreshes them all (libtorrent's does too, while its table is
+	// shallow). Its timer is that bucket's alone, an approximation:
 	// the deeper ones it covers aren't stamped. It's checked first, so after
 	// a partition our neighbourhood is refreshed before the rest.
 	d := t.refreshDepth()
+	if t.lastDue {
+		// The last bucket's own range, refused for want of a slot.
+		if n.startInternal(now, t, findNode, t.randomIDInBucket(d-1, n.cfg.Rand), record{}) != nil {
+			t.lastDue = false
+		}
+		return
+	}
 	for j := range d {
 		i := (d - 1 + j) % d // d-1 first, then 0, 1, ...
 		if now.Sub(t.buckets[i].changed) < n.cfg.RefreshInterval {
 			continue
 		}
-		t.buckets[i].changed = now
+		// A bucket is due until its refresh starts, so a lookup refused
+		// for want of a slot is tried again on a later pass.
 		if i == d-1 {
-			n.startInternal(now, t, findNode, t.self, record{})
-			if i > 0 {
+			// One lookup in its own range covers the rest.
+			if n.startInternal(now, t, findNode, t.nearSelf(n.cfg.Rand), record{}) == nil {
 				break
 			}
-			// A table in one bucket: its far half is refreshed too.
+			t.buckets[i].changed = now
+			t.lastDue = n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{}) == nil
+			break
 		}
-		n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{})
+		if n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{}) != nil {
+			t.buckets[i].changed = now
+		}
 		break
 	}
 }

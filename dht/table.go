@@ -41,6 +41,9 @@ type table struct {
 	// byIP indexes live entries by IP, or by full address when unrestricted.
 	byIP   map[netip.AddrPort]*entry
 	prefix map[ipPrefix]int
+	// lastDue is set when the refresh of the last bucket's own range was
+	// refused for want of a lookup slot.
+	lastDue bool
 }
 
 func newTable(self krpc.NodeID, k int, unrestricted bool, accept func(krpc.NodeID, netip.Addr) bool) *table {
@@ -342,6 +345,17 @@ func (t *table) randomIDInBucket(i int, r *rand.Rand) krpc.NodeID {
 		case r.IntN(2) == 1:
 			id[j/8] ^= bit
 		}
+	}
+	return id
+}
+
+// nearSelf is our own ID with its last 4 bytes random: a lookup toward it
+// finds our closest nodes without querying for our ID itself, which
+// libtorrent never does (make_id_secret).
+func (t *table) nearSelf(r *rand.Rand) krpc.NodeID {
+	id := t.self
+	for i := 16; i < 20; i++ {
+		id[i] = byte(r.IntN(256))
 	}
 	return id
 }
