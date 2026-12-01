@@ -338,7 +338,7 @@ func (n *Node) Rejoin(now time.Time, contacts []krpc.NodeInfo) (OpID, error) {
 func (n *Node) selfLookup(now time.Time, seeds []krpc.NodeInfo) (OpID, error) {
 	op, err := n.start(now, n.primary, findNode, n.cfg.ID, record{}, seeds, false)
 	if err == nil {
-		n.primary.selfRefreshed = now
+		n.primary.selfRefreshed, n.primary.selfDue = now, false
 	}
 	return op, err
 }
@@ -510,7 +510,7 @@ func (n *Node) finish(now time.Time, l *lookup) {
 	l.finished = true
 	switch l.kind {
 	case findNode:
-		if commonPrefix(l.target, l.t.self) >= 128 {
+		if commonPrefix(l.target, l.t.self) >= 128 && len(l.closestResponded(1)) > 0 {
 			// Our neighbourhood is found and the table's depth known: fill
 			// its far buckets.
 			l.t.markFill(now, false)
@@ -733,7 +733,7 @@ func (n *Node) handleQuery(now time.Time, from netip.AddrPort, q *krpc.Msg) {
 		return
 	}
 	t := n.tableFor(q.A.ID)
-	if !q.RO && t.wantsVerify(q.A.ID, from) && n.verifying() < 8 {
+	if !q.RO && t.wantsVerify(q.A.ID, from) && n.verifying() < 8 && !n.pending(from) {
 		n.send(now, from, "ping", krpc.Args{}, &txn{kind: txPing, verify: true})
 	}
 	r := krpc.Msg{T: q.T, Y: krpc.Response, IP: from, V: n.cfg.Version, R: krpc.Return{ID: n.cfg.ID, P: int(from.Port())}}
@@ -1165,7 +1165,7 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 		// Refused for want of a slot: still due, and a single query meanwhile.
 	} else if t.fillDue {
 		d := t.refreshDepth() // as deep as the table is now, not when marked
-		for t.fillNext < d-1 && !t.fillAll && len(t.buckets[t.fillNext].nodes) >= t.k {
+		for t.fillNext < d-1 && !t.fillAll && t.live(t.fillNext) >= t.k {
 			t.fillNext++
 		}
 		if t.fillNext >= d-1 {

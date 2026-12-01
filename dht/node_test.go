@@ -689,6 +689,7 @@ func TestFillPass(t *testing.T) {
 	// A lookup toward our own ID finishing marks a pass over the table as
 	// deep as it is then: buckets 6 and 7 have room, short of the last, 8.
 	l := n.startInternal(t0, n.main, findNode, n.main.nearSelf(n.cfg.Rand), record{})
+	l.cands[0].state = responded
 	n.finish(t0, l)
 	n.lookups = nil
 	_, _ = n.Drain()
@@ -713,8 +714,8 @@ func TestFillPass(t *testing.T) {
 	refreshSends(t, n, part) // bucket 0
 	n.main.filled = part.Add(-n.cfg.RefreshInterval)
 	n.lookups = nil
-	if refreshSends(t, n, part.Add(n.cfg.MaintenanceInterval)); len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 0 {
-		t.Fatal("the interval's pass skipped full buckets while a pass of every bucket was under way")
+	if refreshSends(t, n, part.Add(n.cfg.MaintenanceInterval)); len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 1 {
+		t.Fatal("the interval's pass restarted, or skipped full buckets, while a pass of every bucket was under way")
 	}
 }
 
@@ -746,5 +747,55 @@ func TestStalePingsLeaveVerification(t *testing.T) {
 	n.refreshReply(t0.Add(time.Second), &krpc.Msg{R: krpc.Return{Nodes: []krpc.NodeInfo{room}}})
 	if sends, _ := n.Drain(); len(sends) != 1 || sends[0].To != room.Addr {
 		t.Fatal("stale pings used up the budget for verifying referrals")
+	}
+}
+
+func TestFillPassRules(t *testing.T) {
+	r := rng(151)
+	n := New(Config{ID: outsiderID(r), Rand: rng(152), Unrestricted: true, QuestionableAfter: 4 * time.Hour})
+	for b := range 6 {
+		for i := range 8 {
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+		}
+	}
+	n.main.selfRefreshed, n.main.filled = t0, t0
+	// A lookup toward our own ID that got no answer marks no pass.
+	l := n.startInternal(t0, n.main, findNode, n.main.nearSelf(n.cfg.Rand), record{})
+	n.finish(t0, l)
+	n.lookups = nil
+	if n.main.fillDue {
+		t.Fatal("a lookup toward our own ID with no answer marked a fill pass")
+	}
+	// A bucket of k nodes, two of them failing, has room.
+	for _, e := range n.main.buckets[2].nodes[:2] {
+		e.fails = 1
+	}
+	n.main.markFill(t0, false)
+	_, _ = n.Drain()
+	if refreshSends(t, n, t0.Add(time.Second)); len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 2 {
+		t.Fatal("the fill pass skipped a bucket whose failing nodes leave it room")
+	}
+
+	// Rejoin after a partition is the lookup toward our own ID it asks for.
+	n.lookups = nil
+	n.onPartition(t0)
+	if _, err := n.Rejoin(t0, []krpc.NodeInfo{{ID: outsiderID(r), Addr: addr(500)}}); err != nil {
+		t.Fatal(err)
+	}
+	if n.main.selfDue {
+		t.Fatal("Rejoin left the partition's lookup toward our own ID due")
+	}
+}
+
+func TestQuerierVerifiedOnce(t *testing.T) {
+	r := rng(161)
+	n := New(Config{ID: outsiderID(r), Rand: rng(162)})
+	from := netip.MustParseAddrPort("9.9.9.9:6881")
+	id := outsiderID(r)
+	for range 3 {
+		query(t, n, from, krpc.Msg{Q: "ping", A: krpc.Args{ID: id}})
+	}
+	if n.verifying() != 1 {
+		t.Fatalf("%d verification pings to a querier that queried 3 times, want 1", n.verifying())
 	}
 }

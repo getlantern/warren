@@ -367,14 +367,29 @@ func (t *table) nearSelf(r *rand.Rand) krpc.NodeID {
 }
 
 // markFill asks for a fill pass. With all (after a partition, and while
-// isolated) it covers every bucket, after a lookup toward our own ID; a
-// pass of every bucket still under way stays one.
+// isolated) it covers every bucket, after a lookup toward our own ID. A
+// pass still under way carries on where it is, and stays one of every
+// bucket if it was.
 func (t *table) markFill(now time.Time, all bool) {
 	t.fillAll = all || (t.fillDue && t.fillAll)
-	t.fillDue, t.fillNext, t.filled = true, 0, now
+	if !t.fillDue { // a pass under way goes on as deep as the table is
+		t.fillNext = 0
+	}
+	t.fillDue, t.filled = true, now
 	if all {
 		t.selfDue = true
 	}
+}
+
+// live is how many of bucket i's nodes have no failures outstanding.
+func (t *table) live(i int) int {
+	n := 0
+	for _, e := range t.buckets[i].nodes {
+		if e.fails == 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // nextRefresh is the entry maintenance queries next, as libtorrent's
