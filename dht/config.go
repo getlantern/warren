@@ -65,9 +65,16 @@ type Config struct {
 	// ShortTimeout is the most a lookup query may go unanswered before the
 	// lookup stops counting it as active and widens: the node adapts it to
 	// measured round trips, down to 250 ms.
-	ShortTimeout        time.Duration
-	LookupTimeout       time.Duration
-	MaxLookups          int
+	ShortTimeout  time.Duration
+	LookupTimeout time.Duration
+	MaxLookups    int
+	// MaxCandidates bounds a lookup's candidate list. A full list takes a
+	// newcomer only in place of a failed one or an unqueried farthest, so
+	// it must not fill with nodes answered or in flight: zero means 512,
+	// room for a wide lookup's referrals (41 queries at Alpha 12's p90, up
+	// to 8 each). At 128 such a lookup filled up, refused every nearer
+	// referral, and settled short of the nodes holding the value
+	// (DESIGN.md, *Lookup parallelism*).
 	MaxCandidates       int
 	MaxTransactions     int
 	MaxItems            int
@@ -112,7 +119,7 @@ func (c *Config) setDefaults() {
 	def(&c.Alpha, 5)
 	def(&c.MaxInflight, 16)
 	def(&c.MaxLookups, 16)
-	def(&c.MaxCandidates, 128)
+	def(&c.MaxCandidates, 512)
 	// Room for every lookup's queries in flight, plus puts, keepalives and
 	// offers.
 	// Transaction IDs are 16 bits; stay well inside them.

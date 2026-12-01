@@ -253,3 +253,72 @@ func TestFailingEntryMoveRevalidated(t *testing.T) {
 		t.Fatal("old address still indexed after the move")
 	}
 }
+
+// TestWideLookupTakesNearer: by default a lookup that has queried as
+// widely as one at Alpha 12 does (some 300 candidates, all asked) still
+// has room for a nearer referral.
+func TestWideLookupTakesNearer(t *testing.T) {
+	r := rng(66)
+	n := New(Config{ID: outsiderID(r), Rand: rng(67), Unrestricted: true})
+	target := outsiderID(r)
+	l := &lookup{t: n.main, target: target, ips: map[netip.AddrPort]bool{}, pfx: map[ipPrefix]int{}}
+	for i := range 300 {
+		id := target
+		id[0] ^= 0x80
+		id[1], id[2] = byte(i>>8), byte(i)
+		l.add(n, id, true, addr(i+1))
+		c := l.byAddr(addr(i + 1))
+		if c == nil {
+			t.Fatalf("candidate %d refused with %d held", i+1, len(l.cands))
+		}
+		c.state = responded
+	}
+	near := target
+	near[19] ^= 1
+	l.add(n, near, true, addr(1000))
+	if l.byAddr(addr(1000)) == nil {
+		t.Fatalf("a nearer referral was refused by a lookup holding %d candidates", len(l.cands))
+	}
+}
+
+// TestFullListGivesUpFailed: a full list gives a newcomer the farthest
+// failed candidate's place (its own state no matter), so failures can't
+// fill it; that one stays known, not added back; and a list with none
+// failed and an answered farthest still refuses.
+func TestFullListGivesUpFailed(t *testing.T) {
+	r := rng(68)
+	n := New(Config{ID: outsiderID(r), Rand: rng(69), MaxCandidates: 4, Unrestricted: true})
+	target := outsiderID(r)
+	at := func(b byte) krpc.NodeID {
+		id := target
+		id[0] ^= 0x80
+		id[1] = target[1] ^ b
+		return id
+	}
+	l := &lookup{t: n.main, target: target, ips: map[netip.AddrPort]bool{}, pfx: map[ipPrefix]int{}}
+	for i, st := range []candState{responded, failed, responded, responded} {
+		l.add(n, at(byte(i+1)), true, addr(i+1))
+		l.byAddr(addr(i + 1)).state = st
+	}
+	l.add(n, at(0x40), true, addr(10)) // farther than all
+	if l.byAddr(addr(10)) == nil || l.byAddr(addr(2)) != nil || len(l.cands) != 4 {
+		t.Fatal("a full list didn't give the failed candidate's place to a newcomer")
+	}
+	l.add(n, at(0x30), true, addr(2))
+	if l.byAddr(addr(2)) != nil {
+		t.Fatal("an evicted failed candidate came back")
+	}
+	// A failed candidate goes before an unqueried farthest, a nearer
+	// newcomer notwithstanding.
+	l.byAddr(addr(3)).state = failed
+	l.byAddr(addr(10)).state = unqueried
+	l.add(n, at(0x05), true, addr(12))
+	if l.byAddr(addr(3)) != nil || l.byAddr(addr(10)) == nil || l.byAddr(addr(12)) == nil || len(l.cands) != 4 {
+		t.Fatal("an unqueried candidate went before a failed one, or the newcomer wasn't taken")
+	}
+	l.byAddr(addr(10)).state = responded
+	l.add(n, at(0x20), true, addr(11))
+	if l.byAddr(addr(11)) != nil || len(l.cands) != 4 {
+		t.Fatal("a full list with none failed took a newcomer")
+	}
+}

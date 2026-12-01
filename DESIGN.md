@@ -553,9 +553,14 @@ iPhoneOS SDK). These are Go heap and stack figures, what warren allocates; the
 process's `phys_footprint`, which jetsam judges, also counts the runtime and
 native memory, and needs a device.
 
-The DHT is effectively free. The transfer cost is the receive buffer, about
-3.8 MiB per end with caps versus about 12 MiB with the defaults, so **the caps
-are mandatory**. They still allow about 100 Mbps at 200 ms round-trip time.
+The DHT is effectively free at rest. A lookup's candidate list holds up to
+`MaxCandidates` (512) entries, so 16 concurrent lookups at worst hold about
+8,000 candidates, roughly 1.5 MiB, plus the addresses of failed candidates
+given up (kept so they aren't asked again, one per query that failed); the
+measurements above are of an idle node. The transfer cost is the receive
+buffer, about 3.8 MiB per end with caps versus about 12 MiB with the defaults,
+so **the caps are mandatory**. They still allow about 100 Mbps at 200 ms
+round-trip time.
 
 **Open files.** The open and birthday strategies want up to 64 extra sockets
 a punch, and with `MaxInbound` inbound punches over two families an
@@ -928,15 +933,39 @@ found get:
 libtorrent took 477 to 622 ms across the same runs and found every value.
 At 5, a hit is about 10 % faster at the median and 13 % at p90, for about
 half again the queries, missing no more values than 3 did (one run each, so
-a difference of a value or two is noise). Past it warren starts missing
-values that libtorrent, sending as many queries, finds: at 12 it matches
-libtorrent's queries and in flight and comes within 100 ms of it, but loses
-one get in five. Counting only responders toward K (libtorrent's frontier
-rule, tried as an option) changed in flight and queries by at most one at
-any `Alpha`, so it wasn't kept. The default applies to every lookup,
-internal ones included (bucket refreshes, republishes), so their queries
-rise by about half too; what that costs a read-only phone in an hour hasn't
-been measured.
+a difference of a value or two is noise). Past it warren missed values that
+libtorrent, sending as many queries, found (at 12, one get in five), from a
+candidate-list limit raised since (below). Counting only responders toward
+K (libtorrent's frontier rule, tried as an option) changed in flight and
+queries by at most one at any `Alpha`, so it wasn't kept. The default
+applies to every lookup, internal ones included (bucket refreshes,
+republishes), so their queries rise by about half too; what that costs a
+read-only phone in an hour hasn't been measured.
+
+Why: a lookup held at most `MaxCandidates` (128) candidates, and a full
+list took a new one only in place of an unqueried farthest. A wide lookup's
+replies (at 12, a median of 33 queries and a p90 of 41, up to 8 referrals
+each) filled the list, its far end with nodes already queried, so every
+nearer referral after was refused and the lookup settled on the closest it
+had, short of the nodes holding the value. `MaxCandidates` is now 512, room
+for a wide lookup's referrals, and a full list gives a newcomer the
+farthest failed candidate's place first (never asked again, nor in a
+frontier or a put's replicas), so where queries mostly fail failures can't
+fill it, then an unqueried farthest's as before; a broader policy, giving
+up answered candidates too, was tried first, and every version of it traded
+one loss (a nearer referral refused, a domestic replica dropped) for
+another. Rerun with it, one run each with libtorrent alongside (whose own
+median moved between 479 and 662 ms across the runs, so the ratio is the
+measure), warren found every value at 5, 8 and 12:
+
+| warren | ms to the value | against libtorrent | queries | most in flight |
+|---|---|---|---|---|
+| `Alpha` 5 | 827 | 1.71 times | 20 | 8 |
+| `Alpha` 8 | 712 | 1.49 times | 28 | 12 |
+| `Alpha` 12 | 820 | 1.24 times | 37 | 16 |
+
+An earlier run at 12 had it at 1.06 times (536 against 506 ms): one run
+each is noisy, but the order holds.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1315,13 +1344,15 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       cap (65536) from any one peer.
       Members fetch only what they're asked to.
 
-**B. DHT speed** (*Performance against libtorrent*): the hit median is
-still about twice libtorrent's on the earlier network. Larger far buckets
+**B. DHT speed** (*Performance against libtorrent*): larger far buckets
 were tried (*Larger far buckets*) and not kept; lookup traces (*Lookup
-traces*) showed libtorrent sends more at once, and `Alpha` is now 5
-(*Lookup parallelism*). Next: why warren loses values at higher `Alpha`
-when libtorrent, sending as many queries, doesn't, by tracing the gets that
-end empty. That's the rest of the gap. Preferring low-RTT nodes and
+traces*) showed libtorrent sends more at once; `Alpha` is now 5, and the
+candidate-list limit that lost values at higher `Alpha` is raised (*Lookup
+parallelism*), after which warren found every value at each `Alpha` tried
+(5, 8 and 12), and at 12 comes within 1.06 to 1.24 times libtorrent's
+median. Next: choose the default `Alpha` from 5, 8 and 12, weighing latency
+against queries per lookup (20 at 5, 28 at 8, 37 at 12), and measure what
+internal lookups cost a read-only phone. Preferring low-RTT nodes and
 evicting only after two failures come after. Independent of A, so it fills
 the time while step A3's reviews run.
 
