@@ -82,8 +82,10 @@ type Config struct {
 	ItemLifetime      time.Duration
 	RepublishInterval time.Duration
 	// RefreshInterval is how often maintenance looks up toward our own ID
-	// while the table is shallow, as libtorrent does every 10 minutes.
-	// Otherwise it queries one node a MaintenanceInterval.
+	// while the table is shallow, as libtorrent does every 10 minutes, and
+	// runs a fill pass: a lookup in each far bucket with fewer than K live
+	// nodes (in every bucket while isolated). Between them it queries one
+	// node a MaintenanceInterval.
 	RefreshInterval     time.Duration
 	QuestionableAfter   time.Duration
 	MaintenanceInterval time.Duration

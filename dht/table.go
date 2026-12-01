@@ -46,12 +46,13 @@ type table struct {
 	// and selfDue asks for that lookup next (after a partition).
 	selfRefreshed time.Time
 	selfDue       bool
-	// sweep is how many buckets, from 0, are still to be refreshed by a
-	// lookup: every one after a partition (sweepAll), else those not full.
-	// swept is when that sweep was marked.
-	sweep    int
-	sweepAll bool
-	swept    time.Time
+	// fillDue asks for a fill pass: a lookup in each bucket short of the
+	// last with fewer than k live nodes, or every one (fillAll), from
+	// fillNext up. filled is when it was last marked.
+	fillDue  bool
+	fillAll  bool
+	fillNext int
+	filled   time.Time
 }
 
 func newTable(self krpc.NodeID, k int, unrestricted bool, accept func(krpc.NodeID, netip.Addr) bool) *table {
@@ -365,10 +366,12 @@ func (t *table) nearSelf(r *rand.Rand) krpc.NodeID {
 	return id
 }
 
-// markSweep asks for a lookup in each bucket short of the last that isn't
-// full, or with all, in every one, after a lookup toward our own ID.
-func (t *table) markSweep(now time.Time, all bool) {
-	t.sweep, t.sweepAll, t.swept = max(t.refreshDepth()-1, 0), all, now
+// markFill asks for a fill pass. With all (after a partition, and while
+// isolated) it covers every bucket, after a lookup toward our own ID; a
+// pass of every bucket still under way stays one.
+func (t *table) markFill(now time.Time, all bool) {
+	t.fillAll = all || (t.fillDue && t.fillAll)
+	t.fillDue, t.fillNext, t.filled = true, 0, now
 	if all {
 		t.selfDue = true
 	}

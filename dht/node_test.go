@@ -412,7 +412,7 @@ func TestSingleRefresh(t *testing.T) {
 	}
 	queried := map[netip.AddrPort]bool{}
 	now := t0.Add(time.Second)
-	n.main.swept = now // the fill pass is tested below
+	n.main.filled = now // the fill pass is tested below
 	for tick := range len(byAddr) {
 		ms := refreshSends(t, n, now.Add(time.Duration(tick)*n.cfg.MaintenanceInterval))
 		if len(n.lookups) != 0 || len(ms) != 1 {
@@ -450,11 +450,11 @@ func TestSingleRefresh(t *testing.T) {
 		t.Fatalf("%d nodes queried, want each of %d once", len(queried), len(byAddr))
 	}
 	// Every RefreshInterval, a lookup in each bucket short of the last, 24,
-	// that isn't full: 20 to 23, a tick each.
+	// with fewer than k live nodes: 20 to 23, a tick each.
 	fill := now.Add(n.cfg.RefreshInterval)
-	for i := 23; i >= 20; i-- {
+	for i := 20; i <= 23; i++ {
 		n.lookups = nil
-		refreshSends(t, n, fill.Add(time.Duration(23-i)*n.cfg.MaintenanceInterval))
+		refreshSends(t, n, fill.Add(time.Duration(i-20)*n.cfg.MaintenanceInterval))
 		if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != i {
 			t.Fatalf("%d lookups where one filling bucket %d was due", len(n.lookups), i)
 		}
@@ -499,9 +499,9 @@ func TestSingleRefresh(t *testing.T) {
 	if refreshSends(t, n, part); len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
 		t.Fatal("after a partition, the deep table wasn't refreshed by a lookup toward our own ID")
 	}
-	for i := 23; i >= 0; i-- {
+	for i := 0; i <= 23; i++ {
 		n.lookups = nil
-		refreshSends(t, n, part.Add(time.Duration(24-i)*n.cfg.MaintenanceInterval))
+		refreshSends(t, n, part.Add(time.Duration(i+1)*n.cfg.MaintenanceInterval))
 		if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != i {
 			t.Fatalf("after a partition, %d lookups where one in bucket %d was due", len(n.lookups), i)
 		}
@@ -611,9 +611,9 @@ func TestRefusedRefreshLookupStaysDue(t *testing.T) {
 	if refreshSends(t, n, now.Add(n.cfg.MaintenanceInterval)); len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
 		t.Fatal("the refused lookup toward our own ID didn't start once a slot was free")
 	}
-	sweep := n.main.sweep
-	if refreshSends(t, n, now.Add(2*n.cfg.MaintenanceInterval)); n.main.sweep != sweep {
-		t.Fatal("a sweep lookup refused for want of a slot was counted as done")
+	next := n.main.fillNext
+	if refreshSends(t, n, now.Add(2*n.cfg.MaintenanceInterval)); n.main.fillNext != next {
+		t.Fatal("a fill lookup refused for want of a slot was counted as done")
 	}
 }
 
@@ -658,5 +658,93 @@ func TestRefreshPingsSparingly(t *testing.T) {
 	deep.main.heard(near, addr(999), t0)
 	if ms := refreshSends(t, deep, t0.Add(time.Second)); len(ms) != 1 || ms[0].Q != "ping" {
 		t.Fatal("the node sharing 159 bits wasn't pinged")
+	}
+}
+
+func TestFillPass(t *testing.T) {
+	r := rng(121)
+	n := New(Config{ID: outsiderID(r), Rand: rng(122), Unrestricted: true, QuestionableAfter: 4 * time.Hour})
+	// At the first tick the table is one node deep: the pass marked then
+	// covers nothing.
+	n.main.heard(n.main.randomIDInBucket(0, r), addr(1), t0)
+	n.main.selfRefreshed = t0 // as after a bootstrap: no lookup toward our ID due
+	refreshSends(t, n, t0)
+	if n.main.fillDue {
+		t.Fatal("a pass over a one-bucket table was still due")
+	}
+	n.lookups = nil
+	for b := range 6 {
+		for i := range 8 {
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+2), t0)
+		}
+	}
+	for b, c := range map[int]int{6: 2, 7: 2, 8: 2, 9: 2, 10: 1, 11: 1, 12: 1} {
+		for i := range c {
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(100+10*b+i), t0)
+		}
+	}
+	if d := n.main.refreshDepth(); d != 9 {
+		t.Fatalf("refresh depth %d, want 9", d)
+	}
+	// A lookup toward our own ID finishing marks a pass over the table as
+	// deep as it is then: buckets 6 and 7 have room, short of the last, 8.
+	l := n.startInternal(t0, n.main, findNode, n.main.nearSelf(n.cfg.Rand), record{})
+	n.finish(t0, l)
+	n.lookups = nil
+	_, _ = n.Drain()
+	for i := 6; i <= 7; i++ {
+		n.lookups = nil
+		refreshSends(t, n, t0.Add(time.Duration(i)*n.cfg.MaintenanceInterval))
+		if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != i {
+			t.Fatalf("%d lookups where one filling bucket %d was due", len(n.lookups), i)
+		}
+	}
+	n.lookups = nil
+	if refreshSends(t, n, t0.Add(8*n.cfg.MaintenanceInterval)); len(n.lookups) != 0 {
+		t.Fatal("the fill pass went on past the buckets with room")
+	}
+
+	// A pass of every bucket after a partition isn't cut down to the
+	// buckets with room when the interval comes round.
+	n.lookups = nil
+	part := t0.Add(time.Hour)
+	n.onPartition(part)
+	n.main.selfDue = false
+	refreshSends(t, n, part) // bucket 0
+	n.main.filled = part.Add(-n.cfg.RefreshInterval)
+	n.lookups = nil
+	if refreshSends(t, n, part.Add(n.cfg.MaintenanceInterval)); len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 0 {
+		t.Fatal("the interval's pass skipped full buckets while a pass of every bucket was under way")
+	}
+}
+
+func TestSelfLookupStampedOnlyWhenStarted(t *testing.T) {
+	r := rng(131)
+	n := New(Config{ID: outsiderID(r), Rand: rng(132), Unrestricted: true, MaxLookups: 1})
+	n.lookups = []*lookup{{}}
+	if _, err := n.Rejoin(t0, []krpc.NodeInfo{{ID: outsiderID(r), Addr: addr(1)}}); err == nil {
+		t.Fatal("Rejoin started with no lookup slot")
+	}
+	if !n.main.selfRefreshed.IsZero() {
+		t.Fatal("a refused Rejoin counted as a lookup toward our own ID")
+	}
+}
+
+func TestStalePingsLeaveVerification(t *testing.T) {
+	r := rng(141)
+	n := New(Config{ID: outsiderID(r), Rand: rng(142), Unrestricted: true})
+	for b := range 5 {
+		for i := range 8 {
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+		}
+	}
+	n.health.suspected = true
+	n.health.since = t0.Add(time.Second)
+	n.maintainTable(t0.Add(time.Second), n.main) // 8 stale pings
+	_, _ = n.Drain()
+	room := krpc.NodeInfo{ID: n.main.randomIDInBucket(30, r), Addr: addr(900)}
+	n.refreshReply(t0.Add(time.Second), &krpc.Msg{R: krpc.Return{Nodes: []krpc.NodeInfo{room}}})
+	if sends, _ := n.Drain(); len(sends) != 1 || sends[0].To != room.Addr {
+		t.Fatal("stale pings used up the budget for verifying referrals")
 	}
 }
