@@ -998,26 +998,25 @@ about 7,000 queries an hour on an idle phone (*Single refresh*).
 **Single refresh (built).** Maintenance refreshes the table as libtorrent
 does (`node::tick`, `routing_table::next_refresh`,
 `node::send_single_refresh`): each 5-second tick it queries one node, the
-deepest never queried, else the one queried least recently. If that node's
-bucket is full (K live nodes and K in its replacement cache,
-`routing_table::is_full`; the last bucket holds every deeper one, but a
-node deeper than it is judged by its own bucket, which libtorrent's table
-doesn't have, so never full) it's a ping; otherwise it's a `get_peers` for
-a target sharing one more bit with our ID than the node's bucket in that
-table does (a node deeper than its last bucket, perhaps one mimicking IDs
-near ours, counts as in the last, so its target is no nearer us than
-libtorrent's), so the node answers with the nodes it knows of nearer us.
-Nodes in the answer whose bucket has room are pinged (up to half of the
-verification pings in flight, leaving the rest to unknown queriers, and
-none to an address already awaiting an answer; maintenance's pings of stale
-nodes don't count, and a querier is verified once however many ports it
-queries from), and enter the table only once they answer, as libtorrent
-takes them in unconfirmed. A full lookup toward our own ID (its last 4
-bytes random, a `Bootstrap` or `Rejoin` too, as libtorrent's bootstrap)
-runs only every `RefreshInterval` (now 10 minutes, as libtorrent's) while
-the table is shallow, libtorrent's `depth()` under 4, or the node isolated,
-and after a partition; a bootstrap or rejoin counts as one for the primary
-table. Single refreshes alone left tables a third smaller in the shutdown
+deepest never queried, else the one queried least recently. The node's
+bucket is its bucket in a libtorrent table, which ends at the refresh
+depth: the last holds every deeper node, so a node deeper than it, perhaps
+one mimicking IDs near ours, counts as in the last. If that bucket is full
+(K live nodes and K in its replacement cache, `routing_table::is_full`)
+it's a ping; otherwise it's a `get_peers` for a target sharing one more bit
+with our ID than that bucket does, never nearer us than libtorrent's, so
+the node answers with the nodes it knows of nearer us. Nodes in the answer
+whose bucket has room are pinged (up to half of the verification pings in
+flight, leaving the rest to unknown queriers, and none to an address
+already awaiting an answer; maintenance's pings of stale nodes don't count,
+and a querier is verified once however many ports it queries from), and
+enter the table only once they answer, as libtorrent takes them in
+unconfirmed. A full lookup toward our own ID (its last 4 bytes random, a
+`Bootstrap` or `Rejoin` too, as libtorrent's bootstrap) runs only every
+`RefreshInterval` (now 10 minutes, as libtorrent's) while the table is
+shallow, libtorrent's `depth()` under 4, or the node isolated, and after a
+partition; a bootstrap or rejoin counts as one for the primary table.
+Single refreshes alone left tables a third smaller in the shutdown
 simulation (30 nodes against 46, half as many domestic), and over ten seeds
 lost the record for up to 9 of 20 domestic readers where main lost none:
 they fill deeper buckets, never far ones, which libtorrent fills from
