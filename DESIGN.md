@@ -904,12 +904,39 @@ only, as the bench binds them), p50 / p90:
 The rehit phase, after the misses, has the same shape (925 against 364 ms;
 4 against 16 queries in the first 100 ms). libtorrent is faster by sending
 more at once: it opens 10 to 16 queries in the first 100 ms where warren
-opens its `Alpha` of 3, keeps about three times as many in flight, and pays
-for it in twice the queries and three times the unanswered ones. Round
-trips are close, and its first responders are nearer the target,
-consistent with sampling many more nodes at the start rather than a better
-table. warren's lookups rarely reach their in-flight cap (16): what holds
-them back is how few they start and how slowly they widen.
+opens its `Alpha` of 3 (raised to 5 since, see *Lookup parallelism*), keeps
+about three times as many in flight, and pays for it in twice the queries
+and three times the unanswered ones. Round trips are close, and its first
+responders are nearer the target, consistent with sampling many more nodes
+at the start rather than a better table. warren's lookups rarely reach
+their in-flight cap (16): what holds them back is how few they start and
+how slowly they widen.
+
+**Lookup parallelism (built).** `Alpha` defaults to 5, from 3. Swept live
+with `-trace`, one run at a time with libtorrent alongside as a check on
+the network (on Starlink, so slower overall than the runs above; one run
+each, of the up to 150 items a run's storer manages to store), p50 per
+found get:
+
+| warren | ms to the value | queries | most in flight | found |
+|---|---|---|---|---|
+| `Alpha` 3 | 916 | 13 | 5 | 146 of 148 |
+| `Alpha` 5 | 818 | 19 | 8 | 149 of 149 |
+| `Alpha` 8 | 728 | 28 | 11 | 141 of 150 |
+| `Alpha` 12 | 595 | 32 | 15 | 121 of 150 |
+
+libtorrent took 477 to 622 ms across the same runs and found every value.
+At 5, a hit is about 10 % faster at the median and 13 % at p90, for about
+half again the queries, missing no more values than 3 did (one run each, so
+a difference of a value or two is noise). Past it warren starts missing
+values that libtorrent, sending as many queries, finds: at 12 it matches
+libtorrent's queries and in flight and comes within 100 ms of it, but loses
+one get in five. Counting only responders toward K (libtorrent's frontier
+rule, tried as an option) changed in flight and queries by at most one at
+any `Alpha`, so it wasn't kept. The default applies to every lookup,
+internal ones included (bucket refreshes, republishes), so their queries
+rise by about half too; what that costs a read-only phone in an hour hasn't
+been measured.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1289,15 +1316,14 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       Members fetch only what they're asked to.
 
 **B. DHT speed** (*Performance against libtorrent*): the hit median is
-still about twice libtorrent's. Larger far buckets were tried (*Larger far
-buckets*) and not kept, and lookup traces (*Lookup traces*) show where the
-gap is: libtorrent opens 10 to 16 queries in a lookup's first 100 ms to
-warren's 3, and keeps about three times as many in flight. Next, raise
-warren's starting parallelism (`Alpha`, and how fast a lookup widens),
-measured with `-trace` against libtorrent, weighing each step's latency
-against the queries and timeouts it adds, which on phones are data and
-battery. Preferring low-RTT nodes and evicting only after two failures come
-after. Independent of A, so it fills the time while step A3's reviews run.
+still about twice libtorrent's on the earlier network. Larger far buckets
+were tried (*Larger far buckets*) and not kept; lookup traces (*Lookup
+traces*) showed libtorrent sends more at once, and `Alpha` is now 5
+(*Lookup parallelism*). Next: why warren loses values at higher `Alpha`
+when libtorrent, sending as many queries, doesn't, by tracing the gets that
+end empty. That's the rest of the gap. Preferring low-RTT nodes and
+evicting only after two failures come after. Independent of A, so it fills
+the time while step A3's reviews run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
