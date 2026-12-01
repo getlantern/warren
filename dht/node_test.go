@@ -253,3 +253,26 @@ func TestFailingEntryMoveRevalidated(t *testing.T) {
 		t.Fatal("old address still indexed after the move")
 	}
 }
+
+// TestWideLookupTakesNearer: by default a lookup that has queried as
+// widely as one at Alpha 12 does (some 300 candidates, all asked) still
+// has room for a nearer referral.
+func TestWideLookupTakesNearer(t *testing.T) {
+	r := rng(66)
+	n := New(Config{ID: outsiderID(r), Rand: rng(67), Unrestricted: true})
+	target := outsiderID(r)
+	l := &lookup{t: n.main, target: target, ips: map[netip.AddrPort]bool{}, pfx: map[ipPrefix]int{}}
+	for i := range 300 {
+		id := target
+		id[0] ^= 0x80
+		id[1], id[2] = byte(i>>8), byte(i)
+		l.add(n, id, true, addr(i+1))
+		l.cands[len(l.cands)-1].state = responded
+	}
+	near := target
+	near[19] ^= 1
+	l.add(n, near, true, addr(1000))
+	if l.byAddr(addr(1000)) == nil {
+		t.Fatalf("a nearer referral was refused by a lookup holding %d candidates", len(l.cands))
+	}
+}
