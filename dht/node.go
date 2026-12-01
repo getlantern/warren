@@ -98,6 +98,7 @@ const (
 	txKeepalive
 	txOffer
 	txAnswerToken
+	txRefresh
 )
 
 type txn struct {
@@ -639,6 +640,28 @@ func (n *Node) handleReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
 		n.offerAcked(now, t.signal, t.attempt, m.Y == krpc.Response)
 	case txAnswerToken:
 		n.answerToken(now, from, m, t.session)
+	case txRefresh:
+		if m.Y == krpc.Response {
+			n.refreshReply(now, m)
+		}
+	}
+}
+
+// refreshReply verifies the nodes a refresh query was told of that the table
+// has room for, as libtorrent's heard_about takes them in unconfirmed: each
+// enters only once it answers.
+func (n *Node) refreshReply(now time.Time, m *krpc.Msg) {
+	for _, ni := range slices.Concat(m.R.Nodes, m.R.Nodes6) {
+		a := netip.AddrPortFrom(ni.Addr.Addr().Unmap(), ni.Addr.Port())
+		if !a.Addr().IsValid() || a.Port() == 0 || n.verifying() >= 8 {
+			continue
+		}
+		if n.iso.isolated && !n.isDomestic(a.Addr()) {
+			continue
+		}
+		if n.tableFor(ni.ID).wantsVerify(ni.ID, a) {
+			n.send(now, a, "ping", krpc.Args{}, &txn{kind: txPing})
+		}
 	}
 }
 
@@ -1064,8 +1087,8 @@ func (n *Node) replicateHeld(now time.Time) {
 	}
 }
 
-// onPartition marks every bucket due for refresh (those maintenance
-// refreshes: to the refresh depth, the last toward our own ID) and
+// onPartition makes each table's next maintenance a lookup toward our own
+// ID, which refills it faster than one query a tick, and
 // republishes everything we own, so records move onto the surviving side
 // quickly.
 func (n *Node) onPartition(now time.Time) {
@@ -1073,10 +1096,8 @@ func (n *Node) onPartition(now time.Time) {
 		if t == nil {
 			continue
 		}
-		for i := range t.buckets {
-			t.buckets[i].changed = time.Time{}
-		}
-		t.retry = nil
+		t.selfDue = true
+		t.sweep = max(t.refreshDepth()-1, 0)
 	}
 	for _, o := range n.owned {
 		o.next = now
@@ -1099,41 +1120,38 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 			pings--
 		}
 	})
-	// The last bucket stands for every one deeper: a lookup toward our own ID
-	// refreshes them all (libtorrent's does too, while its table is
-	// shallow). Its timer is that bucket's alone, an approximation:
-	// the deeper ones it covers aren't stamped. It's checked first, so after
-	// a partition our neighbourhood is refreshed before the rest.
-	d := t.refreshDepth()
-	if t.retry != nil {
-		// A refresh refused for want of a slot, to the target it had.
-		if n.startInternal(now, t, findNode, *t.retry, record{}) != nil {
-			t.retry = nil
+	// libtorrent's refresh (node::tick): while the table is shallow, a lookup
+	// toward our own ID every RefreshInterval; otherwise one query a tick, to
+	// the node queried least recently. After a partition, a lookup toward our
+	// own ID and then one per bucket, a tick each, refill it faster.
+	if t.selfDue || (t.ltDepth() < 4 && now.Sub(t.selfRefreshed) >= n.cfg.RefreshInterval) {
+		if n.startInternal(now, t, findNode, t.nearSelf(n.cfg.Rand), record{}) != nil {
+			t.selfRefreshed, t.selfDue = now, false
 		}
 		return
 	}
-	for j := range d {
-		i := (d - 1 + j) % d // d-1 first, then 0, 1, ...
-		if now.Sub(t.buckets[i].changed) < n.cfg.RefreshInterval {
-			continue
+	if t.sweep > 0 {
+		if n.startInternal(now, t, findNode, t.randomIDInBucket(t.sweep-1, n.cfg.Rand), record{}) != nil {
+			t.sweep--
 		}
-		// A bucket is due until its refresh starts, so a lookup refused
-		// for want of a slot is tried again on a later pass.
-		if i == d-1 {
-			// One lookup in its own range covers the rest.
-			if n.startInternal(now, t, findNode, t.nearSelf(n.cfg.Rand), record{}) == nil {
-				break
-			}
-			t.buckets[i].changed = now
-			if target := t.randomIDInBucket(i, n.cfg.Rand); n.startInternal(now, t, findNode, target, record{}) == nil {
-				t.retry = &target
-			}
-			break
-		}
-		if n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{}) != nil {
-			t.buckets[i].changed = now
-		}
-		break
+		return
+	}
+	e := t.nextRefresh(func(e *entry) bool {
+		return !e.lastPing.Equal(now) && (!n.iso.isolated || n.isDomestic(e.addr.Addr()))
+	})
+	if e == nil {
+		return
+	}
+	cp := min(commonPrefix(t.self, e.id), 159)
+	q, a, kind := "ping", krpc.Args{}, txPing
+	if !t.full(cp) {
+		// A target nearer us than the node itself (send_single_refresh): it
+		// answers with the nodes it knows of closer to us.
+		target := t.randomIDFrom(cp+1, n.cfg.Rand)
+		q, a, kind = "get_peers", krpc.Args{InfoHash: &target}, txRefresh
+	}
+	if n.send(now, e.addr, q, a, &txn{kind: kind}) {
+		e.lastQueried, e.lastPing = now, now
 	}
 }
 

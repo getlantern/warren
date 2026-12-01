@@ -357,94 +357,192 @@ func TestRefreshDepth(t *testing.T) {
 	}
 }
 
-// TestMaintenanceRefreshesToRefreshDepth: over a refresh interval of
-// ticks, maintenance starts one lookup per bucket up to the refresh depth,
-// the last first, toward our own ID (which covers every deeper bucket),
-// and none past it, a lone deep node notwithstanding; a table with k or
-// fewer nodes is refreshed by looking up our own ID and its far half.
-func TestMaintenanceRefreshesToRefreshDepth(t *testing.T) {
-	r := rng(71)
-	refreshes := func(n *Node) []krpc.NodeID {
-		start := t0.Add(n.cfg.RefreshInterval) // every bucket due
-		for tick := range 100 {                // under a refresh interval: each bucket once
-			n.maintainTable(start.Add(time.Duration(tick)*n.cfg.MaintenanceInterval), n.main)
-			_, _ = n.Drain()
+// refreshSends runs one maintenance pass and decodes what it sent.
+func refreshSends(t *testing.T, n *Node, now time.Time) []krpc.Msg {
+	t.Helper()
+	n.maintainTable(now, n.main)
+	sends, _ := n.Drain()
+	var ms []krpc.Msg
+	for _, s := range sends {
+		var m krpc.Msg
+		if err := krpc.Unmarshal(s.Data, &m); err != nil {
+			t.Fatal(err)
 		}
-		var targets []krpc.NodeID
-		for _, l := range n.lookups {
-			targets = append(targets, l.target)
-		}
-		return targets
+		ms = append(ms, m)
 	}
-	n := New(Config{ID: outsiderID(r), Rand: rng(72), Unrestricted: true, MaxLookups: 400})
-	i := 0
+	return ms
+}
+
+// TestSingleRefresh: each tick queries one node, the deepest never queried,
+// else the least recently queried: a ping if its bucket is full (k live, k
+// cached), else get_peers for a target nearer us. A shallow table is looked
+// up toward our own ID instead, and so is any table after a partition,
+// followed by a lookup per bucket.
+func TestSingleRefresh(t *testing.T) {
+	r := rng(71)
+	// Long enough that the stale-node pings don't join the refreshes.
+	n := New(Config{ID: outsiderID(r), Rand: rng(72), Unrestricted: true, QuestionableAfter: time.Hour})
+	byAddr := map[netip.AddrPort]krpc.NodeID{}
+	heard := func(b int) {
+		id := n.main.randomIDInBucket(b, r)
+		a := addr(len(byAddr) + 1)
+		n.main.heard(id, a, t0)
+		byAddr[a] = id
+	}
 	for b := range 20 {
 		for range 8 {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(i+1), t0)
-			i++
+			heard(b)
 		}
 	}
-	n.main.heard(n.main.randomIDInBucket(121, r), addr(i+1), t0)
-	got := refreshes(n)
-	if len(got) != 22 {
-		t.Fatalf("%d refresh lookups, want 22 (toward our ID, then buckets 0-20)", len(got))
+	for b := 20; b <= 30; b++ {
+		heard(b) // buckets with room
 	}
-	if !nearSelf(n.cfg.ID, got[0]) {
-		t.Fatal("the last bucket wasn't refreshed first, toward our own ID")
-	}
-	seen := map[int]bool{}
-	for _, target := range got[1:] {
-		seen[min(commonPrefix(n.cfg.ID, target), 159)] = true
-	}
-	for b := range 21 {
-		if !seen[b] {
-			t.Fatalf("bucket %d wasn't refreshed", b)
+	heard(121) // deep, as an ID-mimicking node is
+	for b := range 10 { // full caches for buckets 0-9 alone
+		for i := range 8 {
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(1000+8*b+i), t0)
 		}
+	}
+	if d := n.main.ltDepth(); d != 19 {
+		t.Fatalf("libtorrent depth %d, want 19", d)
+	}
+	if d := n.main.refreshDepth(); d != 25 {
+		t.Fatalf("refresh depth %d, want 25", d)
+	}
+	queried := map[netip.AddrPort]bool{}
+	now := t0.Add(time.Second)
+	for tick := range len(byAddr) {
+		ms := refreshSends(t, n, now.Add(time.Duration(tick)*n.cfg.MaintenanceInterval))
+		if len(n.lookups) != 0 || len(ms) != 1 {
+			t.Fatalf("tick %d: %d lookups and %d queries, want one query alone", tick, len(n.lookups), len(ms))
+		}
+		var to netip.AddrPort
+		for _, e := range n.main.byIP {
+			if e.lastQueried.Equal(now.Add(time.Duration(tick)*n.cfg.MaintenanceInterval)) && !queried[e.addr] {
+				to = e.addr
+			}
+		}
+		if !to.IsValid() {
+			t.Fatalf("tick %d queried a node already queried", tick)
+		}
+		queried[to] = true
+		cp := commonPrefix(n.cfg.ID, byAddr[to])
+		if tick == 0 && cp != 121 {
+			t.Fatalf("first query to a node in bucket %d, want the deepest, 121", cp)
+		}
+		m := ms[0]
+		// Buckets 10-19 and the last, 24 (holding 24 to 30 and 121, K
+		// nodes), have no cache, so aren't full.
+		switch {
+		case cp < 10:
+			if m.Q != "ping" {
+				t.Fatalf("query %q to a full bucket %d, want ping", m.Q, cp)
+			}
+		default:
+			if m.Q != "get_peers" || m.A.InfoHash == nil || commonPrefix(n.cfg.ID, *m.A.InfoHash) <= cp {
+				t.Fatalf("query %q to bucket %d, want get_peers for a target nearer us than the node", m.Q, cp)
+			}
+		}
+	}
+	if len(queried) != len(byAddr) {
+		t.Fatalf("%d nodes queried, want each of %d once", len(queried), len(byAddr))
 	}
 
-	small := New(Config{ID: outsiderID(r), Rand: rng(73), Unrestricted: true, MaxLookups: 400})
+	small := New(Config{ID: outsiderID(r), Rand: rng(73), Unrestricted: true})
 	for b := range 5 {
 		small.main.heard(small.main.randomIDInBucket(b, r), addr(500+b), t0)
 	}
-	got = refreshes(small)
-	if len(got) != 2 || !nearSelf(small.cfg.ID, got[0]) || commonPrefix(small.cfg.ID, got[1]) != 0 {
-		t.Fatalf("a small table's refreshes were %d lookups, want one toward our own ID and one in the far half", len(got))
+	if refreshSends(t, small, now); len(small.lookups) != 1 || !nearSelf(small.cfg.ID, small.lookups[0].target) {
+		t.Fatal("a shallow table wasn't refreshed by a lookup toward our own ID")
+	}
+	small.lookups = nil
+	if ms := refreshSends(t, small, now.Add(small.cfg.MaintenanceInterval)); len(small.lookups) != 0 || len(ms) != 1 {
+		t.Fatalf("%d lookups and %d queries within the refresh interval, want one query", len(small.lookups), len(ms))
+	}
+	if refreshSends(t, small, now.Add(small.cfg.RefreshInterval)); len(small.lookups) != 1 {
+		t.Fatal("a shallow table wasn't looked up again after the refresh interval")
+	}
+
+	// Patchy: 7 buckets by the refresh depth, but bucket 2 holds fewer
+	// than k/2, so libtorrent's depth is 1 and the table counts as shallow.
+	patchy := New(Config{ID: outsiderID(r), Rand: rng(74), Unrestricted: true})
+	for b, c := range []int{8, 8, 2, 2, 2, 2, 2, 2, 2, 2} {
+		for i := range c {
+			patchy.main.heard(patchy.main.randomIDInBucket(b, r), addr(600+10*b+i), t0)
+		}
+	}
+	if d := patchy.main.refreshDepth(); d != 7 {
+		t.Fatalf("patchy refresh depth %d, want 7", d)
+	}
+	if refreshSends(t, patchy, now); len(patchy.lookups) != 1 || !nearSelf(patchy.cfg.ID, patchy.lookups[0].target) {
+		t.Fatal("a table shallow by libtorrent's depth wasn't looked up toward our own ID")
+	}
+
+	n.onPartition(now)
+	if refreshSends(t, n, now.Add(time.Hour)); len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
+		t.Fatal("after a partition, the deep table wasn't refreshed by a lookup toward our own ID")
+	}
+	for i := 23; i >= 0; i-- {
+		n.lookups = nil
+		refreshSends(t, n, now.Add(time.Hour+time.Duration(24-i)*n.cfg.MaintenanceInterval))
+		if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != i {
+			t.Fatalf("after a partition, %d lookups where one in bucket %d was due", len(n.lookups), i)
+		}
+	}
+	n.lookups = nil
+	if refreshSends(t, n, now.Add(2*time.Hour)); len(n.lookups) != 0 {
+		t.Fatal("lookups went on after every bucket was refreshed")
 	}
 }
 
-func TestRefusedRefreshStaysDue(t *testing.T) {
+func TestRefreshReplyVerifiesNodes(t *testing.T) {
 	r := rng(81)
-	// MaxLookups 5 leaves one slot for internal lookups.
-	n := New(Config{ID: outsiderID(r), Rand: rng(82), Unrestricted: true, MaxLookups: 5})
-	for b := range 5 {
-		n.main.heard(n.main.randomIDInBucket(b, r), addr(600+b), t0)
+	n := New(Config{ID: outsiderID(r), Rand: rng(82), Unrestricted: true})
+	for b := range 20 {
+		for i := range 8 {
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+		}
 	}
-	now := t0.Add(n.cfg.RefreshInterval)
-	n.maintainTable(now, n.main)
-	if len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
-		t.Fatalf("%d lookups after the first pass, want the one toward our own ID alone", len(n.lookups))
+	n.main.heard(n.main.randomIDInBucket(20, r), addr(200), t0) // a bucket with room
+	now := t0.Add(time.Second)
+	var q krpc.Msg
+	var to netip.AddrPort
+	for tick := 0; q.Q != "get_peers"; tick++ {
+		if tick > 200 {
+			t.Fatal("no get_peers refresh")
+		}
+		n.maintainTable(now, n.main)
+		sends, _ := n.Drain()
+		if len(sends) == 1 {
+			if err := krpc.Unmarshal(sends[0].Data, &q); err != nil {
+				t.Fatal(err)
+			}
+			to = sends[0].To
+		}
+		now = now.Add(n.cfg.MaintenanceInterval)
 	}
-	n.maintainTable(now.Add(n.cfg.MaintenanceInterval), n.main)
-	if len(n.lookups) != 1 {
-		t.Fatalf("%d lookups with no slot free, want 1", len(n.lookups))
+	room := krpc.NodeInfo{ID: n.main.randomIDInBucket(30, r), Addr: addr(900)}
+	full := krpc.NodeInfo{ID: n.main.randomIDInBucket(3, r), Addr: addr(901)}
+	mapped := krpc.NodeInfo{ID: n.main.randomIDInBucket(31, r), Addr: netip.AddrPortFrom(netip.AddrFrom16(addr(902).Addr().As16()), 902)}
+	reply := krpc.Msg{T: q.T, Y: krpc.Response, R: krpc.Return{ID: n.main.byIP[n.main.key(to)].id, Nodes: []krpc.NodeInfo{room, full}}}
+	n.HandlePacket(now, to, krpc.AppendMarshal(nil, &reply))
+	sends, _ := n.Drain()
+	pinged := map[netip.AddrPort]bool{}
+	for _, s := range sends {
+		var m krpc.Msg
+		if krpc.Unmarshal(s.Data, &m) == nil && m.Q == "ping" {
+			pinged[s.To] = true
+		}
 	}
-	// The table grows past one bucket before a slot frees: the retry is
-	// still the far half that was refused.
-	for i := range 4 {
-		n.main.heard(n.main.randomIDInBucket(1, r), addr(610+i), now)
+	if !pinged[room.Addr] || len(pinged) != 1 {
+		t.Fatalf("pinged %v, want only the node whose bucket has room", pinged)
 	}
-	if d := n.main.refreshDepth(); d < 2 {
-		t.Fatalf("refresh depth %d, want the table grown past one bucket", d)
-	}
-	n.lookups = nil
-	n.maintainTable(now.Add(2*n.cfg.MaintenanceInterval), n.main)
-	if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 0 {
-		t.Fatal("the refused far-half refresh wasn't started once a slot was free")
-	}
-	n.lookups = nil
-	n.maintainTable(now.Add(3*n.cfg.MaintenanceInterval), n.main)
-	if len(n.lookups) != 0 {
-		t.Fatalf("%d lookups after the refused refresh ran, want none until a bucket is due", len(n.lookups))
+	// An IPv4-mapped address can't cross the wire codec, which writes it as
+	// IPv4, so it's handed to refreshReply directly.
+	n.refreshReply(now, &krpc.Msg{R: krpc.Return{Nodes6: []krpc.NodeInfo{mapped}}})
+	sends, _ = n.Drain()
+	if len(sends) != 1 || sends[0].To != netip.AddrPortFrom(addr(902).Addr(), 902) {
+		t.Fatalf("%d sends, want one ping to the referral's unmapped address", len(sends))
 	}
 }
 
@@ -452,4 +550,27 @@ func TestRefusedRefreshStaysDue(t *testing.T) {
 // bytes, not the whole ID.
 func nearSelf(self, target krpc.NodeID) bool {
 	return target != self && commonPrefix(self, target) >= 128
+}
+
+func TestRefreshSkipsNodePingedThisTick(t *testing.T) {
+	r := rng(91)
+	n := New(Config{ID: outsiderID(r), Rand: rng(92), Unrestricted: true})
+	for b := range 5 {
+		for i := range 8 {
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+		}
+	}
+	now := t0.Add(n.cfg.QuestionableAfter)
+	var stale *entry
+	n.main.each(func(e *entry) {
+		e.lastResp, e.lastQueried = now, t0.Add(time.Second)
+		stale = e
+	})
+	// The stalest node is also the least recently queried.
+	stale.lastResp, stale.lastQueried = t0, t0
+	n.maintainTable(now, n.main)
+	sends, _ := n.Drain()
+	if len(sends) != 2 || sends[0].To == sends[1].To {
+		t.Fatalf("%d sends, want a stale ping and a refresh to another node", len(sends))
+	}
 }
