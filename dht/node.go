@@ -703,11 +703,15 @@ func (n *Node) lookupReply(now time.Time, l *lookup, from netip.AddrPort, m *krp
 	c.state = responded
 	c.token = m.R.Token
 	l.responded(now, c, n.cfg.K)
-	for _, ni := range m.R.Nodes {
-		l.add(n, ni.ID, true, ni.Addr)
-	}
-	for _, ni := range m.R.Nodes6 {
-		l.add(n, ni.ID, true, ni.Addr)
+	// A referral listed IPv4-mapped is the IPv4 node it maps, queried at the
+	// unmapped address its reply comes from (HandlePacket unmaps), and one
+	// of the other family is out of this socket's reach.
+	v4 := from.Addr().Unmap().Is4()
+	for _, ni := range slices.Concat(m.R.Nodes, m.R.Nodes6) {
+		a := netip.AddrPortFrom(ni.Addr.Addr().Unmap(), ni.Addr.Port())
+		if a.Addr().Is4() == v4 {
+			l.add(n, ni.ID, true, a)
+		}
 	}
 	if l.kind == getItem && l.key != nil {
 		if mi, ok := mutableFromReturn(&m.R, l.salt); ok && mi.Key == *l.key && mi.Verify() {
