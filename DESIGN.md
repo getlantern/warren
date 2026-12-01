@@ -1348,13 +1348,13 @@ line, B runs alongside it, C waits on device time, D is maintenance.
 were tried (*Larger far buckets*) and not kept; lookup traces (*Lookup
 traces*) showed libtorrent sends more at once; `Alpha` is now 5, and the
 candidate-list limit that lost values at higher `Alpha` is raised (*Lookup
-parallelism*), after which warren finds every value at any `Alpha`, and at
-12 comes within 1.06 to 1.24 times libtorrent's median. Next: choose the
-default `Alpha` from 5, 8 and 12, weighing latency against queries per
-lookup (20 at 5, 28 at 8, 37 at 12), and measure what internal lookups cost
-a read-only phone. Preferring low-RTT nodes and evicting only after two
-failures come after. Independent of A, so it fills the time while step A3's
-reviews run.
+parallelism*), after which warren found every value at each `Alpha` tried
+(5, 8 and 12), and at 12 comes within 1.06 to 1.24 times libtorrent's
+median. Next: choose the default `Alpha` from 5, 8 and 12, weighing latency
+against queries per lookup (20 at 5, 28 at 8, 37 at 12), and measure what
+internal lookups cost a read-only phone. Preferring low-RTT nodes and
+evicting only after two failures come after. Independent of A, so it fills
+the time while step A3's reviews run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
