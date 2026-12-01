@@ -20,13 +20,16 @@ type entry struct {
 	addr     netip.AddrPort
 	lastResp time.Time
 	lastPing time.Time
-	fails    int
+	// lastQueried is when maintenance last refreshed through this entry.
+	lastQueried time.Time
+	fails       int
 }
 
 type bucket struct {
-	nodes   []*entry
-	cache   []*entry
-	changed time.Time
+	nodes []*entry
+	cache []*entry
+	// filled is when maintenance last looked up in the bucket to fill it.
+	filled time.Time
 }
 
 // table is a Kademlia routing table with libtorrent-style IP restrictions:
@@ -41,9 +44,13 @@ type table struct {
 	// byIP indexes live entries by IP, or by full address when unrestricted.
 	byIP   map[netip.AddrPort]*entry
 	prefix map[ipPrefix]int
-	// retry is the target of the last bucket's own-range refresh, when it
-	// was refused for want of a lookup slot.
-	retry *krpc.NodeID
+	// selfRefreshed is when maintenance last looked up toward our own ID,
+	// and selfDue asks for that lookup next (after a partition).
+	selfRefreshed time.Time
+	selfDue       bool
+	// partitioned is when a partition was last suspected: for an interval
+	// after, a bucket not filled since gets a fill lookup however full.
+	partitioned time.Time
 }
 
 func newTable(self krpc.NodeID, k int, unrestricted bool, accept func(krpc.NodeID, netip.Addr) bool) *table {
@@ -172,7 +179,6 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time) {
 	if len(b.nodes) < t.k {
 		b.nodes = append(b.nodes, e)
 		t.index(e)
-		b.changed = now
 		return
 	}
 	worst := -1
@@ -185,7 +191,6 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time) {
 		t.unindex(b.nodes[worst])
 		b.nodes[worst] = e
 		t.index(e)
-		b.changed = now
 		return
 	}
 	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
@@ -304,14 +309,13 @@ func (t *table) each(f func(*entry)) {
 	}
 }
 
-// refreshDepth is how many buckets maintenance refreshes: up to the first
-// whose nodes and every deeper bucket's number k or fewer, where a
-// libtorrent table, splitting only a full last bucket, would end, all of
-// those in one last bucket (refreshed by looking up our own ID, so its
-// deeper nodes are too). One node whose ID happens to share many bits
-// with ours (some nodes mimic the IDs they're queried with) would
-// otherwise make every empty bucket down to it one to refresh: depth
-// 122, a refresh lookup every few seconds.
+// refreshDepth is how many buckets a libtorrent table, splitting only a
+// full last bucket, would have: up to the first whose nodes and every
+// deeper bucket's number k or fewer, all of those in one last bucket.
+// Maintenance looks up toward our own ID while it's shallow, and asks
+// whether a bucket is full by it. One node whose ID happens to share many
+// bits with ours (some nodes mimic the IDs they're queried with) would
+// otherwise make the table look 122 buckets deep.
 func (t *table) refreshDepth() int {
 	d := t.depth()
 	tail := 0
@@ -356,6 +360,102 @@ func (t *table) nearSelf(r *rand.Rand) krpc.NodeID {
 	id := t.self
 	for i := 16; i < 20; i++ {
 		id[i] = byte(r.IntN(256))
+	}
+	if id == t.self {
+		id[19] ^= 1
+	}
+	return id
+}
+
+// fillDue is the first bucket short of the last, and no deeper than the
+// first sparse one past libtorrent's depth, that a lookup should fill, or
+// -1: within interval of a partition, one not filled since it; otherwise one
+// not filled for interval with fewer than k nodes (any, while isolated). A
+// failing node still counts: the single refresh pings it, and its eviction
+// makes room.
+func (t *table) fillDue(now time.Time, interval time.Duration, isolated bool) int {
+	// Up to the first sparse bucket past libtorrent's depth: a few nodes
+	// mimicking IDs near ours would otherwise stretch the refresh depth past
+	// dozens of empty buckets (82 and 122 deep, live), each looked up.
+	for i := range min(t.refreshDepth()-1, t.ltDepth()+2) {
+		b := &t.buckets[i]
+		if (!b.filled.After(t.partitioned) && now.Sub(t.partitioned) < interval) ||
+			(now.Sub(b.filled) >= interval && (isolated || len(b.nodes) < t.k)) {
+			return i
+		}
+	}
+	return -1
+}
+
+// nextRefresh is the entry maintenance queries next, as libtorrent's
+// routing_table::next_refresh picks it: the deepest never queried, else the
+// one queried least recently, among those ok accepts.
+func (t *table) nextRefresh(ok func(*entry) bool) *entry {
+	var best *entry
+	for i := len(t.buckets) - 1; i >= 0; i-- {
+		for _, e := range t.buckets[i].nodes {
+			if !ok(e) {
+				continue
+			}
+			if e.lastQueried.IsZero() {
+				return e
+			}
+			if best == nil || e.lastQueried.Before(best.lastQueried) {
+				best = e
+			}
+		}
+	}
+	return best
+}
+
+// ltBucket is bucket i of a libtorrent table, which ends at the refresh
+// depth: the last holds every deeper bucket's nodes and cache too, and
+// buckets past it don't exist.
+func (t *table) ltBucket(i, d int) (nodes, cache int) {
+	switch {
+	case i < d-1:
+		return len(t.buckets[i].nodes), len(t.buckets[i].cache)
+	case i == d-1:
+		for j := i; j < len(t.buckets); j++ {
+			nodes += len(t.buckets[j].nodes)
+			cache += len(t.buckets[j].cache)
+		}
+	}
+	return nodes, cache
+}
+
+// full reports whether bucket i of a libtorrent table is full
+// (routing_table::is_full): k live nodes and k in its replacement cache.
+func (t *table) full(i int) bool {
+	nodes, cache := t.ltBucket(i, t.refreshDepth())
+	return nodes >= t.k && cache >= t.k
+}
+
+// ltDepth is libtorrent's routing_table::depth: the index of the deepest
+// bucket reached through buckets each holding at least k/2 live nodes.
+func (t *table) ltDepth() int {
+	d := t.refreshDepth()
+	i := 0
+	for i < d-1 {
+		if nodes, _ := t.ltBucket(i+1, d); nodes < t.k/2 {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// randomIDFrom is our own ID's first n bits (n under 160) followed by
+// random ones, never our ID itself: a query for it would give us away.
+func (t *table) randomIDFrom(n int, r *rand.Rand) krpc.NodeID {
+	id := t.self
+	for j := n; j < 160; j++ {
+		if r.IntN(2) == 1 {
+			id[j/8] ^= byte(0x80) >> (j % 8)
+		}
+	}
+	if id == t.self {
+		id[19] ^= 1 // the last bit is among the random ones
 	}
 	return id
 }

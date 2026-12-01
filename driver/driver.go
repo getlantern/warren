@@ -599,7 +599,7 @@ func (n *Node) swap(f *family, conn *net.UDPConn) bool {
 	return true
 }
 
-// Bootstrap looks up our own ID on each node from the seeds of its family
+// Bootstrap looks up toward our own ID on each node from the seeds of its family
 // (a socket can't reach the other family's); with no seeds, each node
 // starts from its own table. It fails if no seed is of a family we run, and
 // returns the first node's result, with an error if some family couldn't

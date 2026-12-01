@@ -988,17 +988,65 @@ to refresh, each every 15 minutes. Measured idle side by side (`dhtbench
 -readonly -idle 30m`), a read-only node sent 5,808 `get_peers` an hour,
 from 7,694, in one run, and 7,120 against 7,110 in a second: it saves
 something only while the table holds such a deep node, and prevents the
-worst case (the 120 buckets seen live). The last bucket refreshed stands
-for every deeper one, so it gets two lookups, first when several are due:
-one toward our own ID (with its last 4 bytes random, as libtorrent's
-`make_id_secret` does, so we never query for our ID itself) and one to a
-random target in its own range. What's left, about 7,000 queries an hour on
-an idle phone, is the refreshes themselves: each a full lookup, about 22
-every 15 minutes, so about 80 queries a lookup at the rate measured.
-libtorrent refreshes instead with one query a tick, to the node it queried
-least recently, for a target in that node's bucket
-(`routing_table::next_refresh`, `node::send_single_refresh`), and a full
-lookup toward its own ID only while its table is shallow.
+worst case (the 120 buckets seen live). The last bucket refreshed stood for
+every deeper one, so it got two lookups: one toward our own ID (with its
+last 4 bytes random, as libtorrent's `make_id_secret` does, so we never
+query for our ID itself) and one to a random target in its own range. The
+refreshes themselves, about 22 full lookups every 15 minutes, were still
+about 7,000 queries an hour on an idle phone (*Single refresh*).
+
+**Single refresh (built).** Maintenance refreshes the table as libtorrent
+does (`node::tick`, `routing_table::next_refresh`,
+`node::send_single_refresh`): each 5-second tick it queries one node, the
+deepest never queried, else the one queried least recently. The node's
+bucket is its bucket in a libtorrent table, which ends at the refresh
+depth: the last holds every deeper node, so a node deeper than it, perhaps
+one mimicking IDs near ours, counts as in the last. If that bucket is full
+(K live nodes and K in its replacement cache, `routing_table::is_full`)
+it's a ping; otherwise it's a `get_peers` for a target sharing one more bit
+with our ID than that bucket does, never nearer us than libtorrent's, so
+the node answers with the nodes it knows of nearer us. Nodes in the answer
+whose bucket has room are pinged (up to half of the verification pings in
+flight, leaving the rest to unknown queriers, and none to an address
+already awaiting an answer; maintenance's pings of stale nodes don't count,
+and a querier is verified once however many ports it queries from), and
+enter the table only once they answer, as libtorrent takes them in
+unconfirmed. A full lookup toward our own ID (its last 4 bytes random, a
+`Bootstrap` or `Rejoin` too, as libtorrent's bootstrap) runs only every
+`RefreshInterval` (now 10 minutes, as libtorrent's) while the table is
+shallow, libtorrent's `depth()` under 4, or the node isolated, and after a
+partition; a bootstrap or rejoin counts as one for the primary table.
+Single refreshes alone left tables a third smaller in the shutdown
+simulation (30 nodes against 46, half as many domestic), and over ten seeds
+lost the record for up to 9 of 20 domestic readers where main lost none:
+they fill deeper buckets, never far ones, which libtorrent fills from
+inbound queries a read-only phone doesn't get. So a bucket short of the
+last, and no deeper than the first sparse one past libtorrent's `depth()`,
+with fewer than K nodes gets a lookup to fill it a tick each: its first as
+soon as the table reaches it, then each `RefreshInterval` after its last,
+by its own timer; for an interval after a partition every such bucket not
+filled since does, full or not, after the lookup toward our own ID,
+including buckets the table deepens past meanwhile, and while isolated
+every one does each interval; tables are then back to 45 or 46 nodes, and
+no reader lost the record on any seed. (Targeting the queried node's own
+bucket also refilled them, but its targets would differ from libtorrent's
+on the wire.) A lookup refused for want of a slot stays due, and the tick
+sends a single query meanwhile. The bound matters live: a few nodes
+mimicking IDs near ours made the table look 82 and 122 buckets deep, and a
+fill of every bucket short of that looked up dozens of empty ones each
+interval (main's per-bucket refresh, cut to the refresh depth, pays the
+same, so its idle traffic swung between 2,400 and 6,900 datagrams an hour
+across runs). A failing node counts toward a bucket's K until it's evicted:
+the single refresh pings it, and its eviction makes room. Measured idle
+side by side (`dhtbench -readonly -idle 30m`, on Starlink), a read-only
+node sent 2,060 datagrams an hour (934 `get_peers`, 1,126 pings), from
+8,098 (7,528 and 570): 0.18 MB sent and 0.22 MB received an hour, from 0.88
+and 0.93. Its table held 175 nodes at the end, against 182. An earlier run,
+before deep nodes' targets were made libtorrent's, sent 2,694 against
+6,338, with 27 fill lookups in the half hour while the table looked 122
+buckets deep. Single runs vary with how many mimicking nodes a table meets:
+an earlier build without the bound sent 2,606 an hour in one run and 13,624
+in another.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1385,11 +1433,12 @@ the candidate-list limit that lost values at higher `Alpha` is raised
 `Alpha` tried (5, 8 and 12), and at 12 comes within 1.06 to 1.24 times
 libtorrent's median. `Alpha` now defaults to 8 (*Default `Alpha`*). An idle
 read-only node's refreshes are cut to the buckets a libtorrent table would
-have (*Refresh depth*). Next: refresh as libtorrent does, one query a tick
-to the least recently queried node rather than a full lookup per bucket,
-which is most of what an idle node still sends. Preferring low-RTT nodes
-and evicting only after two failures come after. Independent of A, so it
-fills the time while step A3's reviews run.
+have (*Refresh depth*), and then made libtorrent's, one query a tick, which
+with lookups filling far buckets that aren't full cut its idle traffic by
+half to three quarters, to 2,000 to 2,700 datagrams an hour (*Single
+refresh*). Next: preferring low-RTT nodes, and evicting only after two
+failures. Independent of A, so it fills the time while step A3's reviews
+run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to

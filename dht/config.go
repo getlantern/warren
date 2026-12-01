@@ -76,11 +76,17 @@ type Config struct {
 	// to 8 each). At 128 such a lookup filled up, refused every nearer
 	// referral, and settled short of the nodes holding the value
 	// (DESIGN.md, *Lookup parallelism*).
-	MaxCandidates       int
-	MaxTransactions     int
-	MaxItems            int
-	ItemLifetime        time.Duration
-	RepublishInterval   time.Duration
+	MaxCandidates     int
+	MaxTransactions   int
+	MaxItems          int
+	ItemLifetime      time.Duration
+	RepublishInterval time.Duration
+	// RefreshInterval is how often maintenance looks up toward our own ID
+	// while the table is shallow, as libtorrent does every 10 minutes, and
+	// gives each far bucket with fewer than K nodes, up to the first sparse
+	// one past libtorrent's depth, a fill lookup (every one in that range
+	// while isolated). Between them it queries one node a
+	// MaintenanceInterval.
 	RefreshInterval     time.Duration
 	QuestionableAfter   time.Duration
 	MaintenanceInterval time.Duration
@@ -133,7 +139,7 @@ func (c *Config) setDefaults() {
 	dur(&c.LookupTimeout, 30*time.Second)
 	dur(&c.ItemLifetime, 2*time.Hour)
 	dur(&c.RepublishInterval, 30*time.Minute)
-	dur(&c.RefreshInterval, 15*time.Minute)
+	dur(&c.RefreshInterval, 10*time.Minute)
 	dur(&c.QuestionableAfter, 15*time.Minute)
 	dur(&c.MaintenanceInterval, 5*time.Second)
 	dur(&c.TokenRotation, 5*time.Minute)
