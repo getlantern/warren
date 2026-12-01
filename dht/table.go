@@ -447,13 +447,17 @@ func (t *table) ltDepth() int {
 	return i
 }
 
-// randomIDFrom is our own ID's first n bits followed by random ones.
+// randomIDFrom is our own ID's first n bits (n under 160) followed by
+// random ones, never our ID itself: a query for it would give us away.
 func (t *table) randomIDFrom(n int, r *rand.Rand) krpc.NodeID {
 	id := t.self
 	for j := n; j < 160; j++ {
 		if r.IntN(2) == 1 {
 			id[j/8] ^= byte(0x80) >> (j % 8)
 		}
+	}
+	if id == t.self {
+		id[19] ^= 1 // the last bit is among the random ones
 	}
 	return id
 }

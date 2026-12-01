@@ -660,6 +660,13 @@ func TestRefreshPingsSparingly(t *testing.T) {
 	if ms := refreshSends(t, deep, t0.Add(time.Second)); len(ms) != 1 || ms[0].Q != "ping" {
 		t.Fatal("the node sharing 159 bits wasn't pinged")
 	}
+	// Nearer us than a node sharing 158 bits leaves one random bit: the
+	// target must still never be our own ID.
+	for range 64 {
+		if id := deep.main.randomIDFrom(159, deep.cfg.Rand); id == deep.cfg.ID || commonPrefix(deep.cfg.ID, id) < 159 {
+			t.Fatal("a refresh target for a node sharing 158 bits was our own ID, or lost the prefix")
+		}
+	}
 }
 
 func TestFillPass(t *testing.T) {
