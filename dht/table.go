@@ -371,7 +371,8 @@ func (t *table) nearSelf(r *rand.Rand) krpc.NodeID {
 func (t *table) fillDue(now time.Time, interval time.Duration, isolated bool) int {
 	for i := range t.refreshDepth() - 1 {
 		b := &t.buckets[i]
-		if !b.filled.After(t.partitioned) && now.Sub(t.partitioned) < interval || now.Sub(b.filled) >= interval && (isolated || t.live(i) < t.k) {
+		if (!b.filled.After(t.partitioned) && now.Sub(t.partitioned) < interval) ||
+			(now.Sub(b.filled) >= interval && (isolated || t.live(i) < t.k)) {
 			return i
 		}
 	}
