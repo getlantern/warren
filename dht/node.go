@@ -322,6 +322,7 @@ func (n *Node) Bootstrap(now time.Time, seeds []netip.AddrPort) (OpID, error) {
 	for i, s := range seeds {
 		infos[i].Addr = s
 	}
+	n.primary.selfRefreshed = now
 	return n.start(now, n.primary, findNode, n.cfg.ID, record{}, infos, false)
 }
 
@@ -329,6 +330,7 @@ func (n *Node) Bootstrap(now time.Time, seeds []netip.AddrPort) (OpID, error) {
 // as a saved Snapshot. They are candidates, not trusted routing entries:
 // each enters the table only after it answers.
 func (n *Node) Rejoin(now time.Time, contacts []krpc.NodeInfo) (OpID, error) {
+	n.primary.selfRefreshed = now
 	return n.start(now, n.primary, findNode, n.cfg.ID, record{}, contacts, false)
 }
 
@@ -649,11 +651,12 @@ func (n *Node) handleReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
 
 // refreshReply verifies the nodes a refresh query was told of that the table
 // has room for, as libtorrent's heard_about takes them in unconfirmed: each
-// enters only once it answers.
+// enters only once it answers. It leaves half the verification pings to
+// unknown queriers (handleQuery).
 func (n *Node) refreshReply(now time.Time, m *krpc.Msg) {
 	for _, ni := range slices.Concat(m.R.Nodes, m.R.Nodes6) {
 		a := netip.AddrPortFrom(ni.Addr.Addr().Unmap(), ni.Addr.Port())
-		if !a.Addr().IsValid() || a.Port() == 0 || n.verifying() >= 8 {
+		if !a.Addr().IsValid() || a.Port() == 0 || n.verifying() >= 4 || n.pending(a) {
 			continue
 		}
 		if n.iso.isolated && !n.isDomestic(a.Addr()) {
@@ -789,6 +792,16 @@ func (n *Node) handleQuery(now time.Time, from netip.AddrPort, q *krpc.Msg) {
 		return
 	}
 	n.sends = append(n.sends, Send{To: from, Data: krpc.AppendMarshal(nil, &r)})
+}
+
+// pending reports whether a query to a awaits its answer.
+func (n *Node) pending(a netip.AddrPort) bool {
+	for _, t := range n.txns {
+		if t.to == a {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *Node) verifying() int {
@@ -1096,8 +1109,7 @@ func (n *Node) onPartition(now time.Time) {
 		if t == nil {
 			continue
 		}
-		t.selfDue = true
-		t.sweep = max(t.refreshDepth()-1, 0)
+		t.markSweep(now, true)
 	}
 	for _, o := range n.owned {
 		o.next = now
@@ -1122,19 +1134,26 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 	})
 	// libtorrent's refresh (node::tick): while the table is shallow, a lookup
 	// toward our own ID every RefreshInterval; otherwise one query a tick, to
-	// the node queried least recently. After a partition, a lookup toward our
-	// own ID and then one per bucket, a tick each, refill it faster.
+	// the node queried least recently. After a partition, and every
+	// RefreshInterval while isolated, a lookup toward our own ID and then one
+	// per bucket, a tick each, refill it from domestic nodes faster.
+	if now.Sub(t.swept) >= n.cfg.RefreshInterval {
+		t.markSweep(now, n.iso.isolated)
+	}
 	if t.selfDue || (t.ltDepth() < 4 && now.Sub(t.selfRefreshed) >= n.cfg.RefreshInterval) {
 		if n.startInternal(now, t, findNode, t.nearSelf(n.cfg.Rand), record{}) != nil {
 			t.selfRefreshed, t.selfDue = now, false
+			return
 		}
-		return
-	}
-	if t.sweep > 0 {
-		if n.startInternal(now, t, findNode, t.randomIDInBucket(t.sweep-1, n.cfg.Rand), record{}) != nil {
+		// Refused for want of a slot: still due, and a single query meanwhile.
+	} else {
+		for t.sweep > 0 && !t.sweepAll && len(t.buckets[t.sweep-1].nodes) >= t.k {
 			t.sweep--
 		}
-		return
+		if t.sweep > 0 && n.startInternal(now, t, findNode, t.randomIDInBucket(t.sweep-1, n.cfg.Rand), record{}) != nil {
+			t.sweep--
+			return
+		}
 	}
 	e := t.nextRefresh(func(e *entry) bool {
 		return !e.lastPing.Equal(now) && (!n.iso.isolated || n.isDomestic(e.addr.Addr()))
@@ -1144,7 +1163,8 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 	}
 	cp := min(commonPrefix(t.self, e.id), 159)
 	q, a, kind := "ping", krpc.Args{}, txPing
-	if !t.full(cp) {
+	// A node sharing 159 bits has no nearer target but our own ID.
+	if cp < 159 && !t.full(cp) {
 		// A target nearer us than the node itself (send_single_refresh): it
 		// answers with the nodes it knows of closer to us.
 		target := t.randomIDFrom(cp+1, n.cfg.Rand)

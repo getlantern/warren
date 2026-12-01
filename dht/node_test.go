@@ -381,7 +381,7 @@ func refreshSends(t *testing.T, n *Node, now time.Time) []krpc.Msg {
 func TestSingleRefresh(t *testing.T) {
 	r := rng(71)
 	// Long enough that the stale-node pings don't join the refreshes.
-	n := New(Config{ID: outsiderID(r), Rand: rng(72), Unrestricted: true, QuestionableAfter: time.Hour})
+	n := New(Config{ID: outsiderID(r), Rand: rng(72), Unrestricted: true, QuestionableAfter: 4 * time.Hour, RefreshInterval: 2 * time.Hour})
 	byAddr := map[netip.AddrPort]krpc.NodeID{}
 	heard := func(b int) {
 		id := n.main.randomIDInBucket(b, r)
@@ -398,7 +398,8 @@ func TestSingleRefresh(t *testing.T) {
 		heard(b) // buckets with room
 	}
 	heard(121) // deep, as an ID-mimicking node is
-	for b := range 10 { // full caches for buckets 0-9 alone
+	// Full caches for buckets 0-9 alone.
+	for b := range 10 {
 		for i := range 8 {
 			n.main.heard(n.main.randomIDInBucket(b, r), addr(1000+8*b+i), t0)
 		}
@@ -411,6 +412,7 @@ func TestSingleRefresh(t *testing.T) {
 	}
 	queried := map[netip.AddrPort]bool{}
 	now := t0.Add(time.Second)
+	n.main.swept = now // the fill pass is tested below
 	for tick := range len(byAddr) {
 		ms := refreshSends(t, n, now.Add(time.Duration(tick)*n.cfg.MaintenanceInterval))
 		if len(n.lookups) != 0 || len(ms) != 1 {
@@ -447,6 +449,20 @@ func TestSingleRefresh(t *testing.T) {
 	if len(queried) != len(byAddr) {
 		t.Fatalf("%d nodes queried, want each of %d once", len(queried), len(byAddr))
 	}
+	// Every RefreshInterval, a lookup in each bucket short of the last, 24,
+	// that isn't full: 20 to 23, a tick each.
+	fill := now.Add(n.cfg.RefreshInterval)
+	for i := 23; i >= 20; i-- {
+		n.lookups = nil
+		refreshSends(t, n, fill.Add(time.Duration(23-i)*n.cfg.MaintenanceInterval))
+		if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != i {
+			t.Fatalf("%d lookups where one filling bucket %d was due", len(n.lookups), i)
+		}
+	}
+	n.lookups = nil
+	if ms := refreshSends(t, n, fill.Add(4*n.cfg.MaintenanceInterval)); len(n.lookups) != 0 || len(ms) != 1 {
+		t.Fatalf("%d lookups and %d queries after the fill pass, want one query", len(n.lookups), len(ms))
+	}
 
 	small := New(Config{ID: outsiderID(r), Rand: rng(73), Unrestricted: true})
 	for b := range 5 {
@@ -478,19 +494,20 @@ func TestSingleRefresh(t *testing.T) {
 		t.Fatal("a table shallow by libtorrent's depth wasn't looked up toward our own ID")
 	}
 
-	n.onPartition(now)
-	if refreshSends(t, n, now.Add(time.Hour)); len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
+	part := now.Add(3 * time.Hour)
+	n.onPartition(part)
+	if refreshSends(t, n, part); len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
 		t.Fatal("after a partition, the deep table wasn't refreshed by a lookup toward our own ID")
 	}
 	for i := 23; i >= 0; i-- {
 		n.lookups = nil
-		refreshSends(t, n, now.Add(time.Hour+time.Duration(24-i)*n.cfg.MaintenanceInterval))
+		refreshSends(t, n, part.Add(time.Duration(24-i)*n.cfg.MaintenanceInterval))
 		if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != i {
 			t.Fatalf("after a partition, %d lookups where one in bucket %d was due", len(n.lookups), i)
 		}
 	}
 	n.lookups = nil
-	if refreshSends(t, n, now.Add(2*time.Hour)); len(n.lookups) != 0 {
+	if refreshSends(t, n, part.Add(25*n.cfg.MaintenanceInterval)); len(n.lookups) != 0 {
 		t.Fatal("lookups went on after every bucket was refreshed")
 	}
 }
@@ -572,5 +589,74 @@ func TestRefreshSkipsNodePingedThisTick(t *testing.T) {
 	sends, _ := n.Drain()
 	if len(sends) != 2 || sends[0].To == sends[1].To {
 		t.Fatalf("%d sends, want a stale ping and a refresh to another node", len(sends))
+	}
+}
+
+func TestRefusedRefreshLookupStaysDue(t *testing.T) {
+	r := rng(101)
+	// MaxLookups 5 leaves one slot for internal lookups.
+	n := New(Config{ID: outsiderID(r), Rand: rng(102), Unrestricted: true, MaxLookups: 5, QuestionableAfter: time.Hour})
+	for b := range 6 {
+		for i := range 8 {
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+		}
+	}
+	now := t0.Add(time.Second)
+	n.onPartition(now)
+	n.lookups = []*lookup{{}} // the one internal slot taken
+	if ms := refreshSends(t, n, now); len(ms) != 1 || !n.main.selfDue {
+		t.Fatalf("%d sends with no slot, want a single query and the lookup still due", len(ms))
+	}
+	n.lookups = nil
+	if refreshSends(t, n, now.Add(n.cfg.MaintenanceInterval)); len(n.lookups) != 1 || !nearSelf(n.cfg.ID, n.lookups[0].target) {
+		t.Fatal("the refused lookup toward our own ID didn't start once a slot was free")
+	}
+	sweep := n.main.sweep
+	if refreshSends(t, n, now.Add(2*n.cfg.MaintenanceInterval)); n.main.sweep != sweep {
+		t.Fatal("a sweep lookup refused for want of a slot was counted as done")
+	}
+}
+
+func TestRefreshPingsSparingly(t *testing.T) {
+	r := rng(111)
+	n := New(Config{ID: outsiderID(r), Rand: rng(112), Unrestricted: true})
+	if _, err := n.Bootstrap(t0, []netip.AddrPort{addr(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if n.main.selfRefreshed != t0 {
+		t.Fatal("Bootstrap didn't count as a lookup toward our own ID")
+	}
+	_, _ = n.Drain()
+	var nodes []krpc.NodeInfo
+	for i := range 8 {
+		nodes = append(nodes, krpc.NodeInfo{ID: n.main.randomIDInBucket(40+i, r), Addr: addr(300 + i)})
+	}
+	nodes = append(nodes, nodes[0]) // listed twice
+	n.refreshReply(t0, &krpc.Msg{R: krpc.Return{Nodes: nodes[:1]}})
+	n.refreshReply(t0, &krpc.Msg{R: krpc.Return{Nodes: nodes}})
+	sends, _ := n.Drain()
+	seen := map[netip.AddrPort]bool{}
+	for _, s := range sends {
+		if seen[s.To] {
+			t.Fatalf("pinged %v twice", s.To)
+		}
+		seen[s.To] = true
+	}
+	if n.verifying() != 4 {
+		t.Fatalf("%d verification pings after refresh replies, want 4, half the budget", n.verifying())
+	}
+
+	// A node sharing 159 bits with us is pinged: get_peers would carry our ID.
+	deep := New(Config{ID: outsiderID(r), Rand: rng(113), Unrestricted: true})
+	for b := range 5 {
+		for i := range 8 {
+			deep.main.heard(deep.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+		}
+	}
+	near := deep.cfg.ID
+	near[19] ^= 1
+	deep.main.heard(near, addr(999), t0)
+	if ms := refreshSends(t, deep, t0.Add(time.Second)); len(ms) != 1 || ms[0].Q != "ping" {
+		t.Fatal("the node sharing 159 bits wasn't pinged")
 	}
 }

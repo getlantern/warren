@@ -1000,20 +1000,34 @@ does (`node::tick`, `routing_table::next_refresh`,
 `node::send_single_refresh`): each 5-second tick it queries one node, the
 deepest never queried, else the one queried least recently. If that node's
 bucket is full (K live nodes and K in its replacement cache,
-`routing_table::is_full`, the last bucket holding every deeper one) it's a
-ping; otherwise it's a `get_peers` for a target sharing one more bit with
-our ID than the node does, so the node answers with the nodes it knows of
-nearer us. Nodes in the answer whose bucket has room are pinged, and enter
+`routing_table::is_full`; the last bucket holds every deeper one, but a
+node deeper than it is judged by its own bucket, which libtorrent's table
+doesn't have, so never full) it's a ping; otherwise it's a `get_peers` for
+a target sharing one more bit with our ID than the node does, so the node
+answers with the nodes it knows of nearer us. Nodes in the answer whose
+bucket has room are pinged (up to half the verification pings, leaving the
+rest to unknown queriers, and none already awaiting an answer), and enter
 the table only once they answer, as libtorrent takes them in unconfirmed. A
 full lookup toward our own ID (its last 4 bytes random) runs only while the
 table is shallow, libtorrent's `depth()` under 4, every `RefreshInterval`
-(now 10 minutes, as libtorrent's), and after a partition, followed there by
-one lookup per bucket, a tick each, so a partitioned table refills about as
-fast as before. Measured idle side by side (`dhtbench -readonly -idle 30m`,
-one run on Starlink), a read-only node sent 1,472 datagrams an hour (746
-`get_peers`, 726 pings), from 5,724 (4,956 and 768): 0.14 MB sent and 0.23
-MB received an hour, from 0.61 and 0.70. Its table held 163 nodes at the
-end, against 171.
+(now 10 minutes, as libtorrent's; a bootstrap counts as one), and after a
+partition. Single refreshes alone left tables a third smaller in the
+shutdown simulation (30 nodes against 46, half as many domestic), and over
+ten seeds lost the record for up to 9 of 20 domestic readers where main
+lost none: they fill deeper buckets, never far ones, which libtorrent fills
+from inbound queries a read-only phone doesn't get. So every
+`RefreshInterval` a lookup also runs in each bucket short of the last that
+isn't full, a tick each, and in every bucket after a partition and while
+isolated; tables are then back to 45 or 46 nodes, and no reader lost the
+record on any seed. (Targeting the queried node's own bucket also refilled
+them, but its targets would differ from libtorrent's on the wire.) A lookup
+refused for want of a slot stays due, and the tick sends a single query
+meanwhile. Measured idle side by side (`dhtbench -readonly -idle 30m`, one
+run on Starlink), a read-only node sent 2,606 datagrams an hour (1,722
+`get_peers`, 884 pings), from 6,052 (5,906 and 146): 0.25 MB sent and 0.37
+MB received an hour, from 0.67 and 0.86. Its table held 178 nodes at the
+end, against 174. Single refreshes alone, before the fill, sent 1,472 an
+hour in an earlier run.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1401,10 +1415,10 @@ the candidate-list limit that lost values at higher `Alpha` is raised
 libtorrent's median. `Alpha` now defaults to 8 (*Default `Alpha`*). An idle
 read-only node's refreshes are cut to the buckets a libtorrent table would
 have (*Refresh depth*), and then made libtorrent's, one query a tick, which
-cut its idle traffic by three quarters, to about 1,500 datagrams an hour
-(*Single refresh*). Next: preferring low-RTT nodes, and evicting only after
-two failures. Independent of A, so it fills the time while step A3's
-reviews run.
+with lookups filling far buckets that aren't full cut its idle traffic by
+more than half, to about 2,600 datagrams an hour (*Single refresh*). Next:
+preferring low-RTT nodes, and evicting only after two failures. Independent
+of A, so it fills the time while step A3's reviews run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
