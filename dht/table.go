@@ -303,6 +303,25 @@ func (t *table) each(f func(*entry)) {
 
 // depth is one past the deepest non-empty bucket: buckets beyond it are
 // empty because no closer node exists, not for lack of refresh.
+// refreshDepth is how many buckets maintenance refreshes: up to the first
+// whose nodes and every deeper bucket's number k or fewer, where a
+// libtorrent table, splitting only a full last bucket, would end, all of
+// those in one last bucket. One node whose ID happens to share many bits
+// with ours (some nodes mimic the IDs they're queried with) would
+// otherwise make every empty bucket down to it one to refresh: depth
+// 122, a refresh lookup every few seconds.
+func (t *table) refreshDepth() int {
+	d := t.depth()
+	tail := 0
+	for i := d - 1; i >= 0; i-- {
+		tail += len(t.buckets[i].nodes)
+		if tail > t.k {
+			return min(i+2, d) // bucket i+1 holds the last k or fewer
+		}
+	}
+	return min(1, d)
+}
+
 func (t *table) depth() int {
 	for i := 159; i >= 0; i-- {
 		if len(t.buckets[i].nodes) > 0 {

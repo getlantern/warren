@@ -978,6 +978,22 @@ maintenance pings. That idle traffic is itself far more than bucket
 refreshes should cost, about 2.5 MB an hour on a phone doing nothing, and
 is the next thing to look at.
 
+**Refresh depth (built).** Maintenance refreshes buckets only to where a
+libtorrent table, splitting only a full last bucket, would end: the first
+bucket whose nodes and every deeper bucket's number K or fewer. Before, it
+refreshed every bucket to the deepest one with a node, and one node whose
+ID shares many bits with ours (some nodes mimic the IDs they're queried
+with; a live table held one at 121 bits) made about 120 empty buckets ones
+to refresh, each every 15 minutes. Measured idle side by side (`dhtbench
+-readonly -idle 30m`), a read-only node sent 5,808 `get_peers` an hour,
+from 7,694 (0.70 MB, from 0.91). What's left is the refreshes themselves:
+each is a full lookup to a random target in its bucket, about 45 queries,
+for about 21 buckets every 15 minutes. libtorrent refreshes instead with
+one query a tick, to the node it queried least recently, for a target in
+that node's bucket (`routing_table::next_refresh`,
+`node::send_single_refresh`), and a full lookup toward its own ID only
+while its table is shallow.
+
 ## Phase 0: measure first (`natprobe/`, built)
 
 `natprobe` uses **public Mainline nodes as reflectors**: BEP 42 responses carry the
@@ -1361,12 +1377,13 @@ traces*) showed libtorrent sends more at once; `Alpha` was raised to 5, and
 the candidate-list limit that lost values at higher `Alpha` is raised
 (*Lookup parallelism*), after which warren found every value at each
 `Alpha` tried (5, 8 and 12), and at 12 comes within 1.06 to 1.24 times
-libtorrent's median. `Alpha` now defaults to 8 (*Default `Alpha`*). Next:
-an idle read-only node sends about 3 `get_peers` queries a second, far more
-than bucket refreshes should; trace what starts those lookups and cut what
-isn't needed. Preferring low-RTT nodes and evicting only after two failures
-come after. Independent of A, so it fills the time while step A3's reviews
-run.
+libtorrent's median. `Alpha` now defaults to 8 (*Default `Alpha`*). An idle
+read-only node's refreshes are cut to the buckets a libtorrent table would
+have (*Refresh depth*). Next: refresh as libtorrent does, one query a tick
+to the least recently queried node rather than a full lookup per bucket,
+which is most of what an idle node still sends. Preferring low-RTT nodes
+and evicting only after two failures come after. Independent of A, so it
+fills the time while step A3's reviews run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to

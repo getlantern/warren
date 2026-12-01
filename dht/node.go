@@ -1096,7 +1096,7 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 			pings--
 		}
 	})
-	for i := 0; i < t.depth(); i++ {
+	for i := 0; i < t.refreshDepth(); i++ {
 		if now.Sub(t.buckets[i].changed) >= n.cfg.RefreshInterval {
 			t.buckets[i].changed = now
 			n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{})

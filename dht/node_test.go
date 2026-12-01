@@ -322,3 +322,68 @@ func TestFullListGivesUpFailed(t *testing.T) {
 		t.Fatal("a full list with none failed took a newcomer")
 	}
 }
+
+// TestRefreshDepth: maintenance refreshes up to where a libtorrent table's
+// last bucket would be, the first holding, with every deeper one, k or
+// fewer nodes; a lone node far deeper (an ID sharing many bits with ours)
+// doesn't make every empty bucket down to it one to refresh.
+func TestRefreshDepth(t *testing.T) {
+	r := rng(70)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	n := 0
+	for b := range 20 { // buckets 0-19 full
+		for range 8 {
+			tb.heard(tb.randomIDInBucket(b, r), addr(n+1), t0)
+			n++
+		}
+	}
+	for range 3 { // a few in bucket 20
+		tb.heard(tb.randomIDInBucket(20, r), addr(n+1), t0)
+		n++
+	}
+	if d := tb.refreshDepth(); d != 21 {
+		t.Fatalf("refresh depth %d, want 21 (buckets 0-20: 19 and 20 together hold more than k, so 20, with three, is the last)", d)
+	}
+	tb.heard(tb.randomIDInBucket(121, r), addr(n+1), t0) // one node 121 bits like ours
+	if tb.depth() != 122 {
+		t.Fatalf("depth %d, want 122", tb.depth())
+	}
+	if d := tb.refreshDepth(); d != 21 {
+		t.Fatalf("refresh depth %d with a lone deep node, want 21", d)
+	}
+	empty := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	if empty.refreshDepth() != 0 {
+		t.Fatal("an empty table has buckets to refresh")
+	}
+}
+
+// TestMaintenanceRefreshesToRefreshDepth: over a refresh interval of
+// ticks, maintenance refreshes the buckets up to the refresh depth and none
+// past it, a lone deep node notwithstanding.
+func TestMaintenanceRefreshesToRefreshDepth(t *testing.T) {
+	r := rng(71)
+	n := New(Config{ID: outsiderID(r), Rand: rng(72), Unrestricted: true})
+	tb := n.main
+	i := 0
+	for b := range 20 {
+		for range 8 {
+			tb.heard(tb.randomIDInBucket(b, r), addr(i+1), t0)
+			i++
+		}
+	}
+	tb.heard(tb.randomIDInBucket(121, r), addr(i+1), t0)
+	start := t0.Add(n.cfg.RefreshInterval) // every bucket due
+	for tick := range 200 {
+		n.maintainTable(start.Add(time.Duration(tick)*n.cfg.MaintenanceInterval), tb)
+		_, _ = n.Drain()
+	}
+	for b := range 122 {
+		refreshed := tb.buckets[b].changed.After(t0)
+		if b < 21 && !refreshed {
+			t.Fatalf("bucket %d, within the refresh depth, wasn't refreshed", b)
+		}
+		if b >= 21 && refreshed {
+			t.Fatalf("bucket %d, past the refresh depth, was refreshed", b)
+		}
+	}
+}
