@@ -52,7 +52,12 @@ type Config struct {
 	Version      []byte
 	Rand         *rand.Rand
 
-	K            int
+	K int
+	// Alpha is how many queries a lookup keeps active (not yet past the
+	// adaptive short timeout). Zero means 5: in live traces against
+	// libtorrent, 5 cut a hit's median by about 10 % and its p90 by about
+	// 13 % against 3, for about half again the queries, still finding
+	// every value; 8 and up lost values (DESIGN.md, *Lookup parallelism*).
 	Alpha        int
 	MaxInflight  int
 	QueryTimeout time.Duration
@@ -103,7 +108,7 @@ func (c *Config) setDefaults() {
 		}
 	}
 	def(&c.K, 8)
-	def(&c.Alpha, 3)
+	def(&c.Alpha, 5)
 	def(&c.MaxInflight, 16)
 	def(&c.MaxLookups, 16)
 	def(&c.MaxCandidates, 128)

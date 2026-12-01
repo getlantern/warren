@@ -568,3 +568,27 @@ func TestLowOrderRecordKeyNotUsable(t *testing.T) {
 		t.Fatal("the previous epoch's usable record wasn't offered")
 	}
 }
+
+// TestDefaultAlpha: by default a lookup opens five queries at once.
+func TestDefaultAlpha(t *testing.T) {
+	r := rng(96)
+	n := New(Config{ID: outsiderID(r), Rand: rng(97)})
+	for i := range 20 {
+		n.main.heard(outsiderID(r), addr(i+1), t0)
+	}
+	_, _ = n.Drain()
+	if _, err := n.Get(t0, outsiderID(r)); err != nil {
+		t.Fatal(err)
+	}
+	sends, _ := n.Drain()
+	gets := 0
+	for _, s := range sends {
+		var m krpc.Msg
+		if krpc.Unmarshal(s.Data, &m) == nil && m.Q == "get" {
+			gets++
+		}
+	}
+	if gets != 5 {
+		t.Fatalf("a lookup opened %d queries, want 5", gets)
+	}
+}
