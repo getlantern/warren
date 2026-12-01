@@ -1076,7 +1076,7 @@ func (n *Node) onPartition(now time.Time) {
 		for i := range t.buckets {
 			t.buckets[i].changed = time.Time{}
 		}
-		t.lastDue = false
+		t.retry = nil
 	}
 	for _, o := range n.owned {
 		o.next = now
@@ -1105,10 +1105,10 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 	// the deeper ones it covers aren't stamped. It's checked first, so after
 	// a partition our neighbourhood is refreshed before the rest.
 	d := t.refreshDepth()
-	if t.lastDue {
-		// The last bucket's own range, refused for want of a slot.
-		if n.startInternal(now, t, findNode, t.randomIDInBucket(d-1, n.cfg.Rand), record{}) != nil {
-			t.lastDue = false
+	if t.retry != nil {
+		// A refresh refused for want of a slot, to the target it had.
+		if n.startInternal(now, t, findNode, *t.retry, record{}) != nil {
+			t.retry = nil
 		}
 		return
 	}
@@ -1125,7 +1125,9 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 				break
 			}
 			t.buckets[i].changed = now
-			t.lastDue = n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{}) == nil
+			if target := t.randomIDInBucket(i, n.cfg.Rand); n.startInternal(now, t, findNode, target, record{}) == nil {
+				t.retry = &target
+			}
 			break
 		}
 		if n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{}) != nil {

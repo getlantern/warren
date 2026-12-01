@@ -428,6 +428,14 @@ func TestRefusedRefreshStaysDue(t *testing.T) {
 	if len(n.lookups) != 1 {
 		t.Fatalf("%d lookups with no slot free, want 1", len(n.lookups))
 	}
+	// The table grows past one bucket before a slot frees: the retry is
+	// still the far half that was refused.
+	for i := range 4 {
+		n.main.heard(n.main.randomIDInBucket(1, r), addr(610+i), now)
+	}
+	if d := n.main.refreshDepth(); d < 2 {
+		t.Fatalf("refresh depth %d, want the table grown past one bucket", d)
+	}
 	n.lookups = nil
 	n.maintainTable(now.Add(2*n.cfg.MaintenanceInterval), n.main)
 	if len(n.lookups) != 1 || commonPrefix(n.cfg.ID, n.lookups[0].target) != 0 {
@@ -436,7 +444,7 @@ func TestRefusedRefreshStaysDue(t *testing.T) {
 	n.lookups = nil
 	n.maintainTable(now.Add(3*n.cfg.MaintenanceInterval), n.main)
 	if len(n.lookups) != 0 {
-		t.Fatalf("%d lookups after both refreshes ran, want none until the interval", len(n.lookups))
+		t.Fatalf("%d lookups after the refused refresh ran, want none until a bucket is due", len(n.lookups))
 	}
 }
 

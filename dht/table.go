@@ -41,9 +41,9 @@ type table struct {
 	// byIP indexes live entries by IP, or by full address when unrestricted.
 	byIP   map[netip.AddrPort]*entry
 	prefix map[ipPrefix]int
-	// lastDue is set when the refresh of the last bucket's own range was
-	// refused for want of a lookup slot.
-	lastDue bool
+	// retry is the target of the last bucket's own-range refresh, when it
+	// was refused for want of a lookup slot.
+	retry *krpc.NodeID
 }
 
 func newTable(self krpc.NodeID, k int, unrestricted bool, accept func(krpc.NodeID, netip.Addr) bool) *table {
