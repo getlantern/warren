@@ -1064,8 +1064,10 @@ func (n *Node) replicateHeld(now time.Time) {
 	}
 }
 
-// onPartition refreshes every bucket and republishes everything we own, so
-// records move onto the surviving side quickly.
+// onPartition marks every bucket due for refresh (those maintenance
+// refreshes: to the refresh depth, the last by looking up our own ID) and
+// republishes everything we own, so records move onto the surviving side
+// quickly.
 func (n *Node) onPartition(now time.Time) {
 	for _, t := range []*table{n.comm, n.main} {
 		if t == nil {
@@ -1096,10 +1098,18 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 			pings--
 		}
 	})
-	for i := 0; i < t.refreshDepth(); i++ {
+	d := t.refreshDepth()
+	for i := 0; i < d; i++ {
 		if now.Sub(t.buckets[i].changed) >= n.cfg.RefreshInterval {
 			t.buckets[i].changed = now
-			n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{})
+			target := t.randomIDInBucket(i, n.cfg.Rand)
+			if i == d-1 {
+				// The last bucket stands for every one deeper: a lookup of
+				// our own ID refreshes them all, as libtorrent's does while
+				// its table is shallow.
+				target = t.self
+			}
+			n.startInternal(now, t, findNode, target, record{})
 			break
 		}
 	}

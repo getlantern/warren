@@ -358,32 +358,55 @@ func TestRefreshDepth(t *testing.T) {
 }
 
 // TestMaintenanceRefreshesToRefreshDepth: over a refresh interval of
-// ticks, maintenance refreshes the buckets up to the refresh depth and none
-// past it, a lone deep node notwithstanding.
+// ticks, maintenance starts one lookup per bucket up to the refresh depth,
+// the last toward our own ID (which covers every deeper bucket), and none
+// past it, a lone deep node notwithstanding; a table with k or fewer nodes
+// is refreshed by looking up our own ID.
 func TestMaintenanceRefreshesToRefreshDepth(t *testing.T) {
 	r := rng(71)
-	n := New(Config{ID: outsiderID(r), Rand: rng(72), Unrestricted: true})
-	tb := n.main
+	refreshes := func(n *Node) []krpc.NodeID {
+		start := t0.Add(n.cfg.RefreshInterval) // every bucket due
+		for tick := range 100 { // under a refresh interval: each bucket once
+			n.maintainTable(start.Add(time.Duration(tick)*n.cfg.MaintenanceInterval), n.main)
+			_, _ = n.Drain()
+		}
+		var targets []krpc.NodeID
+		for _, l := range n.lookups {
+			targets = append(targets, l.target)
+		}
+		return targets
+	}
+	n := New(Config{ID: outsiderID(r), Rand: rng(72), Unrestricted: true, MaxLookups: 400})
 	i := 0
 	for b := range 20 {
 		for range 8 {
-			tb.heard(tb.randomIDInBucket(b, r), addr(i+1), t0)
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(i+1), t0)
 			i++
 		}
 	}
-	tb.heard(tb.randomIDInBucket(121, r), addr(i+1), t0)
-	start := t0.Add(n.cfg.RefreshInterval) // every bucket due
-	for tick := range 200 {
-		n.maintainTable(start.Add(time.Duration(tick)*n.cfg.MaintenanceInterval), tb)
-		_, _ = n.Drain()
+	n.main.heard(n.main.randomIDInBucket(121, r), addr(i+1), t0)
+	got := refreshes(n)
+	if len(got) != 21 {
+		t.Fatalf("%d refresh lookups, want 21 (buckets 0-20)", len(got))
 	}
-	for b := range 122 {
-		refreshed := tb.buckets[b].changed.After(t0)
-		if b < 21 && !refreshed {
-			t.Fatalf("bucket %d, within the refresh depth, wasn't refreshed", b)
+	seen := map[int]bool{}
+	for _, target := range got[:20] {
+		seen[min(commonPrefix(n.cfg.ID, target), 159)] = true
+	}
+	for b := range 20 {
+		if !seen[b] {
+			t.Fatalf("bucket %d wasn't refreshed", b)
 		}
-		if b >= 21 && refreshed {
-			t.Fatalf("bucket %d, past the refresh depth, was refreshed", b)
-		}
+	}
+	if got[20] != n.cfg.ID {
+		t.Fatal("the last bucket wasn't refreshed by looking up our own ID")
+	}
+
+	small := New(Config{ID: outsiderID(r), Rand: rng(73), Unrestricted: true, MaxLookups: 400})
+	for b := range 5 {
+		small.main.heard(small.main.randomIDInBucket(b, r), addr(500+b), t0)
+	}
+	if got := refreshes(small); len(got) != 1 || got[0] != small.cfg.ID {
+		t.Fatalf("a small table's refreshes were %d lookups, want one of our own ID", len(got))
 	}
 }
