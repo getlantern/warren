@@ -313,8 +313,8 @@ func TestFullListGivesUpFailed(t *testing.T) {
 	l.byAddr(addr(3)).state = failed
 	l.byAddr(addr(10)).state = unqueried
 	l.add(n, at(0x05), true, addr(12))
-	if l.byAddr(addr(3)) != nil || l.byAddr(addr(10)) == nil {
-		t.Fatal("an unqueried candidate went before a failed one")
+	if l.byAddr(addr(3)) != nil || l.byAddr(addr(10)) == nil || l.byAddr(addr(12)) == nil || len(l.cands) != 4 {
+		t.Fatal("an unqueried candidate went before a failed one, or the newcomer wasn't taken")
 	}
 	l.byAddr(addr(10)).state = responded
 	l.add(n, at(0x20), true, addr(11))

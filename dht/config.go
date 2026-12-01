@@ -69,12 +69,12 @@ type Config struct {
 	LookupTimeout time.Duration
 	MaxLookups    int
 	// MaxCandidates bounds a lookup's candidate list. A full list takes a
-	// newcomer only in place of a failed one or an unqueried farthest, so it
-	// must not fill with nodes answered or in flight: zero means 512, room for a wide
-	// lookup's referrals (41 queries at Alpha 12's p90, up to 8 each). At
-	// 128 such a lookup filled up, refused every nearer referral, and
-	// settled short of the nodes holding the value (DESIGN.md, *Lookup
-	// parallelism*).
+	// newcomer only in place of a failed one or an unqueried farthest, so
+	// it must not fill with nodes answered or in flight: zero means 512,
+	// room for a wide lookup's referrals (41 queries at Alpha 12's p90, up
+	// to 8 each). At 128 such a lookup filled up, refused every nearer
+	// referral, and settled short of the nodes holding the value
+	// (DESIGN.md, *Lookup parallelism*).
 	MaxCandidates       int
 	MaxTransactions     int
 	MaxItems            int
