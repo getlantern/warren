@@ -986,13 +986,17 @@ ID shares many bits with ours (some nodes mimic the IDs they're queried
 with; a live table held one at 121 bits) made about 120 empty buckets ones
 to refresh, each every 15 minutes. Measured idle side by side (`dhtbench
 -readonly -idle 30m`), a read-only node sent 5,808 `get_peers` an hour,
-from 7,694 (0.70 MB, from 0.91). What's left is the refreshes themselves:
-each is a full lookup to a random target in its bucket, about 45 queries,
-for about 21 buckets every 15 minutes. libtorrent refreshes instead with
-one query a tick, to the node it queried least recently, for a target in
-that node's bucket (`routing_table::next_refresh`,
-`node::send_single_refresh`), and a full lookup toward its own ID only
-while its table is shallow.
+from 7,694, in one run, and 7,120 against 7,110 in a second: it saves
+something only while the table holds such a deep node, and prevents the
+worst case (the 120 buckets seen live). The last bucket refreshed stands
+for every deeper one, so its refresh looks up our own ID, first when
+several are due. What's left, about 7,000 queries an hour on an idle phone,
+is the refreshes themselves: each is a full lookup to a random target in
+its bucket, about 45 queries, for about 21 buckets every 15 minutes.
+libtorrent refreshes instead with one query a tick, to the node it queried
+least recently, for a target in that node's bucket
+(`routing_table::next_refresh`, `node::send_single_refresh`), and a full
+lookup toward its own ID only while its table is shallow.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
