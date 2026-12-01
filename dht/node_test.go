@@ -359,14 +359,14 @@ func TestRefreshDepth(t *testing.T) {
 
 // TestMaintenanceRefreshesToRefreshDepth: over a refresh interval of
 // ticks, maintenance starts one lookup per bucket up to the refresh depth,
-// the last toward our own ID (which covers every deeper bucket), and none
-// past it, a lone deep node notwithstanding; a table with k or fewer nodes
-// is refreshed by looking up our own ID.
+// the last first, toward our own ID (which covers every deeper bucket),
+// and none past it, a lone deep node notwithstanding; a table with k or
+// fewer nodes is refreshed by looking up our own ID and its far half.
 func TestMaintenanceRefreshesToRefreshDepth(t *testing.T) {
 	r := rng(71)
 	refreshes := func(n *Node) []krpc.NodeID {
 		start := t0.Add(n.cfg.RefreshInterval) // every bucket due
-		for tick := range 100 { // under a refresh interval: each bucket once
+		for tick := range 100 {                // under a refresh interval: each bucket once
 			n.maintainTable(start.Add(time.Duration(tick)*n.cfg.MaintenanceInterval), n.main)
 			_, _ = n.Drain()
 		}
@@ -389,8 +389,11 @@ func TestMaintenanceRefreshesToRefreshDepth(t *testing.T) {
 	if len(got) != 21 {
 		t.Fatalf("%d refresh lookups, want 21 (buckets 0-20)", len(got))
 	}
+	if got[0] != n.cfg.ID {
+		t.Fatal("the last bucket wasn't refreshed first, by looking up our own ID")
+	}
 	seen := map[int]bool{}
-	for _, target := range got[:20] {
+	for _, target := range got[1:] {
 		seen[min(commonPrefix(n.cfg.ID, target), 159)] = true
 	}
 	for b := range 20 {
@@ -398,15 +401,13 @@ func TestMaintenanceRefreshesToRefreshDepth(t *testing.T) {
 			t.Fatalf("bucket %d wasn't refreshed", b)
 		}
 	}
-	if got[20] != n.cfg.ID {
-		t.Fatal("the last bucket wasn't refreshed by looking up our own ID")
-	}
 
 	small := New(Config{ID: outsiderID(r), Rand: rng(73), Unrestricted: true, MaxLookups: 400})
 	for b := range 5 {
 		small.main.heard(small.main.randomIDInBucket(b, r), addr(500+b), t0)
 	}
-	if got := refreshes(small); len(got) != 1 || got[0] != small.cfg.ID {
-		t.Fatalf("a small table's refreshes were %d lookups, want one of our own ID", len(got))
+	got = refreshes(small)
+	if len(got) != 2 || got[0] != small.cfg.ID || commonPrefix(small.cfg.ID, got[1]) != 0 {
+		t.Fatalf("a small table's refreshes were %d lookups, want our own ID and one in the far half", len(got))
 	}
 }

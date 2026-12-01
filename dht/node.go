@@ -1098,20 +1098,27 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 			pings--
 		}
 	})
+	// The last bucket stands for every one deeper: a lookup of our own ID
+	// refreshes them all (libtorrent looks up its own ID too, while its
+	// table is shallow). Its timer is that bucket's alone, an approximation:
+	// the deeper ones it covers aren't stamped. It's checked first, so after
+	// a partition our neighbourhood is refreshed before the rest.
 	d := t.refreshDepth()
-	for i := 0; i < d; i++ {
-		if now.Sub(t.buckets[i].changed) >= n.cfg.RefreshInterval {
-			t.buckets[i].changed = now
-			target := t.randomIDInBucket(i, n.cfg.Rand)
-			if i == d-1 {
-				// The last bucket stands for every one deeper: a lookup of
-				// our own ID refreshes them all, as libtorrent's does while
-				// its table is shallow.
-				target = t.self
-			}
-			n.startInternal(now, t, findNode, target, record{})
-			break
+	for j := range d {
+		i := (d - 1 + j) % d // d-1 first, then 0, 1, ...
+		if now.Sub(t.buckets[i].changed) < n.cfg.RefreshInterval {
+			continue
 		}
+		t.buckets[i].changed = now
+		if i == d-1 {
+			n.startInternal(now, t, findNode, t.self, record{})
+			if i > 0 {
+				break
+			}
+			// A table in one bucket: its far half is refreshed too.
+		}
+		n.startInternal(now, t, findNode, t.randomIDInBucket(i, n.cfg.Rand), record{})
+		break
 	}
 }
 
