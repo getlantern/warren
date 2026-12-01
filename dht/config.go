@@ -54,10 +54,11 @@ type Config struct {
 
 	K int
 	// Alpha is how many queries a lookup keeps active (not yet past the
-	// adaptive short timeout). Zero means 5: in live traces against
-	// libtorrent, 5 cut a hit's median by about 10 % and its p90 by about
-	// 13 % against 3, for about half again the queries, still finding
-	// every value; 8 and up lost values (DESIGN.md, *Lookup parallelism*).
+	// adaptive short timeout), in every lookup, internal ones included.
+	// Zero means 5: in live traces against libtorrent, 5 cut a hit's median
+	// by about 10 % and its p90 by about 13 % against 3, for about half
+	// again the queries, missing no more values in one run each; 8 and up
+	// lost values (DESIGN.md, *Lookup parallelism*).
 	Alpha        int
 	MaxInflight  int
 	QueryTimeout time.Duration

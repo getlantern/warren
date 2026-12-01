@@ -904,18 +904,19 @@ only, as the bench binds them), p50 / p90:
 The rehit phase, after the misses, has the same shape (925 against 364 ms;
 4 against 16 queries in the first 100 ms). libtorrent is faster by sending
 more at once: it opens 10 to 16 queries in the first 100 ms where warren
-opens its `Alpha` of 3 (since 5, *Lookup parallelism*), keeps about three
-times as many in flight, and pays for it in twice the queries and three
-times the unanswered ones. Round trips are close, and its first responders
-are nearer the target, consistent with sampling many more nodes at the
-start rather than a better table. warren's lookups rarely reach their
-in-flight cap (16): what holds them back is how few they start and how
-slowly they widen.
+opens its `Alpha` of 3 (raised to 5 since, see *Lookup parallelism*), keeps
+about three times as many in flight, and pays for it in twice the queries
+and three times the unanswered ones. Round trips are close, and its first
+responders are nearer the target, consistent with sampling many more nodes
+at the start rather than a better table. warren's lookups rarely reach
+their in-flight cap (16): what holds them back is how few they start and
+how slowly they widen.
 
 **Lookup parallelism (built).** `Alpha` defaults to 5, from 3. Swept live
 with `-trace`, one run at a time with libtorrent alongside as a check on
-the network (on Starlink, so slower overall than the runs above; 150 hits
-a run), p50 per found get:
+the network (on Starlink, so slower overall than the runs above; one run
+each, of the up to 150 items a run's storer manages to store), p50 per
+found get:
 
 | warren | ms to the value | queries | most in flight | found |
 |---|---|---|---|---|
@@ -926,12 +927,16 @@ a run), p50 per found get:
 
 libtorrent took 477 to 622 ms across the same runs and found every value.
 At 5, a hit is about 10 % faster at the median and 13 % at p90, for about
-half again the queries, and still finds every value. Past it warren starts
-missing values that libtorrent, sending as many queries, finds: at 12 it
-matches libtorrent's queries and in flight and comes within 100 ms of it,
-but loses one get in five. Counting only responders toward K
-(libtorrent's frontier rule, tried as an option) changed in flight and
-queries by at most one at any `Alpha`, so it wasn't kept.
+half again the queries, missing no more values than 3 did (one run each, so
+a difference of a value or two is noise). Past it warren starts missing
+values that libtorrent, sending as many queries, finds: at 12 it matches
+libtorrent's queries and in flight and comes within 100 ms of it, but loses
+one get in five. Counting only responders toward K (libtorrent's frontier
+rule, tried as an option) changed in flight and queries by at most one at
+any `Alpha`, so it wasn't kept. The default applies to every lookup,
+internal ones included (bucket refreshes, republishes), so their queries
+rise by about half too; what that costs a read-only phone in an hour hasn't
+been measured.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
