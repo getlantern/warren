@@ -657,7 +657,7 @@ func (n *Node) handleReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
 		n.answerToken(now, from, m, t.session)
 	case txRefresh:
 		if m.Y == krpc.Response {
-			n.refreshReply(now, m)
+			n.refreshReply(now, from, m)
 		}
 	}
 }
@@ -666,10 +666,12 @@ func (n *Node) handleReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
 // has room for, as libtorrent's heard_about takes them in unconfirmed: each
 // enters only once it answers. It leaves half the verification pings to
 // unknown queriers (handleQuery).
-func (n *Node) refreshReply(now time.Time, m *krpc.Msg) {
+func (n *Node) refreshReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
+	v4 := from.Addr().Unmap().Is4()
 	for _, ni := range slices.Concat(m.R.Nodes, m.R.Nodes6) {
 		a := netip.AddrPortFrom(ni.Addr.Addr().Unmap(), ni.Addr.Port())
-		if !a.Addr().IsValid() || a.Port() == 0 || n.verifying() >= 4 || n.pending(n.tableFor(ni.ID), a) {
+		// A referral of the other family is out of this socket's reach.
+		if !a.Addr().IsValid() || a.Port() == 0 || a.Addr().Is4() != v4 || n.verifying() >= 4 || n.pending(n.tableFor(ni.ID), a) {
 			continue
 		}
 		if n.iso.isolated && !n.isDomestic(a.Addr()) {
@@ -1116,8 +1118,8 @@ func (n *Node) replicateHeld(now time.Time) {
 }
 
 // onPartition makes each table's next maintenance a lookup toward our own
-// ID and, for a RefreshInterval, a fill lookup in each bucket short of the
-// last not filled since, full or not (fillDue), which refill it faster than
+// ID and, for a RefreshInterval, a fill lookup in each bucket in fillDue's
+// range not filled since, full or not, which refill it faster than
 // one query a tick, and republishes everything we own, so records move onto
 // the surviving side quickly.
 func (n *Node) onPartition(now time.Time) {
@@ -1152,10 +1154,11 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 	// toward our own ID every RefreshInterval; otherwise one query a tick, to
 	// the node queried least recently. Those fill deeper buckets, never far
 	// ones, which libtorrent fills from inbound queries a read-only node
-	// doesn't get, so a bucket short of the last with fewer than k nodes free
-	// of failures gets a lookup each RefreshInterval, a tick each; after a
-	// partition, and while isolated, every bucket does, and while isolated
-	// the lookup toward our own ID runs each interval however deep the table.
+	// doesn't get, so a bucket short of the last, up to the first sparse one
+	// past libtorrent's depth, with fewer than k nodes gets a lookup each
+	// RefreshInterval, a tick each; after a partition, and while isolated,
+	// every bucket in that range does, and while isolated the lookup toward
+	// our own ID runs each interval however deep the table.
 	if t.selfDue || ((t.ltDepth() < 4 || n.iso.isolated) && now.Sub(t.selfRefreshed) >= n.cfg.RefreshInterval) {
 		if n.startInternal(now, t, findNode, t.nearSelf(n.cfg.Rand), record{}) != nil {
 			t.selfRefreshed, t.selfDue = now, false
@@ -1174,13 +1177,16 @@ func (n *Node) maintainTable(now time.Time, t *table) {
 	if e == nil {
 		return
 	}
-	cp := min(commonPrefix(t.self, e.id), 159)
+	// The node's bucket in a libtorrent table, which ends at the refresh
+	// depth: a node deeper than its last, perhaps one mimicking IDs near
+	// ours, is in the last, so its target is no nearer us than libtorrent's.
+	b := min(commonPrefix(t.self, e.id), 159, max(t.refreshDepth()-1, 0))
 	q, a, kind := "ping", krpc.Args{}, txPing
 	// A node sharing 159 bits has no nearer target but our own ID.
-	if cp < 159 && !t.full(cp) {
-		// A target nearer us than the node itself (send_single_refresh): it
-		// answers with the nodes it knows of closer to us.
-		target := t.randomIDFrom(cp+1, n.cfg.Rand)
+	if b < 159 && !t.full(b) {
+		// A target nearer us than the node's bucket (send_single_refresh):
+		// it answers with the nodes it knows of closer to us.
+		target := t.randomIDFrom(b+1, n.cfg.Rand)
 		q, a, kind = "get_peers", krpc.Args{InfoHash: &target}, txRefresh
 	}
 	if n.send(now, e.addr, q, a, &txn{kind: kind}) {

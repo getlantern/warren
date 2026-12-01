@@ -361,33 +361,30 @@ func (t *table) nearSelf(r *rand.Rand) krpc.NodeID {
 	for i := 16; i < 20; i++ {
 		id[i] = byte(r.IntN(256))
 	}
+	if id == t.self {
+		id[19] ^= 1
+	}
 	return id
 }
 
-// fillDue is the first bucket short of the last a lookup should fill, or
+// fillDue is the first bucket short of the last, and no deeper than the
+// first sparse one past libtorrent's depth, that a lookup should fill, or
 // -1: within interval of a partition, one not filled since it; otherwise one
-// not filled for interval with fewer than k nodes free of failures (any,
-// while isolated).
+// not filled for interval with fewer than k nodes (any, while isolated). A
+// failing node still counts: the single refresh pings it, and its eviction
+// makes room.
 func (t *table) fillDue(now time.Time, interval time.Duration, isolated bool) int {
-	for i := range t.refreshDepth() - 1 {
+	// Up to the first sparse bucket past libtorrent's depth: a few nodes
+	// mimicking IDs near ours would otherwise stretch the refresh depth past
+	// dozens of empty buckets (82 and 122 deep, live), each looked up.
+	for i := range min(t.refreshDepth()-1, t.ltDepth()+2) {
 		b := &t.buckets[i]
 		if (!b.filled.After(t.partitioned) && now.Sub(t.partitioned) < interval) ||
-			(now.Sub(b.filled) >= interval && (isolated || t.live(i) < t.k)) {
+			(now.Sub(b.filled) >= interval && (isolated || len(b.nodes) < t.k)) {
 			return i
 		}
 	}
 	return -1
-}
-
-// live is how many of bucket i's nodes have no failures outstanding.
-func (t *table) live(i int) int {
-	n := 0
-	for _, e := range t.buckets[i].nodes {
-		if e.fails == 0 {
-			n++
-		}
-	}
-	return n
 }
 
 // nextRefresh is the entry maintenance queries next, as libtorrent's
