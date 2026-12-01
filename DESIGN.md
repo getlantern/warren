@@ -1050,18 +1050,21 @@ in another.
 
 **Eviction (tried, not kept).** A node is evicted after two timeouts in a
 row (`EvictAfterFailures`, 2), and at its first while a partition is
-suspected; a newcomer can take a failing node's place sooner. libtorrent's
-rule (`routing_table::node_failed`) was tried: a node swapped at its first
-timeout when its bucket has a replacement cached, and kept, failing, up to
-20 timeouts (`dht_max_fail_count`) when it doesn't, so a lossy link doesn't
-empty buckets; failing nodes left out of lookups and answers, as
-libtorrent's `find_node` leaves out nodes not confirmed. Measured idle side
-by side, the table held 179 nodes on both, and traffic differed within what
-runs vary by. Review found what keeping dead nodes costs warren's
-maintenance: a dead node pinged up to 20 times from the stale-ping budget,
-its timeouts enough to suggest a partition, a live node hidden from lookups
-for up to 15 minutes after one lost reply, and a bucket of failing nodes
-never refilled. With no gain to show for it, it wasn't kept.
+suspected; a newcomer can replace a node after its first timeout, before
+it's evicted. libtorrent's rule (`routing_table::node_failed`) was tried: a
+node swapped at its first timeout when its bucket has a replacement cached,
+and kept, failing, up to 20 timeouts (`dht_max_fail_count`) when it
+doesn't, so a lossy link doesn't empty buckets; failing nodes left out of
+lookups and answers, as libtorrent's `find_node` leaves out nodes not
+confirmed. Measured idle side by side (`dhtbench -readonly -idle 30m`, one
+run on Starlink), the table held 179 nodes on both, and it sent 2,596
+datagrams an hour (1,514 `get_peers`, 1,082 pings) against 3,182 (1,870 and
+1,312), within what runs vary by (*Single refresh*). Review found what
+keeping dead nodes costs warren's maintenance: a dead node pinged up to 20
+times from the stale-ping budget, its timeouts enough to suggest a
+partition, a live node hidden from lookups after one lost reply until a
+stale-node ping, up to `QuestionableAfter` (15 minutes), and a bucket of
+failing nodes never refilled. With no gain to show for it, it wasn't kept.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
