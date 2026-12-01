@@ -1038,14 +1038,14 @@ cut to the refresh depth, pays the same, so its idle traffic swung between
 2,400 and 6,900 datagrams an hour across runs). A failing node counts
 toward a bucket's K until it's evicted: the single refresh pings it, and
 its eviction makes room. Measured idle side by side (`dhtbench -readonly
--idle 30m`, one run on Starlink, before deep nodes' targets were made
-libtorrent's), a read-only node sent 2,694 datagrams an hour (1,388
-`get_peers`, 1,306 pings), from 6,338 (5,568 and 770): 0.25 MB sent and
-0.26 MB received an hour, from 0.67 and 0.82. Its table held 176 nodes at
-the end, against 170; it ran 27 fill lookups in the half hour, with the
-table looking 122 buckets deep for most of them. Single runs vary with how
-many mimicking nodes a table meets: an earlier build without the bound sent
-2,606 an hour in one run and 13,624 in another.
+-idle 30m`, on Starlink), a read-only node sent 2,060 datagrams an hour
+(934 `get_peers`, 1,126 pings), from 8,098 (7,528 and 570): 0.18 MB sent
+and 0.22 MB received an hour, from 0.88 and 0.93. Its table held 175 nodes
+at the end, against 182. An earlier run, before deep nodes' targets were
+made libtorrent's, sent 2,694 against 6,338, with 27 fill lookups in the
+half hour while the table looked 122 buckets deep. Single runs vary with
+how many mimicking nodes a table meets: an earlier build without the bound
+sent 2,606 an hour in one run and 13,624 in another.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1434,9 +1434,10 @@ libtorrent's median. `Alpha` now defaults to 8 (*Default `Alpha`*). An idle
 read-only node's refreshes are cut to the buckets a libtorrent table would
 have (*Refresh depth*), and then made libtorrent's, one query a tick, which
 with lookups filling far buckets that aren't full cut its idle traffic by
-more than half, to about 2,700 datagrams an hour (*Single refresh*). Next:
-preferring low-RTT nodes, and evicting only after two failures. Independent
-of A, so it fills the time while step A3's reviews run.
+half to three quarters, to 2,000 to 2,700 datagrams an hour (*Single
+refresh*). Next: preferring low-RTT nodes, and evicting only after two
+failures. Independent of A, so it fills the time while step A3's reviews
+run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
