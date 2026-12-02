@@ -1077,14 +1077,15 @@ verified first, then a shorter round trip, averaged as libtorrent's
 `update_rtt` (two thirds the old, a third the new) from each answer. A
 displaced node is dropped, as libtorrent drops it. Two hardenings
 libtorrent doesn't have: an unverified newcomer never displaces a verified
-node, even to fill an empty slot, since unverified IDs are free to choose;
-and a node that moves takes its new address's BEP 42 standing and loses its
-old round trip. Slots need K a power of two of 2 or more; any other K keeps
-the old rule. As in libtorrent, only nodes heard answering compete for a
-slot: an unknown querier isn't pinged to fill one. The shutdown simulation
-is unchanged over ten seeds (tables of 45 or 46 nodes, every reader keeps
-the record); what it does to lookup speed against libtorrent is to be
-measured live (`dhtbench -trace`).
+node, even to fill an empty slot or in place of one that missed a reply,
+since unverified IDs are free to choose; and a node that moves takes its
+new address's BEP 42 standing and loses its old round trip. Slots need K a
+power of two of 2 or more; any other K keeps the old rule. As in
+libtorrent, only nodes heard answering compete for a slot: an unknown
+querier isn't pinged to fill one. The shutdown simulation is unchanged over
+ten seeds (tables of 45 or 46 nodes, every reader keeps the record); what
+it does to lookup speed against libtorrent is to be measured live
+(`dhtbench -trace`).
 
 ## Phase 0: measure first (`natprobe/`, built)
 

@@ -200,6 +200,9 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 	}
 	worst := -1
 	for i, old := range b.nodes {
+		if !e.verified && old.verified {
+			continue // as displace: unverified IDs are free to choose
+		}
 		if old.fails > 0 && (worst < 0 || old.fails > b.nodes[worst].fails) {
 			worst = i
 		}
@@ -315,11 +318,13 @@ func (t *table) failed(addr netip.AddrPort, threshold int) (promoted *entry) {
 	b := t.bucketFor(e.id)
 	b.nodes = slices.DeleteFunc(b.nodes, func(x *entry) bool { return x == e })
 	t.unindex(e)
+	// Never the node just evicted, nor a second entry for a live ID: those
+	// copies are stale and go. One inadmissible for now (an IP or prefix
+	// limit) stays for later.
+	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == e.id || t.get(c.id) != nil })
 	for i := len(b.cache) - 1; i >= 0; i-- {
-		c := b.cache[i]
-		b.cache = slices.Delete(b.cache, i, i+1)
-		// Never the node just evicted, nor a second entry for a live ID.
-		if c.id != e.id && t.get(c.id) == nil && t.admissible(c.id, c.addr, b, nil) {
+		if c := b.cache[i]; t.admissible(c.id, c.addr, b, nil) {
+			b.cache = slices.Delete(b.cache, i, i+1)
 			c.fails = 0
 			b.nodes = append(b.nodes, c)
 			t.index(c)

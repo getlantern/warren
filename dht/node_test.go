@@ -1164,4 +1164,60 @@ func TestCacheCopiesAndPromotion(t *testing.T) {
 	if p := tb.failed(addr(10), 1); p != nil {
 		t.Fatalf("eviction promoted %v: the evicted node or a live ID's copy", p.addr)
 	}
+	if tb.get(y) != nil || len(tb.buckets[0].nodes) != 1 || tb.get(x).addr != addr(9) {
+		t.Fatal("eviction didn't leave just x, at its own address")
+	}
+	if len(tb.buckets[0].cache) != 0 {
+		t.Fatal("stale copies (the evicted node's, a live ID's) stayed cached")
+	}
+
+	// Admitted in place of a failing node, a cached node leaves no copy.
+	full := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	for s := range 8 {
+		full.heard(idInSlot(full, 0, s, r), addr(100+s), t0, 0)
+	}
+	full.failed(addr(100), 5)
+	z := idInSlot(full, 0, 0, r)
+	full.buckets[0].cache = []*entry{{id: z, addr: addr(120)}}
+	full.heard(z, addr(120), t0, 0)
+	if full.get(z) == nil || len(full.buckets[0].cache) != 0 {
+		t.Fatal("a cached node admitted in place of a failing one left its copy cached")
+	}
+}
+
+// An unverified newcomer doesn't take a failing verified node's place.
+func TestUnverifiedNeverReplacesFailingVerified(t *testing.T) {
+	r := rng(311)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	for s := range 8 {
+		tb.heard(idInSlot(tb, 0, s, r), addr(s+1), t0, 0)
+	}
+	for _, e := range tb.buckets[0].nodes {
+		e.verified = true
+	}
+	tb.failed(addr(1), 5)
+	fresh := idInSlot(tb, 0, 3, r)
+	tb.heard(fresh, addr(30), t0, 0)
+	if tb.get(fresh) != nil {
+		t.Fatal("an unverified newcomer replaced a verified node that missed one reply")
+	}
+}
+
+// Eviction keeps a cache entry that's only inadmissible for now.
+func TestEvictionKeepsTemporarilyInadmissible(t *testing.T) {
+	r := rng(321)
+	tb := newTable(outsiderID(r), 8, false, func(krpc.NodeID, netip.Addr) bool { return true })
+	a := netip.MustParseAddrPort("9.1.1.1:6881")
+	b := netip.MustParseAddrPort("9.2.2.2:6881")
+	x := tb.randomIDInBucket(0, r)
+	other := tb.randomIDInBucket(1, r)
+	tb.heard(x, a, t0, 0)
+	tb.heard(other, b, t0, 0)
+	// Cached: one at other's IP (inadmissible while other lives), none else.
+	blocked := &entry{id: tb.randomIDInBucket(0, r), addr: netip.AddrPortFrom(b.Addr(), 7000)}
+	tb.buckets[0].cache = []*entry{blocked}
+	tb.failed(a, 1)
+	if len(tb.buckets[0].cache) != 1 || tb.buckets[0].cache[0] != blocked {
+		t.Fatal("eviction dropped a cache entry that was only inadmissible for now")
+	}
 }
