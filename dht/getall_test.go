@@ -20,7 +20,7 @@ func getWithReplies(t *testing.T, key [32]byte, salt []byte, replies []*MutableI
 	ids := make([]krpc.NodeID, len(replies))
 	for i := range ids {
 		ids[i] = outsiderID(r)
-		n.primary.heard(ids[i], addr(i+1), t0)
+		n.primary.heard(ids[i], addr(i+1), t0, 0)
 	}
 	op, err := n.GetMutable(t0, key, salt)
 	if err != nil {

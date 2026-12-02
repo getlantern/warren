@@ -64,11 +64,11 @@ func TestTwoPersonalities(t *testing.T) {
 		if i%2 == 0 {
 			id := memberID(r, a.Addr())
 			members[id] = true
-			hub.comm.heard(id, a, t0)
+			hub.comm.heard(id, a, t0, 0)
 		} else {
 			id := outsiderID(r)
 			outsiders[id] = true
-			hub.main.heard(id, a, t0)
+			hub.main.heard(id, a, t0, 0)
 		}
 	}
 	target := outsiderID(r)
@@ -143,14 +143,14 @@ func TestPrefixDiversity(t *testing.T) {
 	for i := range 10 {
 		id := outsiderID(r)
 		id[0] = ^self[0]
-		tb.heard(id, netip.AddrPortFrom(netip.AddrFrom4([4]byte{9, 9, 9, byte(i + 1)}), 6881), t0)
+		tb.heard(id, netip.AddrPortFrom(netip.AddrFrom4([4]byte{9, 9, 9, byte(i + 1)}), 6881), t0, 0)
 	}
 	if got := len(tb.buckets[0].nodes); got != maxPerIPPrefixBucket {
 		t.Fatalf("bucket holds %d from one /24, want %d", got, maxPerIPPrefixBucket)
 	}
 	// A second identity on an occupied IP is refused.
 	id := outsiderID(r)
-	tb.heard(id, netip.AddrPortFrom(netip.AddrFrom4([4]byte{9, 9, 9, 1}), 7000), t0)
+	tb.heard(id, netip.AddrPortFrom(netip.AddrFrom4([4]byte{9, 9, 9, 1}), 7000), t0, 0)
 	if tb.get(id) != nil {
 		t.Fatal("second identity admitted on the same IP")
 	}
@@ -167,7 +167,7 @@ func TestClosestMatchesSort(t *testing.T) {
 	r := rng(47)
 	tb := newTable(outsiderID(r), 8, false, func(krpc.NodeID, netip.Addr) bool { return true })
 	for i := range 400 {
-		tb.heard(tb.randomIDInBucket(i%24, r), spread(i), t0)
+		tb.heard(tb.randomIDInBucket(i%24, r), spread(i), t0, 0)
 	}
 	var all []krpc.NodeInfo
 	tb.each(func(e *entry) { all = append(all, krpc.NodeInfo{ID: e.id, Addr: e.addr}) })
@@ -190,11 +190,11 @@ func TestCommunityTableRequiresBEP42(t *testing.T) {
 	n := New(Config{ID: memberID(r, addr(0).Addr()), Community: &key, Rand: rng(15)})
 	a := addr(5)
 	wrongIP := memberID(r, netip.MustParseAddr("8.8.8.8"))
-	n.comm.heard(wrongIP, a, t0)
+	n.comm.heard(wrongIP, a, t0, 0)
 	if n.comm.len() != 0 {
 		t.Fatal("member ID not bound to its address was admitted")
 	}
-	n.comm.heard(memberID(r, a.Addr()), a, t0)
+	n.comm.heard(memberID(r, a.Addr()), a, t0, 0)
 	if n.comm.len() != 1 {
 		t.Fatal("valid member rejected")
 	}
@@ -235,17 +235,17 @@ func TestFailingEntryMoveRevalidated(t *testing.T) {
 	tb := newTable(self, 8, false, func(krpc.NodeID, netip.Addr) bool { return true })
 	at := func(b byte) netip.AddrPort { return netip.AddrPortFrom(netip.AddrFrom4([4]byte{9, b, 0, 1}), 6881) }
 	a, b := outsiderID(r), outsiderID(r)
-	tb.heard(a, at(1), t0)
-	tb.heard(b, at(2), t0)
+	tb.heard(a, at(1), t0, 0)
+	tb.heard(b, at(2), t0, 0)
 	tb.failed(at(2), 5)
-	tb.heard(b, at(1), t0) // b claims a's address
+	tb.heard(b, at(1), t0, 0) // b claims a's address
 	if e := tb.byIP[tb.key(at(1))]; e == nil || e.id != a {
 		t.Fatalf("a's index entry was overwritten by a move: %+v", e)
 	}
 	if e := tb.get(b); e == nil || e.addr != at(2) {
 		t.Fatalf("b moved onto an occupied IP: %+v", e)
 	}
-	tb.heard(b, at(3), t0) // a free address is fine
+	tb.heard(b, at(3), t0, 0) // a free address is fine
 	if e := tb.get(b); e == nil || e.addr != at(3) || tb.byIP[tb.key(at(3))] != e {
 		t.Fatalf("legitimate move refused: %+v", e)
 	}
@@ -333,18 +333,18 @@ func TestRefreshDepth(t *testing.T) {
 	n := 0
 	for b := range 20 { // buckets 0-19 full
 		for range 8 {
-			tb.heard(tb.randomIDInBucket(b, r), addr(n+1), t0)
+			tb.heard(tb.randomIDInBucket(b, r), addr(n+1), t0, 0)
 			n++
 		}
 	}
 	for range 3 { // a few in bucket 20
-		tb.heard(tb.randomIDInBucket(20, r), addr(n+1), t0)
+		tb.heard(tb.randomIDInBucket(20, r), addr(n+1), t0, 0)
 		n++
 	}
 	if d := tb.refreshDepth(); d != 21 {
 		t.Fatalf("refresh depth %d, want 21 (buckets 0-20: 19 and 20 together hold more than k, so 20, with three, is the last)", d)
 	}
-	tb.heard(tb.randomIDInBucket(121, r), addr(n+1), t0) // one node 121 bits like ours
+	tb.heard(tb.randomIDInBucket(121, r), addr(n+1), t0, 0) // one node 121 bits like ours
 	if tb.depth() != 122 {
 		t.Fatalf("depth %d, want 122", tb.depth())
 	}
@@ -386,7 +386,7 @@ func TestSingleRefresh(t *testing.T) {
 	heard := func(b int) {
 		id := n.main.randomIDInBucket(b, r)
 		a := addr(len(byAddr) + 1)
-		n.main.heard(id, a, t0)
+		n.main.heard(id, a, t0, 0)
 		byAddr[a] = id
 	}
 	for b := range 20 {
@@ -401,7 +401,7 @@ func TestSingleRefresh(t *testing.T) {
 	// Full caches for buckets 0-9 alone.
 	for b := range 10 {
 		for i := range 8 {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(1000+8*b+i), t0)
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(1000+8*b+i), t0, 0)
 		}
 	}
 	if d := n.main.ltDepth(); d != 19 {
@@ -477,7 +477,7 @@ func TestSingleRefresh(t *testing.T) {
 
 	small := New(Config{ID: outsiderID(r), Rand: rng(73), Unrestricted: true})
 	for b := range 5 {
-		small.main.heard(small.main.randomIDInBucket(b, r), addr(500+b), t0)
+		small.main.heard(small.main.randomIDInBucket(b, r), addr(500+b), t0, 0)
 	}
 	if refreshSends(t, small, now); len(small.lookups) != 1 || !nearSelf(small.cfg.ID, small.lookups[0].target) {
 		t.Fatal("a shallow table wasn't refreshed by a lookup toward our own ID")
@@ -495,7 +495,7 @@ func TestSingleRefresh(t *testing.T) {
 	patchy := New(Config{ID: outsiderID(r), Rand: rng(74), Unrestricted: true})
 	for b, c := range []int{8, 8, 2, 2, 2, 2, 2, 2, 2, 2} {
 		for i := range c {
-			patchy.main.heard(patchy.main.randomIDInBucket(b, r), addr(600+10*b+i), t0)
+			patchy.main.heard(patchy.main.randomIDInBucket(b, r), addr(600+10*b+i), t0, 0)
 		}
 	}
 	if d := patchy.main.refreshDepth(); d != 7 {
@@ -528,10 +528,10 @@ func TestRefreshReplyVerifiesNodes(t *testing.T) {
 	n := New(Config{ID: outsiderID(r), Rand: rng(82), Unrestricted: true})
 	for b := range 20 {
 		for i := range 8 {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0, 0)
 		}
 	}
-	n.main.heard(n.main.randomIDInBucket(20, r), addr(200), t0) // a bucket with room
+	n.main.heard(n.main.randomIDInBucket(20, r), addr(200), t0, 0) // a bucket with room
 	now := t0.Add(time.Second)
 	var q krpc.Msg
 	var to netip.AddrPort
@@ -585,7 +585,7 @@ func TestRefreshSkipsNodePingedThisTick(t *testing.T) {
 	n := New(Config{ID: outsiderID(r), Rand: rng(92), Unrestricted: true})
 	for b := range 5 {
 		for i := range 8 {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0, 0)
 		}
 	}
 	now := t0.Add(n.cfg.QuestionableAfter)
@@ -609,7 +609,7 @@ func TestRefusedRefreshLookupStaysDue(t *testing.T) {
 	n := New(Config{ID: outsiderID(r), Rand: rng(102), Unrestricted: true, MaxLookups: 5, QuestionableAfter: time.Hour})
 	for b := range 6 {
 		for i := range 8 {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0, 0)
 		}
 	}
 	now := t0.Add(time.Second)
@@ -661,12 +661,12 @@ func TestRefreshPingsSparingly(t *testing.T) {
 	deep := New(Config{ID: outsiderID(r), Rand: rng(113), Unrestricted: true})
 	for b := range 5 {
 		for i := range 8 {
-			deep.main.heard(deep.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+			deep.main.heard(deep.main.randomIDInBucket(b, r), addr(8*b+i+1), t0, 0)
 		}
 	}
 	near := deep.cfg.ID
 	near[19] ^= 1
-	deep.main.heard(near, addr(999), t0)
+	deep.main.heard(near, addr(999), t0, 0)
 	if ms := refreshSends(t, deep, t0.Add(time.Second)); len(ms) != 1 || ms[0].Q != "get_peers" ||
 		*ms[0].A.InfoHash == deep.cfg.ID || commonPrefix(deep.cfg.ID, *ms[0].A.InfoHash) < 6 {
 		t.Fatal("the node sharing 159 bits wasn't sent libtorrent's last-bucket get_peers")
@@ -686,12 +686,12 @@ func TestFillPass(t *testing.T) {
 	n.main.selfRefreshed = t0 // as after a bootstrap: no lookup toward our ID due
 	for b := range 6 {
 		for i := range 8 {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+2), t0)
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+2), t0, 0)
 		}
 	}
 	for b, c := range map[int]int{6: 2, 7: 2, 8: 2, 9: 2, 10: 1, 11: 1, 12: 1} {
 		for i := range c {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(100+10*b+i), t0)
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(100+10*b+i), t0, 0)
 		}
 	}
 	if d := n.main.refreshDepth(); d != 9 {
@@ -744,11 +744,11 @@ func TestFillPass(t *testing.T) {
 	}
 	// A bucket the table deepens past after the partition, full, is due too.
 	for i := range 6 {
-		n.main.heard(n.main.randomIDInBucket(8, r), addr(400+i), part)
+		n.main.heard(n.main.randomIDInBucket(8, r), addr(400+i), part, 0)
 	}
 	for i := range 2 { // buckets 6 and 7 at k/2, so libtorrent's depth passes them
-		n.main.heard(n.main.randomIDInBucket(6, r), addr(410+i), part)
-		n.main.heard(n.main.randomIDInBucket(7, r), addr(420+i), part)
+		n.main.heard(n.main.randomIDInBucket(6, r), addr(410+i), part, 0)
+		n.main.heard(n.main.randomIDInBucket(7, r), addr(420+i), part, 0)
 	}
 	if d := n.main.refreshDepth(); d < 10 {
 		t.Fatalf("refresh depth %d, want the table deepened past bucket 8", d)
@@ -786,7 +786,7 @@ func TestSelfLookupStandsInForPartitionLookup(t *testing.T) {
 	r := rng(171)
 	for _, rejoin := range []bool{false, true} {
 		n := New(Config{ID: outsiderID(r), Rand: rng(172), Unrestricted: true})
-		n.main.heard(outsiderID(r), addr(1), t0)
+		n.main.heard(outsiderID(r), addr(1), t0, 0)
 		n.onPartition(t0)
 		var err error
 		if rejoin {
@@ -826,7 +826,7 @@ func TestStalePingsLeaveVerification(t *testing.T) {
 	n := New(Config{ID: outsiderID(r), Rand: rng(142), Unrestricted: true})
 	for b := range 5 {
 		for i := range 8 {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0, 0)
 		}
 	}
 	n.health.suspected = true
@@ -845,7 +845,7 @@ func TestFillPassRules(t *testing.T) {
 	n := New(Config{ID: outsiderID(r), Rand: rng(152), Unrestricted: true, QuestionableAfter: 4 * time.Hour})
 	for b := range 6 {
 		for i := range 8 {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0)
+			n.main.heard(n.main.randomIDInBucket(b, r), addr(8*b+i+1), t0, 0)
 		}
 	}
 	n.main.selfRefreshed = t0
@@ -970,7 +970,7 @@ func TestKnowsNormalizesAddress(t *testing.T) {
 	r := rng(221)
 	n := New(Config{ID: outsiderID(r), Rand: rng(222), Unrestricted: true})
 	v4 := addr(5)
-	n.main.heard(outsiderID(r), v4, t0)
+	n.main.heard(outsiderID(r), v4, t0, 0)
 	if !n.Knows(netip.AddrPortFrom(netip.AddrFrom16(v4.Addr().As16()), v4.Port())) {
 		t.Fatal("Knows didn't recognize a known node's IPv4-mapped address")
 	}
@@ -983,7 +983,7 @@ func TestSendUnmapsAddress(t *testing.T) {
 	n := New(Config{ID: outsiderID(r), Rand: rng(242), Unrestricted: true})
 	v4 := addr(6)
 	id := outsiderID(r)
-	n.main.heard(id, v4, t0)
+	n.main.heard(id, v4, t0, 0)
 	mapped := netip.AddrPortFrom(netip.AddrFrom16(v4.Addr().As16()), v4.Port())
 	n.send(t0, mapped, "ping", krpc.Args{}, &txn{kind: txPing})
 	sends, _ := n.Drain()
@@ -998,5 +998,89 @@ func TestSendUnmapsAddress(t *testing.T) {
 	n.HandlePacket(t0, v4, krpc.AppendMarshal(nil, &reply))
 	if len(n.txns) != 0 {
 		t.Fatal("the reply from the plain address didn't match the query")
+	}
+}
+
+// idInSlot is an ID in bucket b whose next three bits (libtorrent's prefix
+// slot for a bucket of 8) are s.
+func idInSlot(tb *table, b, s int, r *rand.Rand) krpc.NodeID {
+	id := tb.randomIDInBucket(b, r)
+	for j := range 3 {
+		p := b + 1 + j
+		bit := byte(0x80) >> (p % 8)
+		if s>>(2-j)&1 == 1 {
+			id[p/8] |= bit
+		} else {
+			id[p/8] &^= bit
+		}
+	}
+	return id
+}
+
+// A full bucket takes a newcomer as libtorrent's replace_node_impl does:
+// into a prefix slot no node holds, in place of the worst node of a slot
+// holding more than one; into a held slot only in place of a worse node
+// (unverified where it's verified, or slower). A node displaced waits in
+// the cache.
+func TestFullBucketReplacement(t *testing.T) {
+	r := rng(251)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	// Slots 0-6 one node each, 20 ms; slot 0 a second node, slower, 90 ms.
+	for s := range 7 {
+		tb.heard(idInSlot(tb, 0, s, r), addr(s+1), t0, 20*time.Millisecond)
+	}
+	slow := idInSlot(tb, 0, 0, r)
+	tb.heard(slow, addr(20), t0, 90*time.Millisecond)
+	if len(tb.buckets[0].nodes) != 8 {
+		t.Fatal("bucket 0 isn't full")
+	}
+	// Slot 7 is empty: a newcomer there replaces the worst of slot 0.
+	fresh := idInSlot(tb, 0, 7, r)
+	tb.heard(fresh, addr(30), t0, 200*time.Millisecond)
+	if tb.get(fresh) == nil || tb.get(slow) != nil {
+		t.Fatal("a newcomer in an empty slot didn't replace the worst of a crowded one")
+	}
+	if c := tb.buckets[0].cache; len(c) != 1 || c[0].id != slow {
+		t.Fatal("the displaced node didn't go to the cache")
+	}
+	// Slot 3 is held at 20 ms: a slower newcomer waits, a faster one replaces.
+	slower := idInSlot(tb, 0, 3, r)
+	tb.heard(slower, addr(40), t0, 50*time.Millisecond)
+	if tb.get(slower) != nil {
+		t.Fatal("a slower newcomer displaced a faster node in its slot")
+	}
+	faster := idInSlot(tb, 0, 3, r)
+	tb.heard(faster, addr(41), t0, 5*time.Millisecond)
+	if tb.get(faster) == nil {
+		t.Fatal("a faster newcomer didn't displace the slower node in its slot")
+	}
+}
+
+// An entry's round trip averages as libtorrent's update_rtt: two thirds the
+// old, a third the new; an untimed answer leaves it.
+func TestEntryRTT(t *testing.T) {
+	r := rng(261)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	id := outsiderID(r)
+	tb.heard(id, addr(1), t0, 90*time.Millisecond)
+	tb.heard(id, addr(1), t0, 30*time.Millisecond)
+	if e := tb.get(id); e.rtt != 70*time.Millisecond {
+		t.Fatalf("rtt %v, want 70ms", e.rtt)
+	}
+	tb.heard(id, addr(1), t0, 0)
+	if e := tb.get(id); e.rtt != 70*time.Millisecond {
+		t.Fatalf("an untimed answer changed rtt to %v", e.rtt)
+	}
+}
+
+func TestWorseOrdering(t *testing.T) {
+	fastUnverified := &entry{rtt: time.Millisecond}
+	slowVerified := &entry{rtt: time.Second, verified: true}
+	untimed := &entry{verified: true}
+	if !worse(fastUnverified, slowVerified) || worse(slowVerified, fastUnverified) {
+		t.Fatal("verification didn't come before round trip")
+	}
+	if !worse(untimed, slowVerified) {
+		t.Fatal("an untimed node wasn't worse than a timed one")
 	}
 }

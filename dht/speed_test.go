@@ -93,7 +93,7 @@ func TestPreviousEpochLookedUpNearBoundary(t *testing.T) {
 		r := rng(92)
 		n := New(Config{ID: outsiderID(r), Rand: rng(93)})
 		for i := 1; i <= 4; i++ {
-			n.primary.heard(outsiderID(r), addr(i), tc.at)
+			n.primary.heard(outsiderID(r), addr(i), tc.at, 0)
 		}
 		priv := ed25519.NewKeyFromSeed(make([]byte, 32))
 		if _, err := n.Signal(tc.at, priv, [32]byte{1}, []byte("hi")); err != nil {
@@ -123,7 +123,7 @@ func TestSlowAndLapsedQueries(t *testing.T) {
 	}
 	ids := []krpc.NodeID{near(19), near(15), near(10)} // nearest to farthest
 	for i, id := range ids[:2] {                       // the farthest arrives as a referral
-		n.primary.heard(id, addr(i+1), t0)
+		n.primary.heard(id, addr(i+1), t0, 0)
 	}
 	op, err := n.FindNode(t0, target)
 	if err != nil {
@@ -393,7 +393,7 @@ func TestExpireSurvivesCancelledLookup(t *testing.T) {
 	n := New(Config{ID: outsiderID(r), Rand: rng(107)})
 	start := time.Unix(epochOf(t0)*int64(RecordEpoch/time.Second), 0).Add(time.Minute)
 	for i := 1; i <= 4; i++ {
-		n.primary.heard(outsiderID(r), addr(i), start)
+		n.primary.heard(outsiderID(r), addr(i), start, 0)
 	}
 	priv := ed25519.NewKeyFromSeed(make([]byte, 32))
 	if _, err := n.Signal(start, priv, [32]byte{1}, []byte("hi")); err != nil {
@@ -574,7 +574,7 @@ func TestDefaultAlpha(t *testing.T) {
 	r := rng(96)
 	n := New(Config{ID: outsiderID(r), Rand: rng(97)})
 	for i := range 20 {
-		n.main.heard(outsiderID(r), addr(i+1), t0)
+		n.main.heard(outsiderID(r), addr(i+1), t0, 0)
 	}
 	_, _ = n.Drain()
 	if _, err := n.Get(t0, outsiderID(r)); err != nil {

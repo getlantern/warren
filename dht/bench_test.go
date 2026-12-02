@@ -29,7 +29,7 @@ func benchNode(b *testing.B) *Node {
 					id[bit/8] = id[bit/8]&^mask | tail[bit/8]&mask
 				}
 			}
-			n.primary.heard(id, addr(i), t0)
+			n.primary.heard(id, addr(i), t0, 0)
 			i++
 		}
 	}

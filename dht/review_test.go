@@ -46,8 +46,8 @@ func TestReferralsSplitByFamily(t *testing.T) {
 	r := rng(72)
 	n := New(Config{ID: outsiderID(r), Rand: rng(73)})
 	for i := 1; i <= 6; i++ {
-		n.main.heard(outsiderID(r), addr(i), t0)
-		n.main.heard(outsiderID(r), netip.AddrPortFrom(netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, byte(i), 15: 1}), 6881), t0)
+		n.main.heard(outsiderID(r), addr(i), t0, 0)
+		n.main.heard(outsiderID(r), netip.AddrPortFrom(netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, byte(i), 15: 1}), 6881), t0, 0)
 	}
 	target := outsiderID(r)
 	check := func(from netip.AddrPort, want []string, v4, v6 bool) {
@@ -320,8 +320,8 @@ func TestSiblingAnswersForeignFamily(t *testing.T) {
 	v4.SetSibling(v6)
 	v6.SetSibling(v4)
 	for i := 1; i <= 6; i++ {
-		v4.main.heard(outsiderID(r), addr(i), t0)
-		v6.main.heard(outsiderID(r), netip.AddrPortFrom(netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, byte(i), 15: 1}), 6881), t0)
+		v4.main.heard(outsiderID(r), addr(i), t0, 0)
+		v6.main.heard(outsiderID(r), netip.AddrPortFrom(netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, byte(i), 15: 1}), 6881), t0, 0)
 	}
 	target := outsiderID(r)
 	resp := query(t, v4, addr(100), krpc.Msg{Q: "find_node", A: krpc.Args{ID: outsiderID(r), Target: &target, Want: []string{"n4", "n6"}}})
@@ -352,8 +352,8 @@ func TestSiblingCommunityMustMatch(t *testing.T) {
 	}
 	for i := 1; i <= 4; i++ {
 		a := v6addr(i)
-		v6.comm.heard(ru.Tag(krpc.SecureID(a.Addr(), outsiderID(r))), a, t0)
-		v6.main.heard(outsiderID(r), v6addr(10+i), t0)
+		v6.comm.heard(ru.Tag(krpc.SecureID(a.Addr(), outsiderID(r))), a, t0, 0)
+		v6.main.heard(outsiderID(r), v6addr(10+i), t0, 0)
 	}
 	target := outsiderID(r)
 	resp := query(t, v4, addr(100), krpc.Msg{Q: "find_node", A: krpc.Args{ID: memberID(r, addr(100).Addr()), Target: &target, Want: []string{"n6"}}})
@@ -370,7 +370,7 @@ func TestSiblingCommunityMustMatch(t *testing.T) {
 // listener's records with a newer seq, so holders move their binding.
 func TestReboundResignsRecords(t *testing.T) {
 	n := New(Config{ID: outsiderID(rng(90)), Rand: rng(91), ReadOnly: true})
-	n.main.heard(outsiderID(rng(92)), addr(1), t0)
+	n.main.heard(outsiderID(rng(92)), addr(1), t0, 0)
 	priv := ed25519.NewKeyFromSeed(make([]byte, 32))
 	if err := n.Listen(t0, priv); err != nil {
 		t.Fatal(err)
@@ -426,7 +426,7 @@ func TestPreRebindReplyNotReflected(t *testing.T) {
 // that started before it can't install its holders afterwards.
 func TestReboundDropsStaleTokensAndPublications(t *testing.T) {
 	n := New(Config{ID: outsiderID(rng(96)), Rand: rng(97), ReadOnly: true})
-	n.main.heard(outsiderID(rng(98)), addr(1), t0)
+	n.main.heard(outsiderID(rng(98)), addr(1), t0, 0)
 	if err := n.Listen(t0, ed25519.NewKeyFromSeed(make([]byte, 32))); err != nil {
 		t.Fatal(err)
 	}
@@ -461,7 +461,7 @@ func TestLookupTiming(t *testing.T) {
 	ids := make([]krpc.NodeID, 3)
 	for i := range ids {
 		ids[i] = outsiderID(r)
-		n.primary.heard(ids[i], addr(i+1), t0)
+		n.primary.heard(ids[i], addr(i+1), t0, 0)
 	}
 	op, err := n.FindNode(t0, outsiderID(r))
 	if err != nil {
@@ -511,8 +511,8 @@ func TestSettledIgnoresDistantReplies(t *testing.T) {
 		return id
 	}
 	nearest, middle, far := near(19), near(10), near(0)
-	n.primary.heard(middle, addr(1), t0)
-	n.primary.heard(far, addr(2), t0)
+	n.primary.heard(middle, addr(1), t0, 0)
+	n.primary.heard(far, addr(2), t0, 0)
 	op, err := n.FindNode(t0, target)
 	if err != nil {
 		t.Fatal(err)
@@ -563,7 +563,7 @@ func TestGetTimingOnEarlyHit(t *testing.T) {
 	n := New(Config{ID: outsiderID(r), Rand: rng(85)})
 	ids := []krpc.NodeID{outsiderID(r), outsiderID(r)}
 	for i, id := range ids {
-		n.primary.heard(id, addr(i+1), t0)
+		n.primary.heard(id, addr(i+1), t0, 0)
 	}
 	v := []byte("5:hello")
 	op, err := n.Get(t0, krpc.NodeID(sha1.Sum(v)))
@@ -621,7 +621,7 @@ func TestRebindCountsAbandonedQueriesOnce(t *testing.T) {
 	n := New(Config{ID: outsiderID(r), Rand: rng(87)})
 	ids := []krpc.NodeID{outsiderID(r), outsiderID(r)}
 	for i, id := range ids {
-		n.primary.heard(id, addr(i+1), t0)
+		n.primary.heard(id, addr(i+1), t0, 0)
 	}
 	op, err := n.FindNode(t0, outsiderID(r))
 	if err != nil {

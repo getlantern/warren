@@ -641,7 +641,7 @@ func (n *Node) handleReply(now time.Time, from netip.AddrPort, m *krpc.Msg) {
 	}
 	if m.Y == krpc.Response {
 		if !m.RO {
-			n.tableFor(m.R.ID).heard(m.R.ID, from, now)
+			n.tableFor(m.R.ID).heard(m.R.ID, from, now, now.Sub(t.sent))
 		}
 		n.reflect(from, m.IP, now)
 	}

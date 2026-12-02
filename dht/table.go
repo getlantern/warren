@@ -1,6 +1,7 @@
 package dht
 
 import (
+	"math"
 	"math/bits"
 	"math/rand/v2"
 	"net/netip"
@@ -23,6 +24,11 @@ type entry struct {
 	// lastQueried is when maintenance last refreshed through this entry.
 	lastQueried time.Time
 	fails       int
+	// rtt is the entry's round trip, averaged as libtorrent's update_rtt
+	// (two thirds the old, a third the new), or 0 if none was timed;
+	// verified is whether its ID satisfies BEP 42 for its address.
+	rtt      time.Duration
+	verified bool
 }
 
 type bucket struct {
@@ -152,7 +158,9 @@ func (t *table) unindex(e *entry) {
 
 // heard records an authenticated response from id at addr. A live entry
 // never silently moves to a new address; a failing one may.
-func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time) {
+// heard records an answer from id at addr, rtt after the query (0 if not
+// timed).
+func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt time.Duration) {
 	b := t.bucketFor(id)
 	if e := t.get(id); e != nil {
 		if e.addr != addr {
@@ -170,12 +178,13 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time) {
 			t.index(e)
 		}
 		e.lastResp, e.fails = now, 0
+		e.sawRTT(rtt)
 		return
 	}
 	if !t.admissible(id, addr, b, nil) {
 		return
 	}
-	e := &entry{id: id, addr: addr, lastResp: now}
+	e := &entry{id: id, addr: addr, lastResp: now, rtt: rtt, verified: krpc.IsSecureID(addr.Addr(), id)}
 	if len(b.nodes) < t.k {
 		b.nodes = append(b.nodes, e)
 		t.index(e)
@@ -193,6 +202,88 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time) {
 		t.index(e)
 		return
 	}
+	if i := t.displace(b, e); i >= 0 {
+		// The node displaced is still good: it waits in the cache.
+		old := b.nodes[i]
+		t.unindex(old)
+		b.nodes[i] = e
+		t.index(e)
+		t.cacheAdd(b, old)
+		return
+	}
+	t.cacheAdd(b, e)
+}
+
+// displace is the node in full bucket b that newcomer e should take the
+// place of, or -1, as libtorrent's replace_node_impl picks it: the bucket's
+// IDs are spread over prefix slots (classify_prefix); a newcomer in a slot
+// no node holds replaces the worst node of a slot holding more than one, so
+// the bucket covers its range, and one in a held slot replaces that slot's
+// worst only if it's better (BEP 42 verified, then a lower round trip).
+func (t *table) displace(b *bucket, e *entry) int {
+	i := min(commonPrefix(t.self, e.id), 159)
+	nb := bits.Len(uint(t.k)) - 1 // log2 of k, a power of two
+	if nb == 0 || 1<<nb != t.k {
+		return -1
+	}
+	slot := func(id krpc.NodeID) int {
+		s := 0
+		for j := range nb {
+			p := i + 1 + j // past the bit that defines the bucket
+			if p < 160 {
+				s |= int(id[p/8]>>(7-p%8)&1) << (nb - 1 - j)
+			}
+		}
+		return s
+	}
+	count := make([]int, t.k)
+	for _, n := range b.nodes {
+		count[slot(n.id)]++
+	}
+	es := slot(e.id)
+	worst := -1
+	for j, n := range b.nodes {
+		ns := slot(n.id)
+		if (count[es] > 0 && ns == es) || (count[es] == 0 && count[ns] > 1) {
+			if worst < 0 || worse(n, b.nodes[worst]) {
+				worst = j
+			}
+		}
+	}
+	if worst >= 0 && count[es] > 0 && !worse(b.nodes[worst], e) {
+		return -1
+	}
+	return worst
+}
+
+// worse is libtorrent's node_entry ordering, reversed: a is worse than b if
+// unverified where b is verified, else if its round trip is longer (one
+// never timed is longest).
+func worse(a, b *entry) bool {
+	if a.verified != b.verified {
+		return b.verified
+	}
+	rt := func(e *entry) time.Duration {
+		if e.rtt == 0 {
+			return time.Duration(math.MaxInt64)
+		}
+		return e.rtt
+	}
+	return rt(a) > rt(b)
+}
+
+func (e *entry) sawRTT(rtt time.Duration) {
+	switch {
+	case rtt <= 0:
+	case e.rtt == 0:
+		e.rtt = rtt
+	default:
+		e.rtt = e.rtt*2/3 + rtt/3
+	}
+}
+
+func (t *table) cacheAdd(b *bucket, e *entry) {
+	id := e.id
 	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
 	if len(b.cache) >= t.k {
 		b.cache = b.cache[1:]
