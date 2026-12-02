@@ -181,9 +181,13 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 		e.sawRTT(rtt)
 		return
 	}
-	if !t.admissible(id, addr, b, nil) {
+	ip := addr.Addr().Unmap()
+	if id == t.self || !t.accept(id, ip) || t.byIP[t.key(addr)] != nil {
 		return
 	}
+	// The prefix limits are judged against the bucket as it would be: a
+	// newcomer may take the place of a node from its own /24 at the limit.
+	fits := t.admissible(id, addr, b, nil)
 	e := &entry{id: id, addr: addr, lastResp: now, verified: krpc.IsSecureID(addr.Addr(), id)}
 	// A cached node answering again keeps its averaged round trip, so one
 	// sample doesn't decide a displacement.
@@ -192,10 +196,20 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 	}
 	e.sawRTT(rtt)
 	// Its cached copy, if any, is superseded however it gets in.
-	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
-	if len(b.nodes) < t.k {
-		b.nodes = append(b.nodes, e)
+	admit := func(i int) {
+		b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
+		if i < 0 {
+			b.nodes = append(b.nodes, e)
+		} else {
+			t.unindex(b.nodes[i])
+			b.nodes[i] = e
+		}
 		t.index(e)
+	}
+	if len(b.nodes) < t.k {
+		if fits {
+			admit(-1)
+		}
 		return
 	}
 	worst := -1
@@ -203,24 +217,47 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 		if !e.verified && old.verified {
 			continue // as displace: unverified IDs are free to choose
 		}
+		if !t.fitsReplacing(addr, b, old) {
+			continue
+		}
 		if old.fails > 0 && (worst < 0 || old.fails > b.nodes[worst].fails) {
 			worst = i
 		}
 	}
 	if worst >= 0 {
-		t.unindex(b.nodes[worst])
-		b.nodes[worst] = e
-		t.index(e)
+		admit(worst)
 		return
 	}
-	if i := t.displace(b, e); i >= 0 {
-		// Dropped, as libtorrent's replace_node_impl drops it.
-		t.unindex(b.nodes[i])
-		b.nodes[i] = e
-		t.index(e)
+	if i := t.displace(b, e); i >= 0 && t.fitsReplacing(addr, b, b.nodes[i]) {
+		admit(i) // the displaced node is dropped, as libtorrent drops it
 		return
 	}
-	t.cacheAdd(b, e)
+	if fits {
+		t.cacheAdd(b, e)
+	}
+}
+
+// fitsReplacing reports whether a node at addr keeps within the per-/24
+// limits in place of old in bucket b: old's place in both counts is freed.
+func (t *table) fitsReplacing(addr netip.AddrPort, b *bucket, old *entry) bool {
+	if t.unrestricted {
+		return true
+	}
+	p := prefixOf(addr.Addr().Unmap())
+	tp := t.prefix[p]
+	if prefixOf(old.addr.Addr()) == p {
+		tp--
+	}
+	if tp >= maxPerIPPrefixTable {
+		return false
+	}
+	n := 0
+	for _, e := range b.nodes {
+		if e != old && prefixOf(e.addr.Addr()) == p {
+			n++
+		}
+	}
+	return n < maxPerIPPrefixBucket
 }
 
 // displace is the node in full bucket b that newcomer e should take the
@@ -349,12 +386,27 @@ func (t *table) wantsVerify(id krpc.NodeID, addr netip.AddrPort) bool {
 	if len(b.nodes) < t.k {
 		return true
 	}
+	verified := krpc.IsSecureID(addr.Addr(), id)
 	for _, e := range b.nodes {
-		if e.fails > 0 {
+		// heard won't let an unverified node take a verified one's place.
+		if e.fails > 0 && (verified || !e.verified) {
 			return true
 		}
 	}
 	return false
+}
+
+// forgetRTTs drops every live and cached entry's round trip, measured on a
+// network the node has left.
+func (t *table) forgetRTTs() {
+	for i := range t.buckets {
+		for _, e := range t.buckets[i].nodes {
+			e.rtt = 0
+		}
+		for _, e := range t.buckets[i].cache {
+			e.rtt = 0
+		}
+	}
 }
 
 func (t *table) contains(addr netip.AddrPort) bool {

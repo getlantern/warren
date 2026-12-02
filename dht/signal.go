@@ -537,7 +537,12 @@ func (n *Node) holderOwner(h *holder) *listener {
 // mappings on the new network. Routing contacts stay: their addresses
 // didn't change.
 func (n *Node) Rebound(now time.Time) {
-	n.rtt = rttEstimator{}           // round trips on the old network say nothing about the new
+	n.rtt = rttEstimator{} // round trips on the old network say nothing about the new
+	for _, t := range []*table{n.comm, n.main} {
+		if t != nil {
+			t.forgetRTTs() // nor do the contacts' own
+		}
+	}
 	n.resignedFor = netip.AddrPort{} // a new network: any address may be a move again
 	n.reflections, n.destOrder = nil, nil
 	n.gen++

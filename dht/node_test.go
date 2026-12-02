@@ -1221,3 +1221,84 @@ func TestEvictionKeepsTemporarilyInadmissible(t *testing.T) {
 		t.Fatal("eviction dropped a cache entry that was only inadmissible for now")
 	}
 }
+
+// The per-/24 limits are judged against the bucket as it would be: a faster
+// newcomer from a /24 at its limit takes the place of a node from that /24
+// in its slot, but not of a node from another /24, which would exceed it.
+func TestReplacementWithinPrefixLimits(t *testing.T) {
+	r := rng(331)
+	tb := newTable(outsiderID(r), 8, false, func(krpc.NodeID, netip.Addr) bool { return true })
+	at := func(c, d byte) netip.AddrPort { return netip.AddrPortFrom(netip.AddrFrom4([4]byte{9, c, 0, d}), 6881) }
+	// Slot 0: two nodes from 9.1.0.0/24 (the bucket's limit), one slow.
+	slow := idInSlot(tb, 0, 0, r)
+	tb.heard(idInSlot(tb, 0, 0, r), at(1, 1), t0, 20*time.Millisecond)
+	tb.heard(slow, at(1, 2), t0, 90*time.Millisecond)
+	// Slots 1-6 from other /24s; slot 7 left empty.
+	for s := 1; s < 7; s++ {
+		tb.heard(idInSlot(tb, 0, s, r), at(byte(10+s), 1), t0, 20*time.Millisecond)
+	}
+	if len(tb.buckets[0].nodes) != 8 {
+		t.Fatal("bucket 0 isn't full")
+	}
+	fast := idInSlot(tb, 0, 0, r)
+	tb.heard(fast, at(1, 3), t0, 5*time.Millisecond)
+	if tb.get(fast) == nil || tb.get(slow) != nil {
+		t.Fatal("a faster node from a /24 at its limit didn't replace the slow one from it")
+	}
+	// Control: slot 0 holds two from 9.1.0.0/24; slot 1 two from other
+	// /24s, one slowest of all. A newcomer from 9.1.0.0/24 in the empty
+	// slot 7 would displace that slowest node, making three from the /24.
+	ctl := newTable(outsiderID(r), 8, false, func(krpc.NodeID, netip.Addr) bool { return true })
+	ctl.heard(idInSlot(ctl, 0, 0, r), at(1, 1), t0, 20*time.Millisecond)
+	ctl.heard(idInSlot(ctl, 0, 0, r), at(1, 2), t0, 20*time.Millisecond)
+	ctl.heard(idInSlot(ctl, 0, 1, r), at(21, 1), t0, 20*time.Millisecond)
+	ctl.heard(idInSlot(ctl, 0, 1, r), at(22, 1), t0, 200*time.Millisecond)
+	for s := 2; s < 6; s++ {
+		ctl.heard(idInSlot(ctl, 0, s, r), at(byte(30+s), 1), t0, 20*time.Millisecond)
+	}
+	if len(ctl.buckets[0].nodes) != 8 {
+		t.Fatal("the control's bucket 0 isn't full")
+	}
+	extra := idInSlot(ctl, 0, 7, r)
+	ctl.heard(extra, at(1, 4), t0, time.Millisecond)
+	if ctl.get(extra) != nil {
+		t.Fatal("a replacement exceeded the bucket's per-/24 limit")
+	}
+}
+
+// Rebound drops the contacts' round trips with the node's own: they were
+// measured on the old network.
+func TestReboundForgetsEntryRTTs(t *testing.T) {
+	r := rng(341)
+	n := New(Config{ID: outsiderID(r), Rand: rng(342), Unrestricted: true})
+	id := outsiderID(r)
+	n.main.heard(id, addr(1), t0, 40*time.Millisecond)
+	b := n.main.bucketFor(id)
+	b.cache = append(b.cache, &entry{id: outsiderID(r), addr: addr(2), rtt: 50 * time.Millisecond})
+	n.Rebound(t0)
+	if n.main.get(id).rtt != 0 || b.cache[0].rtt != 0 {
+		t.Fatal("Rebound kept round trips from the old network")
+	}
+}
+
+// An unverified querier isn't pinged for a place only a failing verified
+// node would free: heard wouldn't let it take that place.
+func TestWantsVerifyMatchesVerifiedGuard(t *testing.T) {
+	r := rng(351)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	for s := range 8 {
+		tb.heard(idInSlot(tb, 0, s, r), addr(s+1), t0, 0)
+	}
+	for _, e := range tb.buckets[0].nodes {
+		e.verified = true
+	}
+	tb.failed(addr(1), 5)
+	if tb.wantsVerify(idInSlot(tb, 0, 2, r), addr(40)) {
+		t.Fatal("an unverified querier was to be pinged for a verified node's place")
+	}
+	tb.buckets[0].nodes[1].verified = false
+	tb.failed(tb.buckets[0].nodes[1].addr, 5)
+	if !tb.wantsVerify(idInSlot(tb, 0, 2, r), addr(41)) {
+		t.Fatal("an unverified querier wasn't to be pinged for an unverified failing node's place")
+	}
+}
