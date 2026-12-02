@@ -1066,6 +1066,26 @@ partition, a live node hidden from lookups after one lost reply until a
 stale-node ping, up to `QuestionableAfter` (15 minutes), and a bucket of
 failing nodes never refilled. With no gain to show for it, it wasn't kept.
 
+**Bucket replacement (built).** A full bucket took a newcomer only in place
+of a failing node, else into its cache. It now does as libtorrent's
+`replace_node_impl`: the bucket's IDs are spread over prefix slots
+(`classify_prefix`: the ID's bits after the one that defines the bucket,
+three for K of 8); a newcomer in a slot no node holds replaces the worst
+node of a slot holding more than one, so the bucket covers its range, and
+one in a held slot replaces that slot's worst only if it's better: BEP 42
+verified first, then a shorter round trip, averaged as libtorrent's
+`update_rtt` (two thirds the old, a third the new) from each answer. A
+displaced node is dropped, as libtorrent drops it. Two hardenings
+libtorrent doesn't have: an unverified newcomer never displaces a verified
+node, even to fill an empty slot, since unverified IDs are free to choose;
+and a node that moves takes its new address's BEP 42 standing and loses its
+old round trip. Slots need K a power of two of 2 or more; any other K keeps
+the old rule. As in libtorrent, only nodes heard answering compete for a
+slot: an unknown querier isn't pinged to fill one. The shutdown simulation
+is unchanged over ten seeds (tables of 45 or 46 nodes, every reader keeps
+the record); what it does to lookup speed against libtorrent is to be
+measured live (`dhtbench -trace`).
+
 ## Phase 0: measure first (`natprobe/`, built)
 
 `natprobe` uses **public Mainline nodes as reflectors**: BEP 42 responses carry the
@@ -1455,8 +1475,9 @@ have (*Refresh depth*), and then made libtorrent's, one query a tick, which
 with lookups filling far buckets that aren't full cut its idle traffic by
 half to three quarters, to 2,000 to 2,700 datagrams an hour (*Single
 refresh*). libtorrent's eviction rule was tried and not kept (*Eviction*).
-Next: preferring low-RTT nodes. Independent of A, so it fills the time
-while step A3's reviews run.
+Full buckets now prefer better nodes, as libtorrent's do (*Bucket
+replacement*); next, measuring what that does to lookup speed. Independent
+of A, so it fills the time while step A3's reviews run.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to

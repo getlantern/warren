@@ -1144,3 +1144,24 @@ func TestCachedNodeKeepsRTT(t *testing.T) {
 		t.Fatal("one fast sample let a slow cached node displace a faster one")
 	}
 }
+
+// A cached node admitted any way leaves no stale copy behind, and eviction
+// never promotes the node it evicts nor a second entry for a live ID.
+func TestCacheCopiesAndPromotion(t *testing.T) {
+	r := rng(301)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	x := tb.randomIDInBucket(0, r)
+	tb.buckets[0].cache = []*entry{{id: x, addr: addr(9), rtt: 90 * time.Millisecond}}
+	tb.heard(x, addr(9), t0, 30*time.Millisecond) // room: admitted directly
+	if len(tb.buckets[0].cache) != 0 {
+		t.Fatal("a cached node admitted to a bucket with room left its copy cached")
+	}
+	// x is live; a stale cache copy of it at another address must not be
+	// promoted when another node is evicted.
+	y := tb.randomIDInBucket(0, r)
+	tb.heard(y, addr(10), t0, 0)
+	tb.buckets[0].cache = []*entry{{id: x, addr: addr(11)}, {id: y, addr: addr(10)}}
+	if p := tb.failed(addr(10), 1); p != nil {
+		t.Fatalf("eviction promoted %v: the evicted node or a live ID's copy", p.addr)
+	}
+}

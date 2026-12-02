@@ -191,6 +191,8 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 		e.rtt = b.cache[i].rtt
 	}
 	e.sawRTT(rtt)
+	// Its cached copy, if any, is superseded however it gets in.
+	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
 	if len(b.nodes) < t.k {
 		b.nodes = append(b.nodes, e)
 		t.index(e)
@@ -213,7 +215,6 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 		t.unindex(b.nodes[i])
 		b.nodes[i] = e
 		t.index(e)
-		b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
 		return
 	}
 	t.cacheAdd(b, e)
@@ -317,7 +318,8 @@ func (t *table) failed(addr netip.AddrPort, threshold int) (promoted *entry) {
 	for i := len(b.cache) - 1; i >= 0; i-- {
 		c := b.cache[i]
 		b.cache = slices.Delete(b.cache, i, i+1)
-		if t.admissible(c.id, c.addr, b, nil) {
+		// Never the node just evicted, nor a second entry for a live ID.
+		if c.id != e.id && t.get(c.id) == nil && t.admissible(c.id, c.addr, b, nil) {
 			c.fails = 0
 			b.nodes = append(b.nodes, c)
 			t.index(c)
@@ -330,9 +332,7 @@ func (t *table) failed(addr netip.AddrPort, threshold int) (promoted *entry) {
 // wantsVerify reports whether pinging an unknown querier could change the
 // table: it must be admissible and its bucket must have room or a failing
 // entry. Verifying anything else would only churn the replacement cache, and
-// two nodes in each other's caches would ping each other forever. A node
-// that could take an empty prefix slot of a full bucket (displace) isn't
-// pinged for it: as libtorrent, only nodes heard answering compete there.
+// two nodes in each other's caches would ping each other forever.
 func (t *table) wantsVerify(id krpc.NodeID, addr netip.AddrPort) bool {
 	if t.get(id) != nil {
 		return false
