@@ -290,6 +290,9 @@ func (n *Node) NextWakeup() time.Time {
 // ---- outbound ----
 
 func (n *Node) send(now time.Time, to netip.AddrPort, q string, a krpc.Args, t *txn) bool {
+	// Unmapped, as HandlePacket gives a reply's sender and the table holds
+	// addresses, so the transaction matches its reply and is the entry's.
+	to = netip.AddrPortFrom(to.Addr().Unmap(), to.Port())
 	if len(n.txns) >= n.cfg.MaxTransactions {
 		return false
 	}
