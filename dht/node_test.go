@@ -963,3 +963,15 @@ func TestLookupSeedUnmapped(t *testing.T) {
 		t.Fatal("the seed's reply wasn't matched")
 	}
 }
+
+// Knows takes an IPv4-mapped address as the plain one an entry was heard
+// at, as HandlePacket unmaps a sender's.
+func TestKnowsNormalizesAddress(t *testing.T) {
+	r := rng(221)
+	n := New(Config{ID: outsiderID(r), Rand: rng(222), Unrestricted: true})
+	v4 := addr(5)
+	n.main.heard(outsiderID(r), v4, t0)
+	if !n.Knows(netip.AddrPortFrom(netip.AddrFrom16(v4.Addr().As16()), v4.Port())) {
+		t.Fatal("Knows didn't recognize a known node's IPv4-mapped address")
+	}
+}
