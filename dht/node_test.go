@@ -398,10 +398,11 @@ func TestSingleRefresh(t *testing.T) {
 		heard(b) // buckets with room
 	}
 	heard(121) // deep, as an ID-mimicking node is
-	// Full caches for buckets 0-9 alone.
+	// Full caches for buckets 0-9 alone (set directly: heard would spread
+	// newcomers into the buckets' empty prefix slots).
 	for b := range 10 {
 		for i := range 8 {
-			n.main.heard(n.main.randomIDInBucket(b, r), addr(1000+8*b+i), t0, 0)
+			n.main.buckets[b].cache = append(n.main.buckets[b].cache, &entry{id: n.main.randomIDInBucket(b, r), addr: addr(1000 + 8*b + i), lastResp: t0})
 		}
 	}
 	if d := n.main.ltDepth(); d != 19 {
@@ -1020,8 +1021,8 @@ func idInSlot(tb *table, b, s int, r *rand.Rand) krpc.NodeID {
 // A full bucket takes a newcomer as libtorrent's replace_node_impl does:
 // into a prefix slot no node holds, in place of the worst node of a slot
 // holding more than one; into a held slot only in place of a worse node
-// (unverified where it's verified, or slower). A node displaced waits in
-// the cache.
+// (unverified where it's verified, or slower). A node displaced is dropped,
+// and an unverified newcomer never displaces a verified node.
 func TestFullBucketReplacement(t *testing.T) {
 	r := rng(251)
 	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
@@ -1040,8 +1041,8 @@ func TestFullBucketReplacement(t *testing.T) {
 	if tb.get(fresh) == nil || tb.get(slow) != nil {
 		t.Fatal("a newcomer in an empty slot didn't replace the worst of a crowded one")
 	}
-	if c := tb.buckets[0].cache; len(c) != 1 || c[0].id != slow {
-		t.Fatal("the displaced node didn't go to the cache")
+	if len(tb.buckets[0].cache) != 0 {
+		t.Fatal("the displaced node was cached, not dropped as libtorrent drops it")
 	}
 	// Slot 3 is held at 20 ms: a slower newcomer waits, a faster one replaces.
 	slower := idInSlot(tb, 0, 3, r)
@@ -1071,6 +1072,12 @@ func TestEntryRTT(t *testing.T) {
 	if e := tb.get(id); e.rtt != 70*time.Millisecond {
 		t.Fatalf("an untimed answer changed rtt to %v", e.rtt)
 	}
+	// A clock stepping back mustn't make a newcomer look fastest of all.
+	neg := outsiderID(r)
+	tb.heard(neg, addr(2), t0, -time.Second)
+	if e := tb.get(neg); e.rtt != 0 {
+		t.Fatalf("a negative first round trip was kept: %v", e.rtt)
+	}
 }
 
 func TestWorseOrdering(t *testing.T) {
@@ -1082,5 +1089,58 @@ func TestWorseOrdering(t *testing.T) {
 	}
 	if !worse(untimed, slowVerified) {
 		t.Fatal("an untimed node wasn't worse than a timed one")
+	}
+}
+
+// An entry that moves takes the new address's BEP 42 standing, and its old
+// round trip goes.
+func TestMoveResetsVerification(t *testing.T) {
+	r := rng(271)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	a := netip.MustParseAddrPort("9.9.9.9:6881")
+	id := krpc.SecureID(a.Addr(), outsiderID(r))
+	tb.heard(id, a, t0, 40*time.Millisecond)
+	if e := tb.get(id); !e.verified {
+		t.Fatal("a BEP 42 ID wasn't verified at its address")
+	}
+	tb.failed(a, 5)
+	tb.heard(id, netip.MustParseAddrPort("8.8.8.8:6881"), t0, 0)
+	if e := tb.get(id); e.verified || e.rtt != 0 {
+		t.Fatalf("after a move: verified %v, rtt %v; want false, 0", e.verified, e.rtt)
+	}
+}
+
+// Filling an empty slot doesn't let an unverified newcomer displace a
+// verified node.
+func TestUnverifiedNeverDisplacesVerified(t *testing.T) {
+	r := rng(281)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	for s := range 7 {
+		tb.heard(idInSlot(tb, 0, s, r), addr(s+1), t0, 20*time.Millisecond)
+	}
+	tb.heard(idInSlot(tb, 0, 0, r), addr(20), t0, 90*time.Millisecond)
+	for _, e := range tb.buckets[0].nodes {
+		e.verified = true
+	}
+	fresh := idInSlot(tb, 0, 7, r)
+	tb.heard(fresh, addr(30), t0, time.Millisecond)
+	if tb.get(fresh) != nil {
+		t.Fatal("an unverified newcomer displaced a verified node to fill an empty slot")
+	}
+}
+
+// A cached node answering again competes with its averaged round trip, not
+// one sample.
+func TestCachedNodeKeepsRTT(t *testing.T) {
+	r := rng(291)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	for s := range 8 {
+		tb.heard(idInSlot(tb, 0, s, r), addr(s+1), t0, 30*time.Millisecond)
+	}
+	c := idInSlot(tb, 0, 3, r)
+	tb.buckets[0].cache = []*entry{{id: c, addr: addr(40), rtt: 90 * time.Millisecond}}
+	tb.heard(c, addr(40), t0, 10*time.Millisecond) // averages to 63 ms, slower than 30
+	if tb.get(c) != nil {
+		t.Fatal("one fast sample let a slow cached node displace a faster one")
 	}
 }

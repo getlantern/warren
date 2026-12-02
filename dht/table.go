@@ -156,10 +156,9 @@ func (t *table) unindex(e *entry) {
 	}
 }
 
-// heard records an authenticated response from id at addr. A live entry
-// never silently moves to a new address; a failing one may.
-// heard records an answer from id at addr, rtt after the query (0 if not
-// timed).
+// heard records an authenticated response from id at addr, rtt after the
+// query (0 if not timed). A live entry never silently moves to a new
+// address; a failing one may.
 func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt time.Duration) {
 	b := t.bucketFor(id)
 	if e := t.get(id); e != nil {
@@ -174,7 +173,8 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 				t.index(e)
 				return
 			}
-			e.addr = addr
+			// Verification and round trip were the old address's.
+			e.addr, e.verified, e.rtt = addr, krpc.IsSecureID(addr.Addr(), id), 0
 			t.index(e)
 		}
 		e.lastResp, e.fails = now, 0
@@ -184,7 +184,13 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 	if !t.admissible(id, addr, b, nil) {
 		return
 	}
-	e := &entry{id: id, addr: addr, lastResp: now, rtt: rtt, verified: krpc.IsSecureID(addr.Addr(), id)}
+	e := &entry{id: id, addr: addr, lastResp: now, verified: krpc.IsSecureID(addr.Addr(), id)}
+	// A cached node answering again keeps its averaged round trip, so one
+	// sample doesn't decide a displacement.
+	if i := slices.IndexFunc(b.cache, func(c *entry) bool { return c.id == id && c.addr == addr }); i >= 0 {
+		e.rtt = b.cache[i].rtt
+	}
+	e.sawRTT(rtt)
 	if len(b.nodes) < t.k {
 		b.nodes = append(b.nodes, e)
 		t.index(e)
@@ -203,12 +209,11 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 		return
 	}
 	if i := t.displace(b, e); i >= 0 {
-		// The node displaced is still good: it waits in the cache.
-		old := b.nodes[i]
-		t.unindex(old)
+		// Dropped, as libtorrent's replace_node_impl drops it.
+		t.unindex(b.nodes[i])
 		b.nodes[i] = e
 		t.index(e)
-		t.cacheAdd(b, old)
+		b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
 		return
 	}
 	t.cacheAdd(b, e)
@@ -250,7 +255,12 @@ func (t *table) displace(b *bucket, e *entry) int {
 			}
 		}
 	}
-	if worst >= 0 && count[es] > 0 && !worse(b.nodes[worst], e) {
+	if worst < 0 || (count[es] > 0 && !worse(b.nodes[worst], e)) {
+		return -1
+	}
+	// However it would spread the bucket, an unverified newcomer never
+	// displaces a verified node: unverified IDs are free to choose.
+	if !e.verified && b.nodes[worst].verified {
 		return -1
 	}
 	return worst
@@ -320,7 +330,9 @@ func (t *table) failed(addr netip.AddrPort, threshold int) (promoted *entry) {
 // wantsVerify reports whether pinging an unknown querier could change the
 // table: it must be admissible and its bucket must have room or a failing
 // entry. Verifying anything else would only churn the replacement cache, and
-// two nodes in each other's caches would ping each other forever.
+// two nodes in each other's caches would ping each other forever. A node
+// that could take an empty prefix slot of a full bucket (displace) isn't
+// pinged for it: as libtorrent, only nodes heard answering compete there.
 func (t *table) wantsVerify(id krpc.NodeID, addr netip.AddrPort) bool {
 	if t.get(id) != nil {
 		return false

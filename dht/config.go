@@ -52,6 +52,9 @@ type Config struct {
 	Version      []byte
 	Rand         *rand.Rand
 
+	// K is the bucket size, 8 by default. It should be a power of two:
+	// otherwise a full bucket takes newcomers only in place of failing nodes,
+	// without libtorrent's prefix slots or round-trip preference.
 	K int
 	// Alpha is how many queries a lookup keeps active (not yet past the
 	// adaptive short timeout), in every lookup, internal ones included.
