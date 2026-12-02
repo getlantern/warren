@@ -234,6 +234,9 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time, rtt ti
 	}
 	if fits {
 		t.cacheAdd(b, e)
+	} else if i := slices.IndexFunc(b.cache, func(c *entry) bool { return c.id == id && c.addr == addr }); i >= 0 {
+		// Not admitted for now, but its cached copy keeps the sample.
+		b.cache[i].rtt, b.cache[i].lastResp = e.rtt, now
 	}
 }
 

@@ -1302,3 +1302,25 @@ func TestWantsVerifyMatchesVerifiedGuard(t *testing.T) {
 		t.Fatal("an unverified querier wasn't to be pinged for an unverified failing node's place")
 	}
 }
+
+// A cached contact answering while its /24 is at the limit keeps the new
+// sample in its cached copy, so its average doesn't go stale.
+func TestCachedCopyKeepsSampleWhenBlocked(t *testing.T) {
+	r := rng(361)
+	tb := newTable(outsiderID(r), 8, false, func(krpc.NodeID, netip.Addr) bool { return true })
+	at := func(c, d byte) netip.AddrPort { return netip.AddrPortFrom(netip.AddrFrom4([4]byte{9, c, 0, d}), 6881) }
+	tb.heard(idInSlot(tb, 0, 0, r), at(1, 1), t0, 20*time.Millisecond)
+	tb.heard(idInSlot(tb, 0, 1, r), at(1, 2), t0, 20*time.Millisecond)
+	for s := 2; s < 8; s++ {
+		tb.heard(idInSlot(tb, 0, s, r), at(byte(10+s), 1), t0, 10*time.Millisecond)
+	}
+	c := idInSlot(tb, 0, 5, r)
+	tb.buckets[0].cache = []*entry{{id: c, addr: at(1, 3), rtt: 90 * time.Millisecond}}
+	tb.heard(c, at(1, 3), t0, 30*time.Millisecond) // /24 at its limit: not admitted
+	if tb.get(c) != nil {
+		t.Fatal("a third node from a /24 at its limit was admitted")
+	}
+	if got := tb.buckets[0].cache[0].rtt; got != 70*time.Millisecond {
+		t.Fatalf("the cached copy's rtt is %v, want 70ms with the new sample", got)
+	}
+}
