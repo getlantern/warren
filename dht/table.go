@@ -250,6 +250,8 @@ func (t *table) wantsVerify(id krpc.NodeID, addr netip.AddrPort) bool {
 }
 
 func (t *table) contains(addr netip.AddrPort) bool {
+	// Entries hold addresses as HandlePacket gives them: unmapped.
+	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 	e := t.byIP[t.key(addr)]
 	return e != nil && e.addr == addr
 }

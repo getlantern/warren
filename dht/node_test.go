@@ -963,3 +963,40 @@ func TestLookupSeedUnmapped(t *testing.T) {
 		t.Fatal("the seed's reply wasn't matched")
 	}
 }
+
+// Knows takes an IPv4-mapped address as the plain one an entry was heard
+// at, as HandlePacket unmaps a sender's.
+func TestKnowsNormalizesAddress(t *testing.T) {
+	r := rng(221)
+	n := New(Config{ID: outsiderID(r), Rand: rng(222), Unrestricted: true})
+	v4 := addr(5)
+	n.main.heard(outsiderID(r), v4, t0)
+	if !n.Knows(netip.AddrPortFrom(netip.AddrFrom16(v4.Addr().As16()), v4.Port())) {
+		t.Fatal("Knows didn't recognize a known node's IPv4-mapped address")
+	}
+}
+
+// A query sent to a known node's IPv4-mapped address goes, and is recorded,
+// at the plain address, so its reply matches and it isn't counted failed.
+func TestSendUnmapsAddress(t *testing.T) {
+	r := rng(241)
+	n := New(Config{ID: outsiderID(r), Rand: rng(242), Unrestricted: true})
+	v4 := addr(6)
+	id := outsiderID(r)
+	n.main.heard(id, v4, t0)
+	mapped := netip.AddrPortFrom(netip.AddrFrom16(v4.Addr().As16()), v4.Port())
+	n.send(t0, mapped, "ping", krpc.Args{}, &txn{kind: txPing})
+	sends, _ := n.Drain()
+	if len(sends) != 1 || sends[0].To != v4 {
+		t.Fatal("a query to a mapped address wasn't sent to the plain one")
+	}
+	var q krpc.Msg
+	if err := krpc.Unmarshal(sends[0].Data, &q); err != nil {
+		t.Fatal(err)
+	}
+	reply := krpc.Msg{T: q.T, Y: krpc.Response, R: krpc.Return{ID: id}}
+	n.HandlePacket(t0, v4, krpc.AppendMarshal(nil, &reply))
+	if len(n.txns) != 0 {
+		t.Fatal("the reply from the plain address didn't match the query")
+	}
+}

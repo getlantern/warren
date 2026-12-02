@@ -107,7 +107,10 @@ func TestJoinRefusals(t *testing.T) {
 	seed := network(t, 10)
 	x := newGroup(t)
 	var clock atomic.Int64 // UnixNano, read by the serving goroutine
-	clock.Store(time.Now().UnixNano())
+	// Mid-period, so the step past expiry below lands in the next period
+	// whenever the test runs, never two on: joiners use the real clock and
+	// call this, the next and the previous period's keys.
+	clock.Store(time.Now().Truncate(keys.Period).Add(keys.Period / 2).UnixNano())
 	h := host(t, seed)
 	c := copyRoster(t, x.r)
 	var declined atomic.Bool
