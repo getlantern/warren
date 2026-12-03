@@ -1113,17 +1113,27 @@ func TestJoinSessionEndsAtDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Two seconds before the deadline, in this period's listener.
-	off.Store(int64(time.Until(issued.Invite.Deadline().Add(-2 * time.Second))))
+	caller, jh := me(55), host(t, seed)
+	// Near the deadline, with this and the next period listened for, and
+	// the deadline's period's listener published (a single Connect must
+	// wait for it, as in TestStalledInviteCaller).
+	deadline := issued.Invite.Deadline()
+	off.Store(int64(time.Until(deadline.Add(-30 * time.Second))))
 	if err := o.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	listener, err := issued.Invite.Listener(keys.PeriodOf(clock()))
+	listener, err := issued.Invite.Listener(keys.PeriodOf(deadline.Add(-3 * time.Second)))
 	if err != nil || !o.isInviteKey(listener) {
 		t.Fatalf("not listening for the invite near its deadline: %v", err)
 	}
-	caller := me(55)
-	jh := host(t, seed)
+	eventually(t, "the invite's listener was never published", func() bool {
+		var ok bool
+		h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
+		return ok
+	})
+	// The session's bound is set when the call arrives: three seconds.
+	off.Store(int64(time.Until(deadline.Add(-3 * time.Second))))
+	start := time.Now()
 	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
 	if err != nil {
 		t.Fatal(err)
@@ -1134,7 +1144,6 @@ func TestJoinSessionEndsAtDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cl.Close()
-	start := time.Now()
 	// No join stream: only the deadline ends the session before 40s.
 	eventually(t, "the join session outlived the invite's deadline", func() bool {
 		dctx, dcancel := context.WithTimeout(ctx, time.Second)
