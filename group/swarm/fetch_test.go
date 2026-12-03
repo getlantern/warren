@@ -1381,3 +1381,40 @@ func TestWithheldPieceDueAtAsk(t *testing.T) {
 	}
 	t.Fatal("a piece withheld while others were served never went back")
 }
+
+// TestRecentDeliveryGrace: with a nondefault MinRate (32 KiB/s, so 32s a
+// 1 MiB piece), a request isn't taken back before its time at that rate,
+// and one taken back from a peer that delivered within RequestTimeout and
+// a piece's time goes back unstruck: slow, not stalled.
+func TestRecentDeliveryGrace(t *testing.T) {
+	now := time.Unix(1000, 0)
+	start := now
+	f, err := NewFetch[string](64, NewBitfield(64), Config{PieceSize: 1 << 20, MinDepth: 2, MaxDepth: 2,
+		RequestTimeout: 15 * time.Second, MinRate: 32 << 10, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := NewBitfield(64)
+	for i := range uint32(64) {
+		all.Set(i)
+	}
+	if err := f.SetPeer("p", all); err != nil {
+		t.Fatal(err)
+	}
+	asked := f.Next("p") // the first due at 15+32s, the second at 15+64s
+	now = start.Add(20 * time.Second)
+	f.Received("p", asked[1], 1<<20, true) // the second, first
+	now = start.Add(40 * time.Second)       // past 15+16s, the default MinRate's time
+	f.Next("p")
+	if len(f.Cancels("p")) != 0 {
+		t.Fatal("a request went back before its time at the configured MinRate")
+	}
+	now = start.Add(50 * time.Second) // the first is past its time; delivered 30s ago
+	f.Next("p")
+	if got := f.Cancels("p"); len(got) != 1 || got[0] != asked[0] {
+		t.Fatalf("taken back %v, want %v", got, asked[:1])
+	}
+	if f.Strikes("p") != 0 {
+		t.Fatal("a peer that delivered within RequestTimeout and a piece's time was struck")
+	}
+}
