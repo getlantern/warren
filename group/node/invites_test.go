@@ -1211,7 +1211,7 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 		return ok
 	})
 	jh := host(t, seed)
-	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(me(56)), listener)
+	conn, err := connectFound(ctx, jh, me(56), listener)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1301,7 +1301,7 @@ func TestKeyClaimHeldWithStream(t *testing.T) {
 		return ok
 	})
 	jh := host(t, seed)
-	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(me(62)), listener)
+	conn, err := connectFound(ctx, jh, me(62), listener)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1527,15 +1527,62 @@ func TestRestoreOverfull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a join restoring more invites than fit: %v", err)
 	}
+	// Every one is held, those whose listeners didn't fit for Tick to
+	// retry.
 	o.lmu.Lock()
+	defer o.lmu.Unlock()
 	listened := 0
 	for _, iv := range o.invites {
 		if len(iv.listening) > 0 {
 			listened++
 		}
 	}
+	if listened == 0 || len(o.invites) != len(issued) {
+		t.Fatalf("restored %d invites, %d listened for, of %d", len(o.invites), listened, len(issued))
+	}
+}
+
+// TestRestoreCancelled: restoring takes the invites back even when the
+// join's context has ended, so Tick can listen for them.
+func TestRestoreCancelled(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	c := copyRoster(t, x.r)
+	is, _, err := join.Issue(&roster.Writer{R: c, Me: x.owner}, 1, time.Hour, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.cfg.Issued = []*join.Issued{is}
+	ended, end := context.WithCancel(ctx)
+	end()
+	o.restoreInvites(ended)
+	o.lmu.Lock()
+	_, held := o.invites[is.Invite.Key]
 	o.lmu.Unlock()
-	if listened == 0 {
-		t.Fatal("none of the restored invites is listened for")
+	if !held {
+		t.Fatal("an invite restored under an ended context wasn't taken back")
+	}
+}
+
+// connectFound connects to listener, trying again while a lookup misses
+// its record (one stored at a few nodes can be missed under load). A miss
+// reaches no one, so it costs none of the listener's inbound budget.
+func connectFound(ctx context.Context, h *Host, caller *keys.Identity, listener keys.PublicKey) (*endpoint.Conn, error) {
+	for i := 0; ; i++ {
+		c, err := h.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
+		if !errors.Is(err, dht.ErrNoRecord) || i == 4 {
+			return c, err
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, err
+		}
 	}
 }

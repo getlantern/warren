@@ -590,12 +590,17 @@ func (n *Node) restoreInvites(ctx context.Context) {
 	if len(n.cfg.Issued) == 0 {
 		return
 	}
-	_ = n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+	// Not cancelled with ctx: an invite not taken back now never is.
+	_ = n.Do(context.WithoutCancel(ctx), func(r *roster.Roster, _ *memberlog.Set) error {
 		f, err := r.Fold()
 		n.lmu.Lock()
 		for _, is := range n.cfg.Issued {
-			s := f.Invites[is.Invite.Key]
-			iv := &invite{issued: is, listening: map[uint64]keys.Signer{}, killed: err != nil || s == nil || s.Dead}
+			killed := err != nil // fail closed
+			if !killed {
+				s := f.Invites[is.Invite.Key]
+				killed = s == nil || s.Dead
+			}
+			iv := &invite{issued: is, listening: map[uint64]keys.Signer{}, killed: killed}
 			if iv.killed {
 				n.inviteKilled.Store(true)
 			}

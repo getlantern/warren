@@ -1209,7 +1209,10 @@ line, B runs alongside it, C waits on device time, D is maintenance.
    the Ed25519 blinding and expanded-key signer in `group/keys`. The
    independent review is done (no defect in the cryptography; two invite
    findings fixed in #52 and #53); `docs/a3-review-brief.md` briefs the
-   human reviewers, with three open questions.
+   human reviewers and records the three design questions it raised as
+   decided (the retry grace a deadline, receipts kept across a restart,
+   answers sent after releasing the group). The human review itself is
+   still to do.
 4. **Warren changes**, each its own small PR, signer first since every
    later step signs with blinded keys:
    1. a signer interface through `endpoint.Listen`, `Connect`,
