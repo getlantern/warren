@@ -1167,7 +1167,10 @@ line, B runs alongside it, C waits on device time, D is maintenance.
 3. **Protocol review**, started now, before step 5 needs it: a human
    review of what the model doesn't cover (join and rejoin sessions,
    invite-use counting, the grace window), and an independent review of
-   the Ed25519 blinding and expanded-key signer in `group/keys`.
+   the Ed25519 blinding and expanded-key signer in `group/keys`. The
+   independent review is done (no defect in the cryptography; two invite
+   findings fixed in #52 and #53); `docs/a3-review-brief.md` briefs the
+   human reviewers, with three open questions.
 4. **Warren changes**, each its own small PR, signer first since every
    later step signs with blinded keys:
    1. a signer interface through `endpoint.Listen`, `Connect`,
