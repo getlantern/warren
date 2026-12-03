@@ -22,12 +22,14 @@ import (
 const joinStream = "warren-join:1"
 
 // invite is an invite the node issued and listens under, per period, until
-// join.RetryGrace past its expiry.
+// join.RetryGrace past its expiry, or until a removal kills it or its
+// record stops counting.
 type invite struct {
 	issued    *join.Issued
 	listening map[uint64]keys.Signer
-	// killed is set once the roster records a removal after the invite: it
-	// is no longer listened for, so a removed member holding its link can't
+	// killed is set once the roster records a removal after the invite, or
+	// its record no longer counts (its issuer's demotion dropped it): it is
+	// no longer listened for, so a removed member holding its link can't
 	// locate the issuer through it (lmu held).
 	killed bool
 }
@@ -61,7 +63,7 @@ func (n *Node) Invite(ctx context.Context, uses uint32, ttl time.Duration, hints
 // rotateInvites listens under each invite's key blinded for this and the
 // next period, keeping the previous period's for a call across the
 // boundary, and drops an invite join.RetryGrace past its expiry, or at once
-// once a removal killed it. lmu held.
+// once it's killed. lmu held.
 func (n *Node) rotateInvites(ctx context.Context, p uint64) []error {
 	var errs []error
 	now := n.now()

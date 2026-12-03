@@ -790,7 +790,10 @@ func (n *Node) refresh() {
 	if err == nil {
 		n.lmu.Lock()
 		for k, iv := range n.invites {
-			if s := f.Invites[k]; s != nil && s.Dead && !iv.killed {
+			// Dead after a removal, or no longer counting at all (a
+			// concurrent demotion of its issuer dropped its record): it can
+			// admit no one, so it's no longer listened for either.
+			if s := f.Invites[k]; (s == nil || s.Dead) && !iv.killed {
 				iv.killed = true
 				n.inviteKilled.Store(true)
 			}

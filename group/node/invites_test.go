@@ -1016,3 +1016,31 @@ func TestKilledInviteDroppedWithoutRekey(t *testing.T) {
 		t.Fatal("a killed invite was still listened for after the session ended")
 	}
 }
+
+// An invite whose record no longer counts (a concurrent demotion of its
+// issuer drops it from the fold) admits no one, and isn't listened for.
+func TestUncountedInviteDropped(t *testing.T) {
+	seed := network(t, 6)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	n, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := n.Invite(ctx, 1, 24*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	// Swap in a roster without the invite's record: as the fold reads once
+	// a demotion drops its issuer's operation.
+	n.cfg.Roster = copyRoster(t, x.r)
+	n.refresh()
+	n.afterGroup()
+	if n.listensUnder(k) {
+		t.Fatal("an invite whose record no longer counts was still listened for")
+	}
+}
