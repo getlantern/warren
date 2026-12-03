@@ -912,10 +912,10 @@ more at once: it opens 10 to 16 queries in the first 100 ms where warren
 opens its `Alpha` of 3 (raised since, see *Lookup parallelism* and *Default
 `Alpha`*), keeps about three times as many in flight, and pays for it in
 twice the queries and three times the unanswered ones. Round trips are
-close, and its first responders are nearer the target, for reasons not
-established: opening more queries didn't bring warren's nearer (*Bucket
-replacement*). warren's lookups rarely reach their in-flight cap (16): what
-holds them back is how few they start and how slowly they widen.
+close, and its first responders are nearer the target, consistent with its
+far buckets' capacity giving its lookups nearer seeds (*First hops*).
+warren's lookups rarely reach their in-flight cap (16): what holds them
+back is how few they start and how slowly they widen.
 
 **Lookup parallelism (built).** `Alpha` was raised to 5, from 3 (it's 8
 now, *Default `Alpha`*). Swept live with `-trace`, one run at a time with
@@ -1078,12 +1078,40 @@ aircraft's Starlink, so noisy), warren's first responders still shared a
 median 3 bits with the target against libtorrent's 6: a lookup starts no
 nearer. The trace ran at `Alpha` 8, and *Lookup traces* found the same 3
 bits against 6 at `Alpha` 3, so opening more queries didn't bring warren's
-first responders nearer either; why libtorrent's are nearer isn't
-established. With no gain to show, the replacement rule wasn't kept; the
-cache fixes found on the way were (a cached node admitted, or answering
-from another address, leaves no stale copy; eviction never promotes the
-node it evicts, one at the address that just failed, nor a second entry for
-a live ID).
+first responders nearer either: libtorrent's being nearer is consistent
+with its far buckets' capacity (*First hops*). With no gain to show, the
+replacement rule wasn't kept; the cache fixes found on the way were (a
+cached node admitted, or answering from another address, leaves no stale
+copy; eviction never promotes the node it evicts, one at the address that
+just failed, nor a second entry for a live ID).
+
+**First hops.** Why libtorrent's lookups may start nearer: libtorrent seeds
+a lookup with its K (8) closest contacts (`find_data::start`), warren with
+up to 2K (16), but libtorrent's extended routing table holds up to 128
+contacts in its first bucket and splits only once that's full, so for
+minutes its table is one bucket of contacts spread over the whole ID space.
+Recorded live side by side for eight minutes, both idle (`dht_stats_alert`
+against warren's table, on an aircraft's Starlink; a node making lookups,
+as in the traces, fills faster), libtorrent's table was a single bucket of
+60 nodes at 30 s and 112 at 480 s; warren's held 8 in each of its first 8
+buckets from 60 s and 171 nodes in all, most in deep buckets near its own
+ID. warren's nearest contact to a random target shared a median 4 bits with
+it; the nearest of 60 to 112 contacts spread uniformly shares 6 to 7 (by
+simulation), a gap like the traces' first responders (3 bits against 6).
+Recorded again at the start of each phase of a trace (`dhtbench -trace`,
+150 lookups a phase, on the same flight), libtorrent's table was one
+unsplit bucket of 108 nodes as the hits began, and buckets of 128, 64, 32
+and 16 nodes (then 8s) by the misses and rehits, while the first responders
+shared a median 2 to 3 bits with the target against libtorrent's 6. So
+while its lookups run, libtorrent's far capacity is large. That's
+consistent with far-bucket capacity giving it nearer seeds, not proof of
+it: other differences in the tables could too, and only a comparison
+varying capacity alone would show cause. The same run had libtorrent's
+queries at a median round trip of 44 ms to warren's 102, and sending 20 in
+the first 100 ms to warren's 10: another lead on the latency gap, from one
+run. *Larger far buckets* gave warren that capacity: it cut a hit's queries
+10 % and its latency within noise, and wasn't kept for its maintenance
+cost.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1480,10 +1508,11 @@ with lookups filling far buckets that aren't full cut its idle traffic by
 half to three quarters, to 2,000 to 2,700 datagrams an hour (*Single
 refresh*). libtorrent's eviction rule was tried and not kept (*Eviction*).
 libtorrent's bucket replacement, including its low-RTT preference, was
-tried and not kept (*Bucket replacement*): warren's lookups still start
-farther from the target than libtorrent's, for reasons not established.
-`Alpha` 12 is the known way nearer libtorrent's median, and 8 was chosen
-for its query cost, so B has no step planned.
+tried and not kept (*Bucket replacement*): warren's lookups start farther
+from the target than libtorrent's, consistent with its far buckets'
+capacity (*First hops*), which *Larger far buckets* found buys few queries
+and no measurable latency. `Alpha` 12 is the known way nearer libtorrent's
+median, and 8 was chosen for its query cost, so B has no step planned.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
