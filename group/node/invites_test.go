@@ -883,9 +883,12 @@ func TestApprovalFailsClosed(t *testing.T) {
 }
 
 // An invite caller is unverified until its join request, so its connection
-// gets the transport limits a member's does: past maxStreams, a stream
-// opened before any proof is refused rather than queued without bound.
-func TestInviteCallerStreamLimit(t *testing.T) {
+// gets the transport limits a member's does: past maxStreams, a stream left
+// waiting for its hysteria2 request (held below the stream handler, where no
+// join check runs) isn't granted. (One QUIC connection is pinned by
+// TestServeOptions: a second client on the same endpoint connection here
+// would lose its packets to the first whatever the server does.)
+func TestInviteCallerTransportLimits(t *testing.T) {
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -913,6 +916,8 @@ func TestInviteCallerStreamLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cl.Close()
+	// Streams opened and left unwritten stay open together: their request
+	// never arrives, so the server never closes them.
 	var opened int
 	for range maxStreams + 4 {
 		sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
@@ -922,12 +927,18 @@ func TestInviteCallerStreamLimit(t *testing.T) {
 			break
 		}
 		defer stream.Close()
-		if _, err := stream.Write([]byte{0, 0}); err != nil { // part of a frame header, never finished
-			break
-		}
 		opened++
 	}
 	if opened > maxStreams {
-		t.Fatalf("an unverified invite caller opened %d streams, past the limit of %d", opened, maxStreams)
+		t.Fatalf("an unverified invite caller held %d streams open at once, past the limit of %d", opened, maxStreams)
+	}
+}
+
+// Member and invite sessions serve with these options: one QUIC
+// connection, maxStreams streams.
+func TestServeOptions(t *testing.T) {
+	o := serveOptions([]byte("secret-secret-secret"))
+	if o.MaxStreams != maxStreams || !o.SingleConn {
+		t.Fatalf("serveOptions: MaxStreams %d, SingleConn %v; want %d, true", o.MaxStreams, o.SingleConn, maxStreams)
 	}
 }
