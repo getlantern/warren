@@ -1098,12 +1098,20 @@ buckets from 60 s and 171 nodes in all, most in deep buckets near its own
 ID. warren's nearest contact to a random target shared a median 4 bits with
 it; the nearest of 60 to 112 contacts spread uniformly shares 6 to 7 (by
 simulation), a gap like the traces' first responders (3 bits against 6).
-That's consistent with far-bucket capacity, not proof of it: these are idle
-tables and their single nearest contact, where the traces take the first
-three responders of real lookups; measuring the seeds of traced lookups
-would settle it. *Larger far buckets* gave warren that capacity: it cut a
-hit's queries 10 % and its latency within noise, and wasn't kept for its
-maintenance cost.
+Recorded again at the start of each phase of a trace (`dhtbench -trace`,
+150 lookups a phase, on the same flight), libtorrent's table was one
+unsplit bucket of 108 nodes as the hits began, and buckets of 128, 64, 32
+and 16 nodes (then 8s) by the misses and rehits, while the first responders
+shared a median 2 to 3 bits with the target against libtorrent's 6. So
+while its lookups run, libtorrent's far capacity is large. That's
+consistent with far-bucket capacity giving it nearer seeds, not proof of
+it: other differences in the tables could too, and only a comparison
+varying capacity alone would show cause. The same run had libtorrent's
+queries at a median round trip of 44 ms to warren's 102, and sending 20 in
+the first 100 ms to warren's 10: another lead on the latency gap, from one
+run. *Larger far buckets* gave warren that capacity: it cut a hit's queries
+10 % and its latency within noise, and wasn't kept for its maintenance
+cost.
 
 ## Phase 0: measure first (`natprobe/`, built)
 
