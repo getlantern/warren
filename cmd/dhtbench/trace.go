@@ -59,9 +59,14 @@ type hitTrace struct {
 	timeouts int     // of those, not answered by then
 	inflight int     // most outstanding at once until then, an unanswered query for at most the lapse
 	v6       int     // of the queries, those to IPv6 nodes (libtorrent looks up on each family)
-	rtt      float64 // ms, the median of answered queries
-	start    int     // queries sent in the first 100 ms
-	prefix   float64 // the first three responders' median common prefix with the target, in bits
+	rtt      float64 // ms, the median of queries answered by the value's reply
+	// rttAll is the median round trip of the same queries counting every
+	// reply within the query timeout, after the value's too: a side with
+	// more queries out ends a lookup on its fastest replies, so rtt alone
+	// favors it, where rttAll compares the contacts' speed.
+	rttAll float64
+	start  int     // queries sent in the first 100 ms
+	prefix float64 // the first three responders' median common prefix with the target, in bits
 }
 
 // traceHits reconstructs, from one implementation's packets, each get
@@ -147,7 +152,7 @@ func traceHits(pkts []packet, targets []krpc.NodeID, lapse, life float64) []hitT
 			d  int
 		}
 		var steps []step
-		var rtts []float64
+		var rtts, rttsAll []float64
 		var answered []*query
 		for _, q := range qs {
 			if q.sent > valueAt {
@@ -161,6 +166,9 @@ func traceHits(pkts []packet, targets []krpc.NodeID, lapse, life float64) []hitT
 				h.start++
 			}
 			steps = append(steps, step{q.sent, 1})
+			if q.answered > 0 && !q.failed {
+				rttsAll = append(rttsAll, (q.answered-q.sent)*1000)
+			}
 			switch {
 			case q.answered > 0 && q.answered <= valueAt:
 				steps = append(steps, step{min(q.answered, q.sent+lapse), -1})
@@ -203,6 +211,7 @@ func traceHits(pkts []packet, targets []krpc.NodeID, lapse, life float64) []hitT
 			h.inflight = max(h.inflight, n)
 		}
 		h.rtt = median(rtts)
+		h.rttAll = median(rttsAll)
 		h.prefix = median(prefixes)
 		out = append(out, h)
 	}
@@ -262,6 +271,7 @@ func reportTrace(name string, w, lt []hitTrace, wLapse, wLife time.Duration) {
 		{"of the queries, to IPv6 nodes", func(h hitTrace) float64 { return float64(h.v6) }},
 		{"sent in the first 100 ms", func(h hitTrace) float64 { return float64(h.start) }},
 		{"median round trip, ms", func(h hitTrace) float64 { return h.rtt }},
+		{"  counting replies after the value", func(h hitTrace) float64 { return h.rttAll }},
 		{"first responders' prefix, bits", func(h hitTrace) float64 { return h.prefix }},
 	}
 	pct := func(hs []hitTrace, f func(hitTrace) float64) string {
