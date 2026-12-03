@@ -105,6 +105,22 @@ func (n *Node) rotateInvites(ctx context.Context, p uint64) []error {
 	return errs
 }
 
+// errInviteDropped means a receipt for an invite the node has dropped,
+// and deleted from Config.Invites: it isn't saved again.
+var errInviteDropped = errors.New("node: the invite was dropped")
+
+// saveInvite saves issued's receipts to Config.Invites, under lmu so it
+// can't cross rotateInvites deleting it: one dropped is refused, not saved
+// again.
+func (n *Node) saveInvite(issued *join.Issued) error {
+	n.lmu.Lock()
+	defer n.lmu.Unlock()
+	if iv := n.invites[issued.Invite.Key]; iv == nil || iv.issued != issued {
+		return errInviteDropped
+	}
+	return n.cfg.Invites.Save(issued)
+}
+
 // inviteFor is the invite listening under key, and its signer, or nil; lmu
 // held.
 func (n *Node) inviteFor(key keys.PublicKey) (*join.Issued, keys.Signer) {
@@ -195,7 +211,7 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 			ac := join.AdminConfig{Roster: r, Me: n.cfg.Me, Invite: issued.Invite, Secret: c.Secret,
 				Now: n.now, Answered: &issued.Answered, Encoded: &n.encoded}
 			if n.cfg.Invites != nil {
-				ac.Persist = func() error { return n.cfg.Invites.Save(issued) }
+				ac.Persist = func() error { return n.saveInvite(issued) }
 			}
 			return ac
 		}

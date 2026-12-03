@@ -522,11 +522,6 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	n := &Node{h: h, cfg: cfg, listening: map[listenKey]keys.Signer{}, invites: map[keys.PublicKey]*invite{},
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
-	for _, is := range cfg.Issued {
-		// refresh, below, kills one the roster no longer counts; the first
-		// rotation drops it, and one past its deadline.
-		n.invites[is.Invite.Key] = &invite{issued: is, listening: map[uint64]keys.Signer{}}
-	}
 	n.life, n.endLife = context.WithCancel(h.ctx)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})
@@ -550,6 +545,7 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 		n.leave()
 		return nil, err
 	}
+	n.restoreInvites(ctx)
 	n.ready.Store(true)
 	if n.hub != nil {
 		go n.mirror() // does nothing unless this member is a mirror
@@ -583,6 +579,32 @@ func (n *Node) leave() {
 		}
 		delete(n.invites, k)
 	}
+}
+
+// restoreInvites takes cfg.Issued's invites back once the group runs:
+// killed if the roster no longer counts them, and listened for at best, as
+// an issued invite is (a listener that fails, in a full table say, is
+// retried at Tick), so restoring them can't fail the join. The rotation
+// drops a killed one, and one past its deadline.
+func (n *Node) restoreInvites(ctx context.Context) {
+	if len(n.cfg.Issued) == 0 {
+		return
+	}
+	_ = n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		f, err := r.Fold()
+		n.lmu.Lock()
+		for _, is := range n.cfg.Issued {
+			s := f.Invites[is.Invite.Key]
+			iv := &invite{issued: is, listening: map[uint64]keys.Signer{}, killed: err != nil || s == nil || s.Dead}
+			if iv.killed {
+				n.inviteKilled.Store(true)
+			}
+			n.invites[is.Invite.Key] = iv
+		}
+		n.lmu.Unlock()
+		_ = n.rotate(ctx) // the next Tick retries what fails
+		return nil
+	})
 }
 
 func (n *Node) now() time.Time {

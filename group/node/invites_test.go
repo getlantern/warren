@@ -1326,13 +1326,24 @@ func TestKeyClaimHeldWithStream(t *testing.T) {
 	}
 }
 
-// memInvites is an InviteStore in memory, holding each invite encoded.
+// memInvites is an InviteStore in memory, holding each invite encoded;
+// failSave and failDelete make the next calls fail.
 type memInvites struct {
-	mu sync.Mutex
-	m  map[keys.PublicKey][]byte
+	mu                   sync.Mutex
+	m                    map[keys.PublicKey][]byte
+	failSave, failDelete int
 }
 
+var errStore = errors.New("store unavailable")
+
 func (s *memInvites) Save(is *join.Issued) error {
+	s.mu.Lock()
+	if s.failSave > 0 {
+		s.failSave--
+		s.mu.Unlock()
+		return errStore
+	}
+	s.mu.Unlock()
 	b, err := is.MarshalBinary()
 	if err != nil {
 		return err
@@ -1346,6 +1357,10 @@ func (s *memInvites) Save(is *join.Issued) error {
 func (s *memInvites) Delete(k keys.PublicKey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failDelete > 0 {
+		s.failDelete--
+		return errStore
+	}
 	delete(s.m, k)
 	return nil
 }
@@ -1428,5 +1443,99 @@ func TestReceiptSurvivesRestart(t *testing.T) {
 	store.mu.Unlock()
 	if held {
 		t.Fatal("an invite past its deadline is still saved")
+	}
+}
+
+func (s *memInvites) holds(k keys.PublicKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[k]
+	return ok
+}
+
+// TestInviteStoreFailures: an invite that can't be saved isn't handed out
+// or listened for; one whose deletion fails past its deadline is kept, and
+// deleted at a later Tick.
+func TestInviteStoreFailures(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	var clock atomic.Int64
+	clock.Store(time.Now().Truncate(keys.Period).Add(keys.Period / 2).UnixNano())
+	c := copyRoster(t, x.r)
+	store := &memInvites{m: map[keys.PublicKey][]byte{}, failSave: 1}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+		Now: func() time.Time { return time.Unix(0, clock.Load()) }, Invites: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issued, err := o.Invite(ctx, 1, time.Hour, nil); issued != nil || !errors.Is(err, errStore) {
+		t.Fatalf("an invite that couldn't be saved: %v, %v", issued, err)
+	}
+	o.lmu.Lock()
+	held := len(o.invites)
+	o.lmu.Unlock()
+	if held != 0 {
+		t.Fatal("an invite that couldn't be saved is listened for")
+	}
+	issued, err := o.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Add(int64(2*time.Hour + time.Minute)) // past the deadline
+	store.mu.Lock()
+	store.failDelete = 1
+	store.mu.Unlock()
+	_ = o.Tick(ctx)
+	o.lmu.Lock()
+	_, tracked := o.invites[issued.Invite.Key]
+	o.lmu.Unlock()
+	if !tracked || !store.holds(issued.Invite.Key) {
+		t.Fatal("an invite whose deletion failed was let go")
+	}
+	_ = o.Tick(ctx)
+	o.lmu.Lock()
+	_, tracked = o.invites[issued.Invite.Key]
+	o.lmu.Unlock()
+	if tracked || store.holds(issued.Invite.Key) {
+		t.Fatal("a failed deletion wasn't retried at Tick")
+	}
+	// A receipt for an invite dropped since isn't saved again.
+	if err := o.saveInvite(issued); !errors.Is(err, errInviteDropped) || store.holds(issued.Invite.Key) {
+		t.Fatalf("a dropped invite's receipt: %v", err)
+	}
+}
+
+// TestRestoreOverfull: restoring more invites than the listener table
+// holds doesn't fail the join; those that fit are listened for.
+func TestRestoreOverfull(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	var issued []*join.Issued
+	for range dht.MaxListeners/2 + 2 { // two listeners each, past the table
+		is, _, err := join.Issue(&roster.Writer{R: c, Me: x.owner}, 1, time.Hour, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued = append(issued, is)
+	}
+	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c), Issued: issued})
+	if err != nil {
+		t.Fatalf("a join restoring more invites than fit: %v", err)
+	}
+	o.lmu.Lock()
+	listened := 0
+	for _, iv := range o.invites {
+		if len(iv.listening) > 0 {
+			listened++
+		}
+	}
+	o.lmu.Unlock()
+	if listened == 0 {
+		t.Fatal("none of the restored invites is listened for")
 	}
 }
