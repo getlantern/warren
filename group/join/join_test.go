@@ -1025,9 +1025,18 @@ func TestRetryDeadline(t *testing.T) {
 		t.Fatalf("a retry before the deadline: %v / %v", jerr, serr)
 	}
 	for _, t0 := range []time.Time{deadline, deadline.Add(time.Second)} {
-		if _, _, _, jerr, serr := x.run(t, id, false, at(t0)); !errors.Is(jerr, ErrInviteUnusable) || !errors.Is(serr, ErrInviteUnusable) {
+		if r, _, _, jerr, serr := x.run(t, id, false, at(t0)); r != nil || jerr == nil || !errors.Is(serr, ErrInviteUnusable) {
 			t.Fatalf("a retry at %v past the deadline: %v / %v", t0.Sub(deadline), jerr, serr)
 		}
+		// Nothing is written from the deadline on, so a joiner that doesn't
+		// read can't hold the answer.
+		a, b := net.Pipe()
+		cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret,
+			Now: func() time.Time { return t0 }}
+		if _, err := Answer(context.Background(), b, cfg, Request{Member: id.Public()}); !errors.Is(err, ErrInviteUnusable) {
+			t.Fatalf("an answer at %v past the deadline: %v", t0.Sub(deadline), err)
+		}
+		a.Close()
 	}
 
 	// A joiner that stops reading holds the answer's write until the

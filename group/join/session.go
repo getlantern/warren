@@ -187,19 +187,22 @@ func Verify(ctx context.Context, conn io.ReadWriteCloser, iv Invite, secret []by
 }
 
 // Answer decides a request Verify passed and answers it on conn, as Serve
-// describes. It closes conn if ctx ends, or at the invite's Deadline.
+// describes. It closes conn if ctx ends, or at the invite's Deadline; from
+// the Deadline on, it closes conn without answering (ErrInviteUnusable).
 func Answer(ctx context.Context, conn io.ReadWriteCloser, cfg AdminConfig, req Request) (*roster.Op, error) {
 	now := time.Now
 	if cfg.Now != nil {
 		now = cfg.Now
 	}
-	if d := cfg.Invite.Deadline().Sub(now()); d > 0 {
-		// From the deadline on, admit refuses everything, so only a
-		// refusal is sent: one small frame, the first this side writes.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, d)
-		defer cancel()
+	d := cfg.Invite.Deadline().Sub(now())
+	if d <= 0 {
+		// Nothing is admitted from the deadline on, and nothing is sent:
+		// even a refusal could block on a joiner that doesn't read.
+		_ = conn.Close()
+		return nil, ErrInviteUnusable
 	}
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
 	defer watch(ctx, conn)()
 	op, err := decide(ctx, cfg, now, req)
 	if err != nil {

@@ -122,7 +122,7 @@ const RetryGrace = time.Hour
 
 // Deadline is when an invite's retry grace ends: RetryGrace past its
 // expiry. From then on, no request under the invite is admitted, and a
-// session's answer is cut off.
+// session's answer is cut off there, or never sent.
 func (iv Invite) Deadline() time.Time {
 	return time.Unix(iv.Expires, 0).Add(RetryGrace)
 }
