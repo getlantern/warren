@@ -172,13 +172,13 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time) {
 		e.lastResp, e.fails = now, 0
 		return
 	}
-	// It answers from addr: a cached copy at another address is stale.
-	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id && c.addr != addr })
 	if !t.admissible(id, addr, b, nil) {
 		return
 	}
 	e := &entry{id: id, addr: addr, lastResp: now}
-	// Its cached copy, if any, is superseded however it gets in.
+	// Its cached copies, at any address, are superseded however it gets in;
+	// only after the admission check, or any queried address claiming the ID
+	// could wipe a real node's cached copy.
 	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
 	if len(b.nodes) < t.k {
 		b.nodes = append(b.nodes, e)

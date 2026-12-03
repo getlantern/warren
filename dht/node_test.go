@@ -1039,19 +1039,25 @@ func TestCacheCopiesAndPromotion(t *testing.T) {
 	}
 }
 
-// A cached copy at an address its node no longer answers from goes, and
-// eviction never promotes an entry at the address that just failed.
+// A cached copy at an address its node no longer answers from goes once
+// the node is admissible at the new one; a reply that fails admission (here
+// an ID the table won't accept from it, as BEP 42 would refuse) doesn't wipe
+// a real node's cached copy. And eviction never promotes an entry at the
+// address that just failed.
 func TestStaleCacheAddresses(t *testing.T) {
 	r := rng(381)
-	tb := newTable(outsiderID(r), 8, false, func(krpc.NodeID, netip.Addr) bool { return true })
-	at := func(c, d byte) netip.AddrPort { return netip.AddrPortFrom(netip.AddrFrom4([4]byte{9, c, 0, d}), 6881) }
-	tb.heard(tb.randomIDInBucket(0, r), at(1, 1), t0)
-	tb.heard(tb.randomIDInBucket(0, r), at(1, 2), t0) // 9.1.0.0/24 at the bucket's limit
+	var refused netip.Addr
+	tb := newTable(outsiderID(r), 8, true, func(_ krpc.NodeID, ip netip.Addr) bool { return ip != refused })
 	x := tb.randomIDInBucket(0, r)
-	tb.buckets[0].cache = []*entry{{id: x, addr: at(2, 1)}}
-	tb.heard(x, at(1, 3), t0) // answers from a blocked address
+	tb.buckets[0].cache = []*entry{{id: x, addr: addr(1)}}
+	refused = addr(2).Addr()
+	tb.heard(x, addr(2), t0) // a queried address claiming x, refused
+	if len(tb.buckets[0].cache) != 1 || tb.buckets[0].cache[0].addr != addr(1) {
+		t.Fatal("a reply that failed admission wiped a real node's cached copy")
+	}
+	tb.heard(x, addr(3), t0) // x, admissible at a new address
 	for _, c := range tb.buckets[0].cache {
-		if c.id == x && c.addr == at(2, 1) {
+		if c.id == x && c.addr == addr(1) {
 			t.Fatal("a cached copy at an address its node left stayed cached")
 		}
 	}
