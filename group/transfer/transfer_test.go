@@ -2988,3 +2988,50 @@ func TestFetchFreshPeerLargePiece(t *testing.T) {
 		t.Fatal("a peer that delivered nothing past its window wasn't struck")
 	}
 }
+
+// TestDropKeepsLargePieceTime: dropping a session removes its peer from
+// every fetch while the session's outstanding requests still count, so a
+// small-piece fetch's overdue request from a peer that delivered recently
+// and was mid-way through a 4 MiB piece elsewhere isn't struck.
+func TestDropKeepsLargePieceTime(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	large := content.Blob{ID: content.ID{1}, Size: 8 * content.MaxPieceSize, PieceSize: content.MaxPieceSize}
+	small := content.Blob{ID: content.ID{2}, Size: 8 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fl, err := h.newFetch(large, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[large.ID] = fl
+	fs, err := h.newFetch(small, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[small.ID] = fs
+	if err := fs.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	start := now
+	fs.f.Next(p) // a small piece asked, with nothing outstanding elsewhere yet
+	s.reqs[1] = reqKey{large.ID, 0}
+	now = start.Add(40 * time.Second) // the small request is overdue (15s and 0.25s)
+	h.lastPiece[p] = now.Add(-30 * time.Second)
+	h.drop(s)
+	if fs.f.Strikes(p) != 0 {
+		t.Fatal("a peer dropped mid-way through a 4 MiB piece, 30s after a delivery, was struck")
+	}
+	if h.peers[p] != nil {
+		t.Fatal("the session wasn't dropped")
+	}
+}

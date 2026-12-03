@@ -420,6 +420,22 @@ type serveReq struct {
 	i   uint32
 }
 
+// drop takes s, its peer's live session, off the hub: removed from every
+// fetch while it still stands, so their stall checks see what it had
+// outstanding (Share), then dropped, and the rest asked. mu held; it
+// returns the frames to send.
+func (h *Hub) drop(s *session) []out {
+	for _, ft := range h.fetch {
+		ft.f.RemovePeer(s.peer)
+	}
+	delete(h.peers, s.peer)
+	var msgs []out
+	for _, ft := range h.fetch {
+		msgs = append(msgs, h.pump(ft)...)
+	}
+	return msgs
+}
+
 // live reports whether s is still its peer's session. mu held.
 func (s *session) live() bool { return s.h.peers[s.peer] == s }
 
@@ -584,11 +600,7 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	struck := s.struck
 	var msgs []out
 	if s.live() {
-		delete(h.peers, peer)
-		for _, ft := range h.fetch {
-			ft.f.RemovePeer(peer)
-			msgs = append(msgs, h.pump(ft)...)
-		}
+		msgs = h.drop(s)
 	}
 	h.send(msgs) // under mu: frames go in the order of the changes they carry
 	h.mu.Unlock()
