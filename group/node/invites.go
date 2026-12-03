@@ -101,6 +101,11 @@ func (n *Node) rotateInvites(ctx context.Context, p uint64) []error {
 // held.
 func (n *Node) inviteFor(key keys.PublicKey) (*join.Issued, keys.Signer) {
 	for _, iv := range n.invites {
+		if iv.killed {
+			// Refused at once, though its listener may linger until a
+			// removal that failed is retried.
+			continue
+		}
 		for _, s := range iv.listening {
 			if s.Public() == key {
 				return iv.issued, s

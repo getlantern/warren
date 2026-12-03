@@ -681,8 +681,12 @@ func (n *Node) dropListeners(ctx context.Context, g keys.Secret) bool {
 func (n *Node) listensUnder(key keys.PublicKey) bool {
 	n.lmu.Lock()
 	defer n.lmu.Unlock()
-	if is, _ := n.inviteFor(key); is != nil {
-		return true
+	for _, iv := range n.invites { // killed or not: what's still registered
+		for _, s := range iv.listening {
+			if s.Public() == key {
+				return true
+			}
+		}
 	}
 	s, _ := n.signerFor(key)
 	return s != nil

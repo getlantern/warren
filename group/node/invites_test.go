@@ -1044,3 +1044,37 @@ func TestUncountedInviteDropped(t *testing.T) {
 		t.Fatal("an invite whose record no longer counts was still listened for")
 	}
 }
+
+// A killed invite is refused at once, even while its listener lingers
+// because removing it failed: no caller is authorized or served under it.
+func TestKilledInviteRefusedBeforeCleanup(t *testing.T) {
+	seed := network(t, 6)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	n, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := n.Invite(ctx, 1, 24*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	if !h.authorize(k, me(98).Public()) {
+		t.Fatal("a live invite's listener refused a caller")
+	}
+	n.lmu.Lock()
+	for _, iv := range n.invites {
+		iv.killed = true // as refresh marks it; the listener stays, as when its removal fails
+	}
+	n.lmu.Unlock()
+	if !n.listensUnder(k) {
+		t.Fatal("the test's premise: the listener should still be registered")
+	}
+	if h.authorize(k, me(99).Public()) || n.isInviteKey(k) {
+		t.Fatal("a killed invite still admitted a caller while its listener lingered")
+	}
+}
