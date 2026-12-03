@@ -1174,7 +1174,9 @@ func (s stallReads) Read([]byte) (int, error) {
 
 // TestSlowJoinerDoesntHoldGroup: a joiner that stops reading an answer too
 // large for the stream's flow-control window stalls its own session, not
-// the group: the add is committed and Do runs meanwhile.
+// the group: the add is committed and Do runs meanwhile. It holds one of
+// the node's answer slots (one, here) until it lets go, so another joiner
+// waits for it.
 func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 	seed := network(t, 10)
 	x := newGroup(t)
@@ -1188,11 +1190,11 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
-		CallTimeout: 5 * time.Second, SessionTimeout: 60 * time.Second})
+		CallTimeout: 5 * time.Second, SessionTimeout: 60 * time.Second, joinAnswers: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	issued, err := o.Invite(ctx, 1, time.Hour, nil)
+	issued, err := o.Invite(ctx, 2, time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1233,4 +1235,28 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 		})
 		return err == nil && added
 	})
+
+	second := me(58)
+	joined := make(chan error, 1)
+	go func() {
+		_, err := host(t, seed).JoinByInvite(ctx, issued.Invite, second, "second", joinCfg)
+		joined <- err
+	}()
+	inRoster := func(k *keys.Identity) bool {
+		added := false
+		_ = o.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+			f, _ := r.Fold()
+			added = f.Roles[k.Public()] != roster.None
+			return nil
+		})
+		return added
+	}
+	time.Sleep(3 * time.Second)
+	if inRoster(second) {
+		t.Fatal("a second answer was prepared while the only slot was held")
+	}
+	_ = stream.Close() // the slow joiner lets go
+	if err := <-joined; err != nil {
+		t.Fatalf("the second joiner, once the slot was free: %v", err)
+	}
 }

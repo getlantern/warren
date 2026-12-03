@@ -224,6 +224,7 @@ type Reply struct {
 	code     int64
 	frames   [][]byte
 	count    int
+	none     bool // nothing to send
 	deadline time.Time
 	now      func() time.Time
 }
@@ -258,7 +259,9 @@ func Prepare(ctx context.Context, cfg AdminConfig, req Request) (*Reply, error) 
 	rep.Op = op
 	f, err := cfg.Roster.Fold()
 	if err != nil {
-		rep.code = codeOf(err)
+		// Committed, so not refused: nothing is sent, and the joiner may
+		// ask again.
+		rep.none = true
 		return rep, err
 	}
 	rep.frames, rep.count = opsFrames(f.Order), len(f.Order)
@@ -270,6 +273,10 @@ func Prepare(ctx context.Context, cfg AdminConfig, req Request) (*Reply, error) 
 // (ErrInviteUnusable).
 func (r *Reply) Send(ctx context.Context, conn io.ReadWriteCloser) error {
 	d := r.deadline.Sub(r.now())
+	if r.none {
+		_ = conn.Close()
+		return nil
+	}
 	if d <= 0 {
 		_ = conn.Close()
 		return ErrInviteUnusable

@@ -21,6 +21,11 @@ import (
 // joinStream is the hysteria2 destination a join session stream asks for.
 const joinStream = "warren-join:1"
 
+// maxJoinAnswers bounds the join answers a node holds prepared and not yet
+// sent: each is the roster encoded, kept until the joiner reads it, so a
+// member replaying its join on many connections can't make it hold many.
+const maxJoinAnswers = 4
+
 // invite is an invite the node issued and listens under, per period, until
 // join.RetryGrace past its expiry, or until a removal kills it or its
 // record stops counting.
@@ -130,8 +135,8 @@ func (n *Node) isInviteKey(key keys.PublicKey) bool {
 // roster, so a caller that can't prove the invite secret never takes the
 // group; the answer is then decided with the roster to itself (Do) and
 // sent once it's free, and the stream, a refusal's too, is held until the
-// joiner hangs up, so the answer isn't lost with the teardown. The session ends at the invite's
-// retry deadline, if that comes before SessionTimeout.
+// joiner hangs up, so the answer isn't lost with the teardown. The session
+// ends at the invite's retry deadline, if that comes before SessionTimeout.
 func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Issued, signer keys.Signer) {
 	timeout := min(n.cfg.SessionTimeout, issued.Invite.Deadline().Sub(n.now()))
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -207,7 +212,13 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		}
 		// The answer is decided and committed with the roster to itself,
 		// and sent after: a joiner slow to read it holds its own session,
-		// not the group.
+		// not the group, and one of maxJoinAnswers slots.
+		select {
+		case n.answering <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		defer func() { <-n.answering }()
 		var (
 			rep    *join.Reply
 			behind bool

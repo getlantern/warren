@@ -1082,7 +1082,9 @@ func TestPrepareThenSend(t *testing.T) {
 	}
 	a, b := net.Pipe()
 	defer a.Close()
-	go func() { _ = rep.Send(ctx, b) }()
+	sent := make(chan struct{})
+	go func() { defer close(sent); _ = rep.Send(ctx, b); _ = b.Close() }()
+	defer func() { a.Close(); <-sent }()
 	ops, err := readAnswer(a)
 	if err != nil {
 		t.Fatal(err)
@@ -1110,14 +1112,18 @@ func TestPrepareThenSend(t *testing.T) {
 func TestAnswerClosesWhileApproving(t *testing.T) {
 	x := group(t, 1)
 	release := make(chan struct{})
-	defer close(release)
 	cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret, Now: clock,
 		Approve: func(context.Context, Request) bool { <-release; return true }}
 	a, b := net.Pipe()
 	defer a.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	go func() { _, _ = Answer(ctx, b, cfg, Request{Member: me(9).Public(), Name: "new"}) }()
+	answered := make(chan struct{})
+	defer func() { close(release); <-answered }()
+	go func() {
+		defer close(answered)
+		_, _ = Answer(ctx, b, cfg, Request{Member: me(9).Public(), Name: "new"})
+	}()
 	_ = a.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if _, err := a.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("the joiner's read while Approve decided past the session: %v, want EOF", err)
