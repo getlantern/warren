@@ -1326,8 +1326,9 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       already outstanding at that peer at a floor rate (`MinRate`, 64 KiB/s,
       fixed when it's asked, so a slow holder of large pieces isn't taken
       for a stall and serving others first doesn't hold one off; the hub
-      counts other blobs' requests at that peer too, since one queue
-      serves them all, and their pieces as deliveries, `Fetch.Share`), with one
+      counts other blobs' requests at that peer too while it's delivering,
+      since one queue serves them all, and a piece of any blob it was asked
+      for as a delivery, kept past its session, `Fetch.Share`), with one
       strike however many there were, wherever that's noticed (`Next`, a late delivery,
       a cancellation, removal). A peer that strikes out (three) leaves
       the fetch for good, its requests and holdings released, so a peer

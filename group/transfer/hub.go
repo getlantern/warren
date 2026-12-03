@@ -99,9 +99,13 @@ type Hub struct {
 	mu       sync.Mutex
 	peers    map[Peer]*session
 	fetch    map[content.ID]*fetch
-	trees    treeCache
-	build    sync.Mutex // one tree rebuild at a time
-	put      sync.Mutex // a fetched piece's check-and-store, so one handler stores it
+	// lastPiece is when each peer last delivered a good piece we asked for,
+	// of any blob: kept past its session, so a fetch removing a peer that
+	// left still sees it (peers are a bounded set, a group's members).
+	lastPiece map[Peer]time.Time
+	trees     treeCache
+	build     sync.Mutex // one tree rebuild at a time
+	put       sync.Mutex // a fetched piece's check-and-store, so one handler stores it
 	// bad is the held pieces known not to verify, left out of bitfields
 	// until repaired, so a peer is refused each at most once, and refused
 	// again without reading it. badMu, a leaf lock, guards it.
@@ -146,7 +150,7 @@ func New(cfg Config) *Hub {
 	if cfg.TreeCache == 0 {
 		cfg.TreeCache = 64
 	}
-	h := &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, bad: map[content.ID]map[uint32]bool{},
+	h := &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, lastPiece: map[Peer]time.Time{}, bad: map[content.ID]map[uint32]bool{},
 		trees: treeCache{max: cfg.TreeCache, trees: map[content.ID]*content.Tree{}, bad: map[content.ID]bool{}}}
 	h.off.Store(cfg.NoServe)
 	h.rate.set(cfg.Rate)
@@ -392,8 +396,6 @@ type session struct {
 	reqs       map[uint32]reqKey           // our requests outstanding to it
 	byPiece    map[reqKey]uint32
 	struck     bool // it struck out of a fetch
-	// lastPiece is when it last delivered a good piece, of any blob (mu).
-	lastPiece time.Time
 
 	// Its requests waiting to be served, which the reader appends to and
 	// never waits on (a reader waiting on a full queue could deadlock two
@@ -849,6 +851,9 @@ func (s *session) piece(p piece) error {
 		s.forget(req, k)
 		retry, hasRetry = req, true
 	}
+	// Only a good piece we asked for counts as the peer's progress across
+	// fetches (lastPiece): a replay of one we hold doesn't.
+	settled := ok && (current || hasRetry)
 	if hasRetry && s.live() {
 		s.send(kindCancel, encodeReq(retry))
 	}
@@ -900,9 +905,6 @@ func (s *session) piece(p piece) error {
 		h.put.Unlock()
 	}
 	h.mu.Lock()
-	if ok {
-		s.lastPiece = h.now()
-	}
 	var msgs []out
 	if stored {
 		msgs = h.haves(p.id, p.i)
@@ -943,6 +945,9 @@ func (s *session) piece(p piece) error {
 				msgs = append(msgs, out{qs, kindCancel, encodeReq(req)})
 			}
 		}
+	}
+	if settled { // after Received checked this fetch's overdue requests
+		h.lastPiece[s.peer] = h.now()
 	}
 	// It also settles a retry this peer was asked while the piece was being
 	// stored, on this session or (if it was replaced) its replacement: the
@@ -1476,12 +1481,7 @@ func (h *Hub) newFetch(b content.Blob, n uint32, have *swarm.Bitfield) (*fetch, 
 			}
 		}
 		return n
-	}, func(p Peer) time.Time {
-		if s := h.peers[p]; s != nil {
-			return s.lastPiece
-		}
-		return time.Time{}
-	})
+	}, func(p Peer) time.Time { return h.lastPiece[p] })
 	ft := &fetch{blob: b, f: f, done: make(chan struct{})}
 	if f.Done() {
 		ft.finish(nil)

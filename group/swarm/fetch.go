@@ -179,7 +179,9 @@ func (f *Fetch[P]) ask(p P, pr *peer, i uint32) {
 	// others' sharing the peer's queue (Share): fixed now, so serving
 	// others first doesn't hold it off.
 	ahead := int64(len(pr.out)+1) * int64(f.cfg.PieceSize)
-	if f.others != nil {
+	if f.others != nil && f.progressing(p, pr, now) {
+		// Only while it's delivering: a peer that isn't can't stretch its
+		// deadlines with requests it holds elsewhere.
 		ahead += f.others(p)
 	}
 	pr.due[i] = now.Add(f.cfg.RequestTimeout + f.rateTime(ahead))
@@ -461,11 +463,24 @@ func (f *Fetch[P]) rateTime(n int64) time.Duration {
 	return time.Duration(float64(n) / float64(f.cfg.MinRate) * float64(time.Second))
 }
 
+// progressing reports whether p delivered a piece, to f or (Share) another
+// fetch, within RequestTimeout and one piece's time at MinRate.
+func (f *Fetch[P]) progressing(p P, pr *peer, now time.Time) bool {
+	last := pr.lastAt
+	if f.lastFrom != nil {
+		if t := f.lastFrom(p); t.After(last) {
+			last = t
+		}
+	}
+	return !last.Before(now.Add(-f.cfg.RequestTimeout - f.pieceTime()))
+}
+
 // Share tells f about the other fetches whose requests share a peer's
 // queue (one connection serves every blob's requests in order): others
 // is the bytes those have outstanding at p, counted ahead of each request
-// f asks of p, and lastFrom is when p last delivered a piece to any of
-// them, so one serving those isn't taken for stalled here. Either may be
+// f asks of p while p is delivering, and lastFrom is when p last
+// delivered a piece asked for to any of them, so one serving those isn't
+// taken for stalled here. Either may be
 // nil. They are called with f's own serialization, so must not call f.
 func (f *Fetch[P]) Share(others func(P) int64, lastFrom func(P) time.Time) {
 	f.others, f.lastFrom = others, lastFrom
@@ -493,14 +508,7 @@ func (f *Fetch[P]) overdue(p P, pr *peer) bool {
 			}
 		}
 	}
-	per := f.pieceTime()
-	last := pr.lastAt
-	if f.lastFrom != nil {
-		if t := f.lastFrom(p); t.After(last) {
-			last = t
-		}
-	}
-	if fresh && last.Before(now.Add(-f.cfg.RequestTimeout-per)) {
+	if fresh && !f.progressing(p, pr, now) {
 		f.strikes[p]++
 		pr.chargedAt = now
 	}

@@ -1420,10 +1420,10 @@ func TestRecentDeliveryGrace(t *testing.T) {
 }
 
 // TestSharedQueue: with another fetch's two 4 MiB pieces queued ahead at
-// the same 100 KiB/s holder (Share), this fetch's request has their time
-// at MinRate too, and the holder's deliveries to the other fetch show it
-// isn't stalled; without Share, the request would go back at 15+64s,
-// before the holder reaches it at about 123s.
+// the same 100 KiB/s holder, which is delivering to it (Share), this
+// fetch's request has their time at MinRate too, and those deliveries show
+// the holder isn't stalled; without Share, the request would go back at
+// 15+64s, before the holder reaches it at about 123s.
 func TestSharedQueue(t *testing.T) {
 	const piece = 4 << 20
 	now := time.Unix(1000, 0)
@@ -1434,7 +1434,7 @@ func TestSharedQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	queuedElsewhere := int64(2 * piece)
-	var deliveredElsewhere time.Time
+	deliveredElsewhere := now // the other fetch is under way: it just got a piece
 	f.Share(func(string) int64 { return queuedElsewhere }, func(string) time.Time { return deliveredElsewhere })
 	all := NewBitfield(8)
 	for i := range uint32(8) {
