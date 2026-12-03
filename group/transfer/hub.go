@@ -1467,20 +1467,22 @@ func (h *Hub) newFetch(b content.Blob, n uint32, have *swarm.Bitfield) (*fetch, 
 	// A peer serves every blob's requests from one queue: other fetches'
 	// requests are ahead of this one's, and their pieces show it isn't
 	// stalled. Called from f's methods, under mu like them.
-	f.Share(func(p Peer) int64 {
+	f.Share(func(p Peer) (int64, uint32) {
 		s := h.peers[p]
 		if s == nil {
-			return 0
+			return 0, 0
 		}
 		var n int64
+		var largest uint32
 		for _, k := range s.reqs {
 			if k.id != b.ID {
 				if o := h.fetch[k.id]; o != nil {
 					n += int64(o.blob.PieceSize)
+					largest = max(largest, o.blob.PieceSize)
 				}
 			}
 		}
-		return n
+		return n, largest
 	}, func(p Peer) time.Time { return h.lastPiece[p] })
 	ft := &fetch{blob: b, f: f, done: make(chan struct{})}
 	if f.Done() {

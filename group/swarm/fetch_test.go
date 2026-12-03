@@ -1435,7 +1435,7 @@ func TestSharedQueue(t *testing.T) {
 	}
 	queuedElsewhere := int64(2 * piece)
 	deliveredElsewhere := now // the other fetch is under way: it just got a piece
-	f.Share(func(string) int64 { return queuedElsewhere }, func(string) time.Time { return deliveredElsewhere })
+	f.Share(func(string) (int64, uint32) { return queuedElsewhere, piece }, func(string) time.Time { return deliveredElsewhere })
 	all := NewBitfield(8)
 	for i := range uint32(8) {
 		all.Set(i)

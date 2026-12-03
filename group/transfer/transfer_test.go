@@ -2885,3 +2885,49 @@ func TestFetchSharesPeerQueue(t *testing.T) {
 		t.Fatalf("a silent peer's request: cancels/strikes after its own time, strikes %d", fc.f.Strikes(p))
 	}
 }
+
+// TestFetchSharesLargePieceTime: a fetch of small pieces at a peer serving
+// another blob's 4 MiB pieces gives it a large piece's time at MinRate
+// between deliveries, not its own pieces' time: it isn't struck while the
+// peer is mid-way through a large piece.
+func TestFetchSharesLargePieceTime(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	large := content.Blob{ID: content.ID{1}, Size: 8 * content.MaxPieceSize, PieceSize: content.MaxPieceSize}
+	small := content.Blob{ID: content.ID{2}, Size: 8 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fl, err := h.newFetch(large, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[large.ID] = fl
+	s.reqs[1] = reqKey{large.ID, 0} // a 4 MiB piece under way: 64s at MinRate
+	start := now
+	h.lastPiece[p] = start // its previous piece just arrived
+	now = start.Add(16 * time.Second)
+	fs, err := h.newFetch(small, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	fs.f.Next(p)
+	for _, at := range []time.Duration{32, 48, 62} { // past 15s and a 16 KiB piece's time
+		now = start.Add(at * time.Second)
+		fs.f.Next(p)
+		if fs.f.Strikes(p) != 0 || len(fs.f.Cancels(p)) != 0 {
+			t.Fatalf("at %ds, a peer mid-way through a 4 MiB piece elsewhere was struck or lost the request", at)
+		}
+	}
+}

@@ -135,7 +135,7 @@ type Fetch[P comparable] struct {
 	avail, asked []int32
 	// others and lastFrom are the peers' queues shared with other fetches
 	// (Share).
-	others   func(P) int64
+	others   func(P) (int64, uint32)
 	lastFrom func(P) time.Time
 	// streaming, with the playhead's piece.
 	streaming bool
@@ -182,7 +182,8 @@ func (f *Fetch[P]) ask(p P, pr *peer, i uint32) {
 	if f.others != nil && f.progressing(p, pr, now) {
 		// Only while it's delivering: a peer that isn't can't stretch its
 		// deadlines with requests it holds elsewhere.
-		ahead += f.others(p)
+		n, _ := f.others(p)
+		ahead += n
 	}
 	pr.due[i] = now.Add(f.cfg.RequestTimeout + f.rateTime(ahead))
 	pr.out[i] = now
@@ -455,16 +456,15 @@ func (f *Fetch[P]) expire() {
 	}
 }
 
-// pieceTime is how long one piece takes to send at MinRate.
-func (f *Fetch[P]) pieceTime() time.Duration { return f.rateTime(int64(f.cfg.PieceSize)) }
-
 // rateTime is how long n bytes take to send at MinRate.
 func (f *Fetch[P]) rateTime(n int64) time.Duration {
 	return time.Duration(float64(n) / float64(f.cfg.MinRate) * float64(time.Second))
 }
 
 // progressing reports whether p delivered a piece, to f or (Share) another
-// fetch, within RequestTimeout and one piece's time at MinRate.
+// fetch, within RequestTimeout and the time at MinRate of the largest piece
+// outstanding at p, f's or another fetch's: one serving a large piece
+// elsewhere isn't taken for stalled while it does.
 func (f *Fetch[P]) progressing(p P, pr *peer, now time.Time) bool {
 	last := pr.lastAt
 	if f.lastFrom != nil {
@@ -472,17 +472,24 @@ func (f *Fetch[P]) progressing(p P, pr *peer, now time.Time) bool {
 			last = t
 		}
 	}
-	return !last.Before(now.Add(-f.cfg.RequestTimeout - f.pieceTime()))
+	largest := int64(f.cfg.PieceSize)
+	if f.others != nil {
+		if _, l := f.others(p); int64(l) > largest {
+			largest = int64(l)
+		}
+	}
+	return !last.Before(now.Add(-f.cfg.RequestTimeout - f.rateTime(largest)))
 }
 
 // Share tells f about the other fetches whose requests share a peer's
 // queue (one connection serves every blob's requests in order): others
 // is the bytes those have outstanding at p, counted ahead of each request
-// f asks of p while p is delivering, and lastFrom is when p last
+// f asks of p while p is delivering, and the largest of their pieces,
+// which sizes how long p may go between deliveries, and lastFrom is when p last
 // delivered a piece asked for to any of them, so one serving those isn't
 // taken for stalled here. Either may be
 // nil. They are called with f's own serialization, so must not call f.
-func (f *Fetch[P]) Share(others func(P) int64, lastFrom func(P) time.Time) {
+func (f *Fetch[P]) Share(others func(P) (bytes int64, largest uint32), lastFrom func(P) time.Time) {
 	f.others, f.lastFrom = others, lastFrom
 }
 
