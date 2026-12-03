@@ -881,3 +881,66 @@ func TestApprovalFailsClosed(t *testing.T) {
 		t.Fatalf("a request never put to Approve: added=%v err=%v, want ErrNotApproved", added, err)
 	}
 }
+
+// An invite caller is unverified until its join request, so its connection
+// gets the transport limits a member's does: past maxStreams, a stream left
+// waiting for its hysteria2 request (held below the stream handler, where no
+// join check runs) isn't granted. (One QUIC connection is pinned by
+// TestServeOptions: a second client on the same endpoint connection here
+// would lose its packets to the first whatever the server does.)
+func TestInviteCallerTransportLimits(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	owner := x.join(t, host(t, seed), x.owner, x.r)
+	m1 := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	issued, err := owner.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, _ := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	eventually(t, "the invite's listener was never published", func() bool {
+		var ok bool
+		owner.h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
+		return ok
+	})
+	caller, _ := keys.NewIdentity(crand.Reader)
+	c, err := m1.h.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cl, err := hy2.Dial(ctx, c, c.Remote, c.PeerKey, hy2.FromSecret(c.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	// Streams opened and left unwritten stay open together: their request
+	// never arrives, so the server never closes them.
+	var opened int
+	for range maxStreams + 4 {
+		sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+		stream, err := cl.DialConn(sctx, joinStream)
+		scancel()
+		if err != nil {
+			break
+		}
+		defer stream.Close()
+		opened++
+	}
+	// The limit is maxStreams less the one hysteria2 holds for itself; fewer
+	// means the connection failed and the limit went untested.
+	if opened < maxStreams-1 || opened > maxStreams {
+		t.Fatalf("an unverified invite caller held %d streams open at once, want %d or %d (the limit)", opened, maxStreams-1, maxStreams)
+	}
+}
+
+// Member and invite sessions serve with these options: one QUIC
+// connection, maxStreams streams.
+func TestServeOptions(t *testing.T) {
+	o := serveOptions([]byte("secret-secret-secret"))
+	if o.MaxStreams != maxStreams || !o.SingleConn {
+		t.Fatalf("serveOptions: MaxStreams %d, SingleConn %v; want %d, true", o.MaxStreams, o.SingleConn, maxStreams)
+	}
+}
