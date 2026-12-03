@@ -75,10 +75,14 @@ a standalone `join.Serve` caller can answer a valid member's retry after
 the hour. It never admits an outsider. Should the deadline be checked in
 admission, and open sessions bounded by it?
 
+**Decided: a deadline.** Admission refuses a retry past `Invite.Deadline`
+(expiry plus `RetryGrace`), and `join.Answer` and the node's join session
+end there.
+
 ### Q2: how does retry state survive an issuer restart?
 
 Invite private keys (`join.Issued`) and the receipts of rejoins answered
-with the roster alone (`Issued.Answered`, `group/join/invite.go:130`) are
+with the roster alone (`Issued.Answered`, `group/join/invite.go:141`) are
 held only in memory. After a restart the issuer can't listen for its
 invites unless the app restores them, and even restored, losing `Answered`
 strands a rejoiner whose answer was lost: no roster operation records that
@@ -89,7 +93,7 @@ acknowledged?
 ### Q3: should sending the answer hold the group?
 
 `join.Answer` writes its response inside `Node.Do`
-(`group/node/invites.go:216`), which holds the group exclusively. An
+(`group/node/invites.go:218`), which holds the group exclusively. An
 approved joiner, or a member retrying, can stop reading a large answer and
 exhaust flow control, holding the group until the session times out:
 synchronization and the application of removals wait meanwhile. One stall

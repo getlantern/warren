@@ -187,13 +187,23 @@ func Verify(ctx context.Context, conn io.ReadWriteCloser, iv Invite, secret []by
 }
 
 // Answer decides a request Verify passed and answers it on conn, as Serve
-// describes. It closes conn if ctx ends.
+// describes. It closes conn if ctx ends, or at the invite's Deadline; from
+// the Deadline on, it closes conn without answering (ErrInviteUnusable).
 func Answer(ctx context.Context, conn io.ReadWriteCloser, cfg AdminConfig, req Request) (*roster.Op, error) {
-	defer watch(ctx, conn)()
 	now := time.Now
 	if cfg.Now != nil {
 		now = cfg.Now
 	}
+	d := cfg.Invite.Deadline().Sub(now())
+	if d <= 0 {
+		// Nothing is admitted from the deadline on, and nothing is sent:
+		// even a refusal could block on a joiner that doesn't read.
+		_ = conn.Close()
+		return nil, ErrInviteUnusable
+	}
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	defer watch(ctx, conn)()
 	op, err := decide(ctx, cfg, now, req)
 	if err != nil {
 		_ = writeAnswer(conn, codeOf(err), nil)
@@ -359,7 +369,8 @@ func fits(ops []*roster.Op) bool {
 // an approver already answered under this invite for this key, still a
 // member: its answer was lost, and it is answered again (redeliver)
 // whether or not the invite is still usable, so a spent or expired invite
-// can't strand it. The request's proofs bind it to that key and invite.
+// can't strand it, until the invite's Deadline. The request's proofs bind
+// it to that key and invite.
 func admit(cfg AdminConfig, req Request, t time.Time) (replay bool, err error) {
 	f, err := cfg.Roster.Fold()
 	if err != nil {
@@ -375,7 +386,8 @@ func admit(cfg AdminConfig, req Request, t time.Time) (replay bool, err error) {
 		return false, ErrNoKeys
 	}
 	member := f.Roles[req.Member] != roster.None
-	if member && (answered(f, cfg.Invite.Key, req.Member) || cfg.Answered.has(req.Member)) {
+	if member && t.Before(cfg.Invite.Deadline()) &&
+		(answered(f, cfg.Invite.Key, req.Member) || cfg.Answered.has(req.Member)) {
 		return true, nil
 	}
 	if s := f.Invites[cfg.Invite.Key]; s == nil || !s.Usable(t) {

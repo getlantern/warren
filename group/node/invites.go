@@ -130,9 +130,11 @@ func (n *Node) isInviteKey(key keys.PublicKey) bool {
 // roster, so a caller that can't prove the invite secret never takes the
 // group; the answer is then decided with the roster to itself (Do), and
 // the stream, a refusal's too, is held until the joiner hangs up, so the
-// answer isn't lost with the teardown.
+// answer isn't lost with the teardown. The session ends at the invite's
+// retry deadline, if that comes before SessionTimeout.
 func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Issued, signer keys.Signer) {
-	ctx, cancel := context.WithTimeout(ctx, n.cfg.SessionTimeout)
+	timeout := min(n.cfg.SessionTimeout, issued.Invite.Deadline().Sub(n.now()))
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	done := make(chan struct{})
 	idle := time.NewTimer(2 * n.cfg.CallTimeout) // no stream: let it go

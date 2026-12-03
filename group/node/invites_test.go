@@ -841,8 +841,9 @@ func TestApprovalFailsClosed(t *testing.T) {
 	h := host(t, seed)
 	c := copyRoster(t, x.r)
 	base := time.Now()
-	// Once the joiner calls, the first Do's reads are onCurrentSecret's,
-	// then NeedsApproval's (Verify reads none): NeedsApproval's sees the
+	// Once the joiner calls, the first read bounds the session by the
+	// invite's retry deadline; the first Do's are onCurrentSecret's, then
+	// NeedsApproval's (Verify reads none): NeedsApproval's sees the
 	// invite expired, so Approve isn't asked; every later read, the final
 	// answer's included, sees it usable.
 	var calls, target atomic.Int64
@@ -867,7 +868,7 @@ func TestApprovalFailsClosed(t *testing.T) {
 	}
 	joiner := me(54)
 	jh := host(t, seed)
-	target.Store(calls.Load() + 2)
+	target.Store(calls.Load() + 3)
 	_, err = jh.JoinByInvite(ctx, issued.Invite, joiner, "j", joinCfg)
 	var added bool
 	if derr := o.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
@@ -1089,5 +1090,71 @@ func TestKilledInviteRefusedBeforeCleanup(t *testing.T) {
 	}
 	if h.authorize(k, member) {
 		t.Fatal("a killed invite's lingering listener admitted a member's caller key")
+	}
+}
+
+// TestJoinSessionEndsAtDeadline: a join session ends at its invite's retry
+// deadline, though CallTimeout and SessionTimeout would hold it longer.
+func TestJoinSessionEndsAtDeadline(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	var off atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(off.Load())) }
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	o, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c), Now: clock,
+		CallTimeout: 20 * time.Second, SessionTimeout: 40 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := o.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller, jh := me(55), host(t, seed)
+	// Near the deadline, with this and the next period listened for, and
+	// the deadline's period's listener published (a single Connect must
+	// wait for it, as in TestStalledInviteCaller).
+	deadline := issued.Invite.Deadline()
+	off.Store(int64(time.Until(deadline.Add(-30 * time.Second))))
+	if err := o.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := issued.Invite.Listener(keys.PeriodOf(deadline.Add(-3 * time.Second)))
+	if err != nil || !o.isInviteKey(listener) {
+		t.Fatalf("not listening for the invite near its deadline: %v", err)
+	}
+	eventually(t, "the invite's listener was never published", func() bool {
+		var ok bool
+		h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
+		return ok
+	})
+	// The session's bound is set when the call arrives: three seconds.
+	off.Store(int64(time.Until(deadline.Add(-3 * time.Second))))
+	start := time.Now()
+	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cl, err := hy2.Dial(ctx, conn, conn.Remote, conn.PeerKey, hy2.FromSecret(conn.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	// No join stream: only the deadline ends the session before 40s.
+	eventually(t, "the join session outlived the invite's deadline", func() bool {
+		dctx, dcancel := context.WithTimeout(ctx, time.Second)
+		defer dcancel()
+		s, err := cl.DialConn(dctx, "probe")
+		if err == nil {
+			_ = s.Close()
+		}
+		return err != nil
+	})
+	if d := time.Since(start); d > 15*time.Second {
+		t.Fatalf("the join session ended %v after its call, past the deadline", d)
 	}
 }

@@ -588,7 +588,7 @@ func TestRetryAfterLostAnswer(t *testing.T) {
 	}
 	before := len(x.r.IDs())
 	r, _, op, jerr, serr := x.run(t, id, false, func(a *AdminConfig, _ *JoinConfig) {
-		a.Now = func() time.Time { return now.Add(2 * time.Hour) }
+		a.Now = func() time.Time { return now.Add(90 * time.Minute) }
 		a.Approve = func(context.Context, Request) bool { t.Error("a retry was put to Approve again"); return false }
 	})
 	if jerr != nil || serr != nil {
@@ -664,7 +664,7 @@ func TestMemberDeliverIsNoApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, _, jerr, serr := x.run(t, x.member, true, func(a *AdminConfig, _ *JoinConfig) {
-		a.Now = func() time.Time { return now.Add(2 * time.Hour) }
+		a.Now = func() time.Time { return now.Add(90 * time.Minute) }
 	})
 	if !errors.Is(jerr, ErrInviteUnusable) || !errors.Is(serr, ErrInviteUnusable) {
 		t.Fatalf("a member's own deliver let it retry: %v / %v", jerr, serr)
@@ -744,7 +744,7 @@ func TestRetryRejoin(t *testing.T) {
 	}
 	before := len(x.r.IDs())
 	r, _, op, jerr, serr := x.run(t, x.member, true, func(a *AdminConfig, _ *JoinConfig) {
-		a.Now = func() time.Time { return now.Add(2 * time.Hour) }
+		a.Now = func() time.Time { return now.Add(90 * time.Minute) }
 		a.Approve = func(context.Context, Request) bool { t.Error("a retry was put to Approve"); return false }
 	})
 	if jerr != nil || serr != nil || r == nil {
@@ -779,7 +779,7 @@ func TestApprovalEvidenceIsHistorical(t *testing.T) {
 	if _, err := ow.SetRole(m2.Public(), roster.Admin); err != nil {
 		t.Fatal(err)
 	}
-	late := func(a *AdminConfig, _ *JoinConfig) { a.Now = func() time.Time { return now.Add(2 * time.Hour) } }
+	late := func(a *AdminConfig, _ *JoinConfig) { a.Now = func() time.Time { return now.Add(90 * time.Minute) } }
 	if _, _, _, jerr, _ := x.run(t, x.member, true, late); !errors.Is(jerr, ErrInviteUnusable) {
 		t.Fatalf("an unauthorized add became evidence on promotion: %v", jerr)
 	}
@@ -818,7 +818,7 @@ func TestApprovalEvidenceIsHistorical(t *testing.T) {
 	}
 	r, _, _, jerr, serr := y.run(t, joiner, false, func(ac *AdminConfig, jc *JoinConfig) {
 		ac.Invite, jc.Invite, ac.Me = loser.Invite, loser.Invite, y.owner
-		ac.Now = func() time.Time { return now.Add(2 * time.Hour) }
+		ac.Now = func() time.Time { return now.Add(90 * time.Minute) }
 	})
 	if jerr != nil || serr != nil || r == nil {
 		t.Fatalf("a demoted author's approval stopped being evidence: %v / %v", jerr, serr)
@@ -939,7 +939,7 @@ func TestRetryRosterOnlyRejoin(t *testing.T) {
 	}
 	late := func(a *AdminConfig, j *JoinConfig) {
 		remember(a, j)
-		a.Now = func() time.Time { return now.Add(2 * time.Hour) }
+		a.Now = func() time.Time { return now.Add(90 * time.Minute) }
 		a.Approve = func(context.Context, Request) bool { t.Error("a retry was put to Approve"); return false }
 	}
 	if r, _, op, jerr, serr := x.run(t, x.member, true, late); jerr != nil || serr != nil || r == nil || op != nil {
@@ -952,7 +952,7 @@ func TestRetryRosterOnlyRejoin(t *testing.T) {
 	}
 	if _, _, _, jerr, _ := x.run(t, other, true, func(a *AdminConfig, j *JoinConfig) {
 		remember(a, j)
-		a.Now = func() time.Time { return now.Add(2 * time.Hour) }
+		a.Now = func() time.Time { return now.Add(90 * time.Minute) }
 	}); !errors.Is(jerr, ErrInviteUnusable) {
 		t.Fatalf("a member the invite never answered rode on another's: %v", jerr)
 	}
@@ -1005,5 +1005,57 @@ func TestCancelledRetryCommitsNothing(t *testing.T) {
 	op, err := Answer(ctx, b, AdminConfig{Roster: x.r, Me: x.admin, Invite: iv, Secret: secret, Now: clock}, req)
 	if op != nil || len(x.r.IDs()) != before || !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled retry: op=%v err=%v, roster grew %d", op, err, len(x.r.IDs())-before)
+	}
+}
+
+// TestRetryDeadline: a retry is answered before the invite's Deadline and
+// refused from it on, and an answer still being written at the Deadline is
+// cut off there.
+func TestRetryDeadline(t *testing.T) {
+	x := group(t, 1)
+	id := me(9)
+	if _, _, _, jerr, serr := x.run(t, id, false, nil); jerr != nil || serr != nil {
+		t.Fatalf("first join: %v / %v", jerr, serr)
+	}
+	deadline := x.issued.Invite.Deadline()
+	at := func(t0 time.Time) func(*AdminConfig, *JoinConfig) {
+		return func(a *AdminConfig, _ *JoinConfig) { a.Now = func() time.Time { return t0 } }
+	}
+	if _, _, _, jerr, serr := x.run(t, id, false, at(deadline.Add(-time.Second))); jerr != nil || serr != nil {
+		t.Fatalf("a retry before the deadline: %v / %v", jerr, serr)
+	}
+	for _, t0 := range []time.Time{deadline, deadline.Add(time.Second)} {
+		if r, _, _, jerr, serr := x.run(t, id, false, at(t0)); r != nil || jerr == nil || !errors.Is(serr, ErrInviteUnusable) {
+			t.Fatalf("a retry at %v past the deadline: %v / %v", t0.Sub(deadline), jerr, serr)
+		}
+		// Nothing is written from the deadline on, so a joiner that doesn't
+		// read can't hold the answer.
+		a, b := net.Pipe()
+		cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret,
+			Now: func() time.Time { return t0 }}
+		if _, err := Answer(context.Background(), b, cfg, Request{Member: id.Public()}); !errors.Is(err, ErrInviteUnusable) {
+			t.Fatalf("an answer at %v past the deadline: %v", t0.Sub(deadline), err)
+		}
+		// And the joiner isn't left waiting for it: the connection is
+		// closed.
+		_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := a.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("the joiner's read at %v past the deadline: %v, want EOF", t0.Sub(deadline), err)
+		}
+		a.Close()
+	}
+
+	// A joiner that stops reading holds the answer's write until the
+	// deadline, not the session's own timeout.
+	a, b := net.Pipe()
+	defer a.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret,
+		Now: func() time.Time { return deadline.Add(-100 * time.Millisecond) }}
+	start := time.Now()
+	_, err := Answer(ctx, b, cfg, Request{Member: id.Public()})
+	if err == nil || time.Since(start) > 5*time.Second {
+		t.Fatalf("a stalled answer past the deadline: %v after %v", err, time.Since(start))
 	}
 }
