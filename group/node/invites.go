@@ -165,6 +165,13 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		}
 		idle.Stop() // the session is under way: SessionTimeout bounds it
 		defer close(done)
+		// A key's claim is released once its stream is, after holdAnswer.
+		var member *keys.PublicKey
+		defer func() {
+			if member != nil {
+				n.endJoin(*member)
+			}
+		}()
 		defer n.holdAnswer(stream)
 		vctx, vcancel := context.WithTimeout(ctx, n.cfg.CallTimeout)
 		req, err := join.Verify(vctx, stream, issued.Invite, c.Secret)
@@ -175,7 +182,7 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		if !n.startJoin(req.Member) {
 			return // a session for this key is under way: one at a time
 		}
-		defer n.endJoin(req.Member)
+		member = &req.Member
 		cfg := func(r *roster.Roster) join.AdminConfig {
 			return join.AdminConfig{Roster: r, Me: n.cfg.Me, Invite: issued.Invite, Secret: c.Secret,
 				Now: n.now, Answered: &issued.Answered, Encoded: &n.encoded}

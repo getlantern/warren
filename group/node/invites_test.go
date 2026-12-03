@@ -1270,3 +1270,57 @@ func TestStartJoin(t *testing.T) {
 		t.Fatal("a key's claim wasn't released")
 	}
 }
+
+// TestKeyClaimHeldWithStream: a joiner that read its whole answer and keeps
+// the stream open still holds its key's claim, so a second session for the
+// key is refused until the stream is let go.
+func TestKeyClaimHeldWithStream(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	o, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+		CallTimeout: 10 * time.Second, SessionTimeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := o.Invite(ctx, 2, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the invite's listener was never published", func() bool {
+		var ok bool
+		h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
+		return ok
+	})
+	jh := host(t, seed)
+	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(me(62)), listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cl, err := hy2.Dial(ctx, conn, conn.Remote, conn.PeerKey, hy2.FromSecret(conn.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	stream, err := cl.DialConn(ctx, joinStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	joiner := me(63)
+	if _, err := join.Join(ctx, stream, join.JoinConfig{Invite: issued.Invite, Me: joiner, Name: "j", Secret: conn.Secret}); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	// The stream stays open: the admin holds it for the joiner to hang up.
+	if _, err := host(t, seed).JoinByInvite(ctx, issued.Invite, joiner, "j", joinCfg); err == nil {
+		t.Fatal("a second session for a key whose stream is still held was answered")
+	}
+}
