@@ -487,7 +487,8 @@ func (f *Fetch[P]) progressing(p P, pr *peer, now time.Time) bool {
 // f asks of p while p is delivering, and the largest of their pieces,
 // which sizes how long p may go between deliveries, and lastFrom is when p last
 // delivered a piece asked for to any of them, so one serving those isn't
-// taken for stalled here. Either may be
+// taken for stalled here (a caller may also report when p's busy spell
+// began, so one sending its first piece isn't). Either may be
 // nil. They are called with f's own serialization, so must not call f.
 func (f *Fetch[P]) Share(others func(P) (bytes int64, largest uint32), lastFrom func(P) time.Time) {
 	f.others, f.lastFrom = others, lastFrom

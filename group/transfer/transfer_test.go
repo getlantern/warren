@@ -2931,3 +2931,60 @@ func TestFetchSharesLargePieceTime(t *testing.T) {
 		}
 	}
 }
+
+// TestFetchFreshPeerLargePiece: on a fresh session, a large piece asked
+// first (pump) starts the peer's progress clock, so a fetch of small pieces
+// begun while it's on its way isn't struck before the large piece's time
+// at MinRate; a peer that then delivers nothing is struck after it.
+func TestFetchFreshPeerLargePiece(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	large := content.Blob{ID: content.ID{1}, Size: 8 * content.MaxPieceSize, PieceSize: content.MaxPieceSize}
+	small := content.Blob{ID: content.ID{2}, Size: 8 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fl, err := h.newFetch(large, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[large.ID] = fl
+	if err := fl.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	start := now
+	if len(h.pump(fl)) == 0 || len(s.reqs) != 1 { // the first request: a busy spell begins
+		t.Fatal("the large piece wasn't asked")
+	}
+	now = start.Add(16 * time.Second)
+	fs, err := h.newFetch(small, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[small.ID] = fs
+	if err := fs.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	fs.f.Next(p)
+	for _, at := range []time.Duration{32, 48, 62, 78} { // within 15s + 64s of the spell's start
+		now = start.Add(at * time.Second)
+		fs.f.Next(p)
+		if fs.f.Strikes(p) != 0 {
+			t.Fatalf("at %ds, a fresh peer sending its first, large piece was struck", at)
+		}
+	}
+	now = start.Add(15*time.Second + 64*time.Second + 70*time.Second) // nothing delivered
+	fs.f.Next(p)
+	fl.f.Next(p)
+	if fs.f.Strikes(p)+fl.f.Strikes(p) == 0 {
+		t.Fatal("a peer that delivered nothing past its window wasn't struck")
+	}
+}

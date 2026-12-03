@@ -99,9 +99,11 @@ type Hub struct {
 	mu       sync.Mutex
 	peers    map[Peer]*session
 	fetch    map[content.ID]*fetch
-	// lastPiece is when each peer last delivered a good piece we asked for,
-	// of any blob: kept past its session, so a fetch removing a peer that
-	// left still sees it (peers are a bounded set, a group's members).
+	// lastPiece is when each peer last showed progress, of any blob: it
+	// delivered a good piece we asked for, or a busy spell began (its first
+	// request after none outstanding). Kept past its session, so a fetch
+	// removing a peer that left still sees it (peers are a bounded set, a
+	// group's members).
 	lastPiece map[Peer]time.Time
 	trees     treeCache
 	build     sync.Mutex // one tree rebuild at a time
@@ -1049,6 +1051,14 @@ func (h *Hub) pump(ft *fetch) []out {
 	for _, s := range h.peers {
 		picks := ft.f.NextUpTo(s.peer, sessionRequests-len(s.reqs))
 		cancel(s) // what expiry took back, before a retry takes its place
+		if len(s.reqs) == 0 && len(picks) > 0 {
+			// A busy spell begins: the peer's progress is measured from
+			// now until it delivers, so one sending its first piece isn't
+			// taken for stalled, and one that never does is, a window on.
+			if now := h.now(); now.After(h.lastPiece[s.peer]) {
+				h.lastPiece[s.peer] = now
+			}
+		}
 		for _, i := range picks {
 			k := reqKey{ft.blob.ID, i}
 			if old, ok := s.byPiece[k]; ok { // stale: retire it first
