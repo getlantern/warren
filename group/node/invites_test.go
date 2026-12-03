@@ -881,3 +881,53 @@ func TestApprovalFailsClosed(t *testing.T) {
 		t.Fatalf("a request never put to Approve: added=%v err=%v, want ErrNotApproved", added, err)
 	}
 }
+
+// An invite caller is unverified until its join request, so its connection
+// gets the transport limits a member's does: past maxStreams, a stream
+// opened before any proof is refused rather than queued without bound.
+func TestInviteCallerStreamLimit(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	owner := x.join(t, host(t, seed), x.owner, x.r)
+	m1 := x.join(t, host(t, seed), x.m1, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	issued, err := owner.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, _ := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	eventually(t, "the invite's listener was never published", func() bool {
+		var ok bool
+		owner.h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
+		return ok
+	})
+	caller, _ := keys.NewIdentity(crand.Reader)
+	c, err := m1.h.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cl, err := hy2.Dial(ctx, c, c.Remote, c.PeerKey, hy2.FromSecret(c.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	var opened int
+	for range maxStreams + 4 {
+		sctx, scancel := context.WithTimeout(ctx, 2*time.Second)
+		stream, err := cl.DialConn(sctx, joinStream)
+		scancel()
+		if err != nil {
+			break
+		}
+		defer stream.Close()
+		if _, err := stream.Write([]byte{0, 0}); err != nil { // part of a frame header, never finished
+			break
+		}
+		opened++
+	}
+	if opened > maxStreams {
+		t.Fatalf("an unverified invite caller opened %d streams, past the limit of %d", opened, maxStreams)
+	}
+}

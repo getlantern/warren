@@ -49,6 +49,15 @@ const contentStreamName = "warren-content:1"
 // finishes asking on, each held below the stream handler.
 const maxStreams = 8
 
+// serveOptions are the transport options for serving a caller: one caller,
+// one QUIC connection, a few streams. Member and invite sessions both use
+// them, since an invite caller is unverified until its join request.
+func serveOptions(secret []byte) hy2.Options {
+	opts := hy2.FromSecret(secret, hy2.ObfsUTP)
+	opts.MaxStreams, opts.SingleConn = maxStreams, true
+	return opts
+}
+
 // errContentRefused means a content stream wasn't taken: its member has
 // left the roster, the group the host, or the stream kept with it
 // outranks this one (Node.addContent).
@@ -995,9 +1004,7 @@ func (n *Node) serve(ctx context.Context, c *endpoint.Conn) {
 		returned bool
 		handlers sync.WaitGroup
 	)
-	opts := hy2.FromSecret(c.Secret, hy2.ObfsUTP)
-	opts.MaxStreams, opts.SingleConn = maxStreams, true // one caller, one QUIC connection
-	srv, err := hy2.Serve(cctx, c, keys.CryptoSigner(signer), opts, func(stream net.Conn, dest string) {
+	srv, err := hy2.Serve(cctx, c, keys.CryptoSigner(signer), serveOptions(c.Secret), func(stream net.Conn, dest string) {
 		hmu.Lock()
 		if returned {
 			hmu.Unlock()

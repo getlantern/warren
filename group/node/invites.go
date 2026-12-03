@@ -131,7 +131,7 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		returned bool
 		handlers sync.WaitGroup
 	)
-	srv, err := hy2.Serve(ctx, c, keys.CryptoSigner(signer), hy2.FromSecret(c.Secret, hy2.ObfsUTP), func(stream net.Conn, dest string) {
+	srv, err := hy2.Serve(ctx, c, keys.CryptoSigner(signer), serveOptions(c.Secret), func(stream net.Conn, dest string) {
 		hmu.Lock()
 		if returned {
 			hmu.Unlock()
