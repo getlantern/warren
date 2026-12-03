@@ -1321,9 +1321,12 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       its pipeline grows until throughput is the limit, for any round trip
       under 3 s. `Received` keeps only verified pieces and names the peers
       to cancel duplicates at. A failed piece is a strike (whatever its
-      index, even after the peer left), and so is a stall: requests
-      outstanding 15 s go back to the others, with one strike however
-      many there were, wherever that's noticed (`Next`, a late delivery,
+      index, even after the peer left), and so is a stall: a request
+      goes back to the others 15 s past the time to send it and those
+      already outstanding at that peer at a floor rate (`MinRate`, 64 KiB/s,
+      fixed when it's asked, so a slow holder of large pieces isn't taken
+      for a stall and serving others first doesn't hold one off), with one
+      strike however many there were, wherever that's noticed (`Next`, a late delivery,
       a cancellation, removal). A peer that strikes out (three) leaves
       the fetch for good, its requests and holdings released, so a peer
       holding pieces back keeps them no longer, and reconnecting
@@ -1423,7 +1426,8 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          not fetching it drop it from what they know this side holds)
          strikes no one, and retracting can't
          be cycled to dodge strikes. A peer whose requests time out but
-         that delivered within the timeout is slow, not stalled: its
+         that delivered within the timeout and one piece's time at
+         `MinRate` is slow, not stalled: its
          requests go back to the rest, unstruck, so a rate cap below what
          its fetchers ask doesn't strike it out.
          `Node.SetRate` (and `Config.Rate`) caps serving in bytes a second

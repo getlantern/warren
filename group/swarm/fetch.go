@@ -19,12 +19,20 @@ type Config struct {
 	// libtorrent's request queue time). Any round trip shorter than it
 	// is covered.
 	QueueTime time.Duration
-	// RequestTimeout is how long a request may stay outstanding before
+	// RequestTimeout is how long a request may stay outstanding, beyond
+	// the time to send it and those queued ahead of it at MinRate, before
 	// it goes back to the other peers (15s); a peer found with any past
-	// it earns a strike (one, however many): a peer holding pieces back
-	// keeps them no longer, and is out after MaxStrikes. It may still
-	// deliver one late.
+	// that earns a strike (one, however many) unless it delivered within
+	// RequestTimeout plus one piece's time at MinRate: a peer holding
+	// pieces back keeps them no longer, and is out after MaxStrikes. It may
+	// still deliver one late.
 	RequestTimeout time.Duration
+	// MinRate is the slowest a peer may send, in bytes a second, and not be
+	// taken for one holding pieces back (64 KiB/s): each request has its
+	// pieces' time at it on top of RequestTimeout, so a slow holder of
+	// large pieces isn't struck out while it sends. It is fixed, not
+	// measured, so a peer can't steer it.
+	MinRate int64
 	// MinDepth and MaxDepth bound a peer's pipeline (2 and 32 pieces; zero
 	// or less takes the default). A
 	// peer not yet measured gets MinDepth; a pipeline-limited one measures
@@ -50,6 +58,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.RequestTimeout == 0 {
 		c.RequestTimeout = 15 * time.Second
+	}
+	if c.MinRate <= 0 {
+		c.MinRate = 64 << 10
 	}
 	if c.MinDepth <= 0 {
 		c.MinDepth = 2
@@ -130,6 +141,7 @@ type Fetch[P comparable] struct {
 type peer struct {
 	has *Bitfield
 	out map[uint32]time.Time // pieces requested, and when
+	due map[uint32]time.Time // when each is overdue (ask)
 	// sets counts its bitfields (SetPeer), and outSet is the count when
 	// each outstanding piece was asked: a NotHave for one a newer bitfield
 	// retracted is no disown (it stopped serving it, say).
@@ -158,6 +170,10 @@ func (f *Fetch[P]) ask(pr *peer, i uint32) {
 	if len(pr.out) == 0 {
 		pr.busySince = now
 	}
+	// Due once RequestTimeout has passed beyond the time at MinRate to
+	// send it and those already outstanding, ahead of it: fixed now, so
+	// serving others first doesn't hold it off.
+	pr.due[i] = now.Add(f.cfg.RequestTimeout + time.Duration(len(pr.out)+1)*f.pieceTime())
 	pr.out[i] = now
 	pr.outSet[i] = pr.sets
 	f.asked[i]++
@@ -169,6 +185,7 @@ func (f *Fetch[P]) drop(pr *peer, i uint32) {
 	}
 	delete(pr.out, i)
 	delete(pr.outSet, i)
+	delete(pr.due, i)
 	f.asked[i]--
 	if len(pr.out) == 0 {
 		pr.busy += f.cfg.Now().Sub(pr.busySince)
@@ -223,7 +240,7 @@ func (f *Fetch[P]) SetPeer(p P, has *Bitfield) error {
 	}
 	pr := f.peers[p]
 	if pr == nil {
-		pr = &peer{out: map[uint32]time.Time{}, outSet: map[uint32]uint64{}, disowned: map[uint32]bool{}}
+		pr = &peer{out: map[uint32]time.Time{}, due: map[uint32]time.Time{}, outSet: map[uint32]uint64{}, disowned: map[uint32]bool{}}
 		f.peers[p] = pr
 	} else {
 		f.count(pr.has, -1)
@@ -272,8 +289,8 @@ func (f *Fetch[P]) PeerHas(p P, i uint32) bool {
 }
 
 // RemovePeer drops peer p; its outstanding requests go back to the rest,
-// those already past RequestTimeout as strikes, so leaving doesn't escape
-// them.
+// those already past their time (overdue) as strikes, so leaving doesn't
+// escape them.
 func (f *Fetch[P]) RemovePeer(p P) {
 	pr := f.peers[p]
 	if pr == nil {
@@ -318,7 +335,7 @@ func (f *Fetch[P]) wanted(pr *peer, i uint32) bool {
 // rarest. Once every missing piece some peer holds is asked of someone
 // (the endgame; pieces nobody holds don't hold it off), it steals:
 // duplicates of the longest outstanding requests to others. First, every
-// peer's requests past RequestTimeout go back to the rest.
+// peer's requests past their time (overdue) go back to the rest.
 func (f *Fetch[P]) Next(p P) []uint32 { return f.NextUpTo(p, math.MaxInt) }
 
 // NextUpTo is Next asking for at most limit pieces, for a caller with a
@@ -413,7 +430,7 @@ func (h *candidates) Pop() any {
 	return c
 }
 
-// expire gives requests outstanding past RequestTimeout back to the rest,
+// expire gives requests outstanding past their time back to the rest,
 // a strike for each peer that had any, and removes those that struck out.
 func (f *Fetch[P]) expire() {
 	var out []P
@@ -427,19 +444,26 @@ func (f *Fetch[P]) expire() {
 	}
 }
 
-// overdue drops pr's requests past RequestTimeout, and strikes p once if
-// any were asked since its last stall was charged (one stall is one
-// strike, however deep its pipeline or however often it's polled),
-// wherever that's noticed: Next, a delivery, a cancellation or removal. A
-// peer that delivered within RequestTimeout isn't stalled but slow (a
-// rate cap, say): its requests go back to the rest, unstruck. It reports
-// whether p has struck out, for the caller to remove it.
+// pieceTime is how long one piece takes to send at MinRate.
+func (f *Fetch[P]) pieceTime() time.Duration {
+	return time.Duration(float64(f.cfg.PieceSize) / float64(f.cfg.MinRate) * float64(time.Second))
+}
+
+// overdue drops pr's requests past their time (RequestTimeout, beyond the
+// time at MinRate to send each and those outstanding when it was asked),
+// and strikes p once if any were asked since its last stall was charged
+// (one stall is one strike, however deep its pipeline or however often
+// it's polled), wherever that's noticed: Next, a delivery, a cancellation
+// or removal. A peer that delivered within RequestTimeout and one piece's
+// time isn't stalled but slow (a rate cap, say): its requests go back to
+// the rest, unstruck. It reports whether p has struck out, for the caller
+// to remove it.
 func (f *Fetch[P]) overdue(p P, pr *peer) bool {
 	now := f.cfg.Now()
-	cutoff := now.Add(-f.cfg.RequestTimeout)
 	fresh := false // a request asked after the last stall was charged
-	for i, at := range pr.out {
-		if at.Before(cutoff) {
+	for i, due := range pr.due {
+		if due.Before(now) {
+			at := pr.out[i]
 			f.drop(pr, i)
 			f.expired[p] = append(f.expired[p], i)
 			if !at.Before(pr.chargedAt) { // asked at or after the last charge
@@ -447,7 +471,8 @@ func (f *Fetch[P]) overdue(p P, pr *peer) bool {
 			}
 		}
 	}
-	if fresh && pr.lastAt.Before(cutoff) {
+	per := f.pieceTime()
+	if fresh && pr.lastAt.Before(now.Add(-f.cfg.RequestTimeout-per)) {
 		f.strikes[p]++
 		pr.chargedAt = now
 	}

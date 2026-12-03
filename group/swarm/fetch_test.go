@@ -1278,3 +1278,106 @@ func TestRetractionCountedOnce(t *testing.T) {
 		t.Fatalf("refusals for retracted pieces counted after additive bitfields: %d disowns, %d strikes", f.disowns["p"], f.strikes["p"])
 	}
 }
+
+// TestSlowHolderOfLargePieces: a peer sending 4 MiB pieces at 100 KiB/s,
+// above MinRate, keeps its requests and isn't struck, though each piece
+// takes far longer than RequestTimeout; one sending nothing is struck once
+// RequestTimeout and a piece's time at MinRate have passed, and a request
+// queued behind others has their time too.
+func TestSlowHolderOfLargePieces(t *testing.T) {
+	const piece = 4 << 20
+	now := time.Unix(1000, 0)
+	cfg := Config{PieceSize: piece, MinDepth: 2, MaxDepth: 2, RequestTimeout: 15 * time.Second,
+		Now: func() time.Time { return now }}
+	all := NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	f, err := NewFetch[string](8, NewBitfield(8), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetPeer("slow", all); err != nil {
+		t.Fatal(err)
+	}
+	asked := f.Next("slow")
+	if len(asked) != 2 {
+		t.Fatalf("asked %v", asked)
+	}
+	perPiece := time.Duration(piece / (100 << 10) * int(time.Second)) // ~41s at 100 KiB/s
+	for k := range 4 {
+		now = now.Add(perPiece)
+		next := f.Next("slow")
+		if len(f.Cancels("slow")) != 0 || f.Strikes("slow") != 0 {
+			t.Fatalf("piece %d: a slow holder's requests were taken back or struck", k)
+		}
+		f.Received("slow", asked[0], piece, true)
+		asked = append(asked[1:], next...)
+		if more := f.Next("slow"); len(more) > 0 {
+			asked = append(asked, more...)
+		}
+	}
+
+	g, err := NewFetch[string](8, NewBitfield(8), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetPeer("silent", all); err != nil {
+		t.Fatal(err)
+	}
+	start := now
+	g.Next("silent")
+	per := time.Duration(piece) * time.Second / (64 << 10) // 64s at MinRate
+	now = start.Add(15*time.Second + per - time.Second)
+	g.Next("silent")
+	if g.Strikes("silent") != 0 || len(g.Cancels("silent")) != 0 {
+		t.Fatal("a request was taken back before RequestTimeout and its piece's time")
+	}
+	now = start.Add(15*time.Second + per + time.Second)
+	g.Next("silent")
+	if got := g.Cancels("silent"); len(got) != 1 {
+		t.Fatalf("past the first request's time, %d were taken back; the second waits a piece more", len(got))
+	}
+	if g.Strikes("silent") != 1 {
+		t.Fatal("a peer silent past RequestTimeout and a piece's time wasn't struck")
+	}
+}
+
+// TestWithheldPieceDueAtAsk: a peer that keeps delivering later requests
+// while holding one back doesn't hold it off: it goes back at the time
+// fixed when it was asked.
+func TestWithheldPieceDueAtAsk(t *testing.T) {
+	const piece = 1 << 20
+	now := time.Unix(1000, 0)
+	f, err := NewFetch[string](64, NewBitfield(64), Config{PieceSize: piece, MinDepth: 2, MaxDepth: 2,
+		RequestTimeout: 15 * time.Second, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := NewBitfield(64)
+	for i := range uint32(64) {
+		all.Set(i)
+	}
+	if err := f.SetPeer("p", all); err != nil {
+		t.Fatal(err)
+	}
+	asked := f.Next("p")
+	held, due := asked[0], now.Add(15*time.Second+16*time.Second) // 1 MiB at 64 KiB/s
+	served := asked[1:]
+	for now.Before(due.Add(time.Second)) {
+		now = now.Add(2 * time.Second)
+		for _, i := range served {
+			f.Received("p", i, piece, true)
+		}
+		served = f.Next("p")
+		for _, i := range f.Cancels("p") {
+			if i == held {
+				if now.Before(due) {
+					t.Fatal("the withheld piece went back early")
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("a piece withheld while others were served never went back")
+}
