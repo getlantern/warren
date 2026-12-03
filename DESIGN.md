@@ -840,12 +840,12 @@ holder that rejects the offer is dropped at once. An offer the node can't
 send for a full transaction table keeps its holder and retries; the signal
 fails with `ErrBusy` only if the table stays full for 8 seconds.
 
-Against libtorrent in one run (a slower network than the baseline's), the hit
-p90 went from 5.0 to 2.0 times libtorrent's and the p99 from 4.1 to 1.5 times;
-the median stays about twice libtorrent's. A larger routing table didn't
-close it (*Larger far buckets*, below): it's in how a lookup runs.
-A miss costs more: about 48 queries, from 29, as it widens and walks past dead
-nodes.
+Against libtorrent in one run (a slower network than the baseline's), the
+hit p90 went from 5.0 to 2.0 times libtorrent's and the p99 from 4.1 to 1.5
+times; the median stays about twice libtorrent's. A larger routing table
+didn't close it (*Larger far buckets*, below): it looks to be in how a
+lookup runs. A miss costs more: about 48 queries, from 29, as it widens and
+walks past dead nodes.
 
 **Larger far buckets (tried, not kept).** libtorrent's extended routing
 table holds K<<4 down to K<<1 contacts (128, 64, 32, 16 at K = 8) in its four
@@ -863,22 +863,22 @@ the walks have filled):
 | rehit, p50 / p90 | 775 / 1,418 ms | 799 / 1,492 ms | 357 / 668 ms |
 | queries a hit | 12.0 | 13.4 | |
 
-(In that run the rehit items were stored with the hits', so they were a
-few minutes older when looked up; `-rehit` now stores them just before.)
-A hit took about 1.4 fewer queries (10 %), its latency gains within
-run-to-run noise. Not kept: the larger table made maintenance a trade-off.
-At two pings a tick the far buckets' 240 entries, scanned first, left near
-entries checked late (and four times slower to sweep after a suspected
-partition); a budget scaled with the table sent more pings to long-silent
-entries, feeding the partition detector failing samples. On a community
-overlay, a large far bucket held churned routers long enough to drop the
-shutdown simulation's isolation-mode reads after reopening below 98 %. On
-phones, 208 more contacts is also more maintenance traffic and NAT state.
+(In that run the rehit items were stored with the hits', so they were a few
+minutes older when looked up; `-rehit` now stores them just before.) A hit
+took about 1.4 fewer queries (10 %), its latency gains within run-to-run
+noise. Not kept: the larger table made maintenance a trade-off. At two
+pings a tick the far buckets' 240 entries, scanned first, left near entries
+checked late (and four times slower to sweep after a suspected partition);
+a budget scaled with the table sent more pings to long-silent entries,
+feeding the partition detector failing samples. On a community overlay, a
+large far bucket held churned routers long enough to drop the shutdown
+simulation's isolation-mode reads after reopening below 98 %. On phones,
+208 more contacts is also more maintenance traffic and NAT state.
 libtorrent is about twice as fast with a table under half the size at the
 same point (54 nodes at 60 s, against warren's 120 to 139), and the far
 buckets' table, 3.5 times as large after the hits, bought warren only 10 %
-fewer queries, so the median gap isn't routing-table size: it's in how a
-lookup runs.
+fewer queries, so the median gap isn't routing-table size: it looks to be
+in how a lookup runs.
 
 What came of it: `table.closest` keeps the best n as it scans rather than
 sorting the table (`BenchmarkTableClosest`: 2.7 µs, from 10.6 µs; answering
@@ -912,10 +912,10 @@ more at once: it opens 10 to 16 queries in the first 100 ms where warren
 opens its `Alpha` of 3 (raised since, see *Lookup parallelism* and *Default
 `Alpha`*), keeps about three times as many in flight, and pays for it in
 twice the queries and three times the unanswered ones. Round trips are
-close, and its first responders are nearer the target, consistent with
-sampling many more nodes at the start rather than a better table. warren's
-lookups rarely reach their in-flight cap (16): what holds them back is how
-few they start and how slowly they widen.
+close, and its first responders are nearer the target, for reasons not
+established: opening more queries didn't bring warren's nearer (*Bucket
+replacement*). warren's lookups rarely reach their in-flight cap (16): what
+holds them back is how few they start and how slowly they widen.
 
 **Lookup parallelism (built).** `Alpha` was raised to 5, from 3 (it's 8
 now, *Default `Alpha`*). Swept live with `-trace`, one run at a time with
@@ -1076,14 +1076,14 @@ only if better (BEP 42 verified, then a shorter round trip averaged as
 verified node. Traced live against libtorrent (`dhtbench -trace`, on an
 aircraft's Starlink, so noisy), warren's first responders still shared a
 median 3 bits with the target against libtorrent's 6: a lookup starts no
-nearer. That gap is bucket size, not choice within a bucket: libtorrent's
-first buckets hold 128, 64, 32 and 16 nodes, so it knows more nodes near
-any target (*Larger far buckets*, tried and not kept for its maintenance
-cost). With no gain to show, the replacement rule wasn't kept; the cache
-fixes found on the way were (a cached node admitted, or answering from
-another address, leaves no stale copy; eviction never promotes the node it
-evicts, one at the address that just failed, nor a second entry for a live
-ID).
+nearer. The trace ran at `Alpha` 8, and *Lookup traces* found the same 3
+bits against 6 at `Alpha` 3, so opening more queries didn't bring warren's
+first responders nearer either; why libtorrent's are nearer isn't
+established. With no gain to show, the replacement rule wasn't kept; the
+cache fixes found on the way were (a cached node admitted, or answering
+from another address, leaves no stale copy; eviction never promotes the
+node it evicts, one at the address that just failed, nor a second entry for
+a live ID).
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1475,9 +1475,10 @@ with lookups filling far buckets that aren't full cut its idle traffic by
 half to three quarters, to 2,000 to 2,700 datagrams an hour (*Single
 refresh*). libtorrent's eviction rule was tried and not kept (*Eviction*).
 libtorrent's bucket replacement, including its low-RTT preference, was
-tried and not kept (*Bucket replacement*): the remaining gap is the size of
-libtorrent's far buckets, whose maintenance cost was judged too high
-(*Larger far buckets*), so B has no step planned.
+tried and not kept (*Bucket replacement*): warren's lookups still start
+farther from the target than libtorrent's, for reasons not established.
+`Alpha` 12 is the known way nearer libtorrent's median, and 8 was chosen
+for its query cost, so B has no step planned.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
