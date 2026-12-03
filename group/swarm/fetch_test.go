@@ -1304,7 +1304,7 @@ func TestSlowHolderOfLargePieces(t *testing.T) {
 	if len(asked) != 2 {
 		t.Fatalf("asked %v", asked)
 	}
-	perPiece := time.Duration(piece / (100 << 10) * int(time.Second)) // ~41s at 100 KiB/s
+	perPiece := time.Duration(piece) * time.Second / (100 << 10) // ~41s at 100 KiB/s
 	for k := range 4 {
 		now = now.Add(perPiece)
 		next := f.Next("slow")
