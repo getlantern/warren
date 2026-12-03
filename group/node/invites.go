@@ -128,10 +128,10 @@ func (n *Node) isInviteKey(key keys.PublicKey) bool {
 // serveJoin runs one join session on c, a call to an invite listener. The
 // request's proofs are checked first, within a call's time and without the
 // roster, so a caller that can't prove the invite secret never takes the
-// group; the answer is then decided with the roster to itself (Do), and
-// the stream, a refusal's too, is held until the joiner hangs up, so the
-// answer isn't lost with the teardown. The session ends at the invite's
-// retry deadline, if that comes before SessionTimeout.
+// group; the answer is then decided with the roster to itself (Do) and
+// sent once it's free, and the stream, a refusal's too, is held until the
+// joiner hangs up, so the answer isn't lost with the teardown. The session
+// ends at the invite's retry deadline, if that comes before SessionTimeout.
 func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Issued, signer keys.Signer) {
 	timeout := min(n.cfg.SessionTimeout, issued.Invite.Deadline().Sub(n.now()))
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -165,6 +165,13 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		}
 		idle.Stop() // the session is under way: SessionTimeout bounds it
 		defer close(done)
+		// A key's claim is released once its stream is, after holdAnswer.
+		var member *keys.PublicKey
+		defer func() {
+			if member != nil {
+				n.endJoin(*member)
+			}
+		}()
 		defer n.holdAnswer(stream)
 		vctx, vcancel := context.WithTimeout(ctx, n.cfg.CallTimeout)
 		req, err := join.Verify(vctx, stream, issued.Invite, c.Secret)
@@ -172,9 +179,13 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		if err != nil {
 			return
 		}
+		if !n.startJoin(req.Member) {
+			return // a session for this key is under way: one at a time
+		}
+		member = &req.Member
 		cfg := func(r *roster.Roster) join.AdminConfig {
 			return join.AdminConfig{Roster: r, Me: n.cfg.Me, Invite: issued.Invite, Secret: c.Secret,
-				Now: n.now, Answered: &issued.Answered}
+				Now: n.now, Answered: &issued.Answered, Encoded: &n.encoded}
 		}
 		// Approve is the app's, and may take a while: it runs with the
 		// group free, between a brief check of whether it's needed and the
@@ -205,9 +216,17 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 			}
 			approved = true
 		}
-		_ = n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		// The answer is decided and committed with the roster to itself,
+		// and sent after: a joiner slow to read it holds its own session,
+		// not the group.
+		var (
+			rep    *join.Reply
+			behind bool
+		)
+		if n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
 			if !n.onCurrentSecret(r) {
-				return join.Refuse(ctx, stream, join.ErrAdminBehind)
+				behind = true
+				return nil
 			}
 			// Fail closed: the answer asks for approval whenever it isn't
 			// a retry, and gets yes only if the app gave it above. A check
@@ -215,9 +234,17 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 			// promoted between them, say) is refused, not admitted unasked.
 			c := cfg(r)
 			c.Approve = func(context.Context, join.Request) bool { return approved }
-			_, err := join.Answer(ctx, stream, c, req)
-			return err
-		})
+			rep, _ = join.Prepare(ctx, c, req)
+			return nil
+		}) != nil {
+			return
+		}
+		switch {
+		case behind:
+			_ = join.Refuse(ctx, stream, join.ErrAdminBehind)
+		case rep != nil:
+			_ = rep.Send(ctx, stream)
+		}
 	})
 	if err != nil {
 		return
@@ -243,6 +270,27 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 	returned = true
 	hmu.Unlock()
 	handlers.Wait()
+}
+
+// startJoin claims a join session for member, reporting false if one is
+// under way; endJoin releases it.
+func (n *Node) startJoin(member keys.PublicKey) bool {
+	n.amu.Lock()
+	defer n.amu.Unlock()
+	if n.joining[member] {
+		return false
+	}
+	if n.joining == nil {
+		n.joining = map[keys.PublicKey]bool{}
+	}
+	n.joining[member] = true
+	return true
+}
+
+func (n *Node) endJoin(member keys.PublicKey) {
+	n.amu.Lock()
+	defer n.amu.Unlock()
+	delete(n.joining, member)
 }
 
 // onCurrentSecret reports whether n runs on r's current group secret, and

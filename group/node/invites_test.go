@@ -4,6 +4,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -1156,5 +1157,170 @@ func TestJoinSessionEndsAtDeadline(t *testing.T) {
 	})
 	if d := time.Since(start); d > 15*time.Second {
 		t.Fatalf("the join session ended %v after its call, past the deadline", d)
+	}
+}
+
+// stallReads passes writes through and blocks reads until done closes: a
+// joiner that sends its request and never reads the answer.
+type stallReads struct {
+	net.Conn
+	done <-chan struct{}
+}
+
+func (s stallReads) Read([]byte) (int, error) {
+	<-s.done
+	return 0, io.EOF
+}
+
+// TestSlowJoinerDoesntHoldGroup: a joiner that stops reading an answer too
+// large for the stream's flow-control window stalls its own session, not
+// the group: the add is committed, Do runs and another joiner is answered
+// meanwhile, and another session for its key is refused until it ends.
+func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	c := copyRoster(t, x.r)
+	w := &roster.Writer{R: c, Me: x.owner}
+	for i := range 2500 { // about 1.4 MB of operations, past the 1 MiB window
+		if _, err := w.Add(keys.IdentityFromSeed([32]byte{0xee, byte(i), byte(i >> 8)}).Public(), "filler", roster.Member, keys.PublicKey{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	h := host(t, seed)
+	o, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+		CallTimeout: 5 * time.Second, SessionTimeout: 60 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := o.Invite(ctx, 2, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A single Connect waits for the listener's record, as in
+	// TestStalledInviteCaller.
+	eventually(t, "the invite's listener was never published", func() bool {
+		var ok bool
+		h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
+		return ok
+	})
+	jh := host(t, seed)
+	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(me(56)), listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cl, err := hy2.Dial(ctx, conn, conn.Remote, conn.PeerKey, hy2.FromSecret(conn.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	stream, err := cl.DialConn(ctx, joinStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	stalled := make(chan struct{})
+	defer close(stalled)
+	joiner := me(57)
+	go func() {
+		_, _ = join.Join(ctx, stallReads{stream, stalled}, join.JoinConfig{Invite: issued.Invite, Me: joiner, Name: "slow", Secret: conn.Secret})
+	}()
+	eventually(t, "the group stayed held while a joiner didn't read its answer", func() bool {
+		dctx, dcancel := context.WithTimeout(ctx, time.Second)
+		defer dcancel()
+		added := false
+		err := o.Do(dctx, func(r *roster.Roster, _ *memberlog.Set) error {
+			f, _ := r.Fold()
+			added = f.Roles[joiner.Public()] != roster.None
+			return nil
+		})
+		return err == nil && added
+	})
+	// A second session for the same key is refused while the first is
+	// under way, so stalled sessions are bounded by the keys that can pass
+	// the proofs. (Three calls: the endpoint takes three a minute from one
+	// address, and every host here is on 127.0.0.1.)
+	if _, err := host(t, seed).JoinByInvite(ctx, issued.Invite, joiner, "slow", joinCfg); err == nil {
+		t.Fatal("a second session for a key with one under way was answered")
+	}
+	// Another joiner isn't held up by it.
+	other, err := host(t, seed).JoinByInvite(ctx, issued.Invite, me(58), "other", joinCfg)
+	if err != nil {
+		t.Fatalf("another joiner while one stalled: %v", err)
+	}
+	_ = other.Leave(ctx)
+}
+
+// TestStartJoin: one join session per member key at a time, claimable
+// again once it ends.
+func TestStartJoin(t *testing.T) {
+	var n Node
+	a, b := me(60).Public(), me(61).Public()
+	if !n.startJoin(a) || n.startJoin(a) || !n.startJoin(b) {
+		t.Fatal("claims aren't one per key")
+	}
+	n.endJoin(a)
+	if !n.startJoin(a) {
+		t.Fatal("a key's claim wasn't released")
+	}
+}
+
+// TestKeyClaimHeldWithStream: a joiner that read its whole answer and keeps
+// the stream open still holds its key's claim, so a second session for the
+// key is refused until the stream is let go.
+func TestKeyClaimHeldWithStream(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	o, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+		CallTimeout: 10 * time.Second, SessionTimeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := o.Invite(ctx, 2, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the invite's listener was never published", func() bool {
+		var ok bool
+		h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
+		return ok
+	})
+	jh := host(t, seed)
+	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(me(62)), listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cl, err := hy2.Dial(ctx, conn, conn.Remote, conn.PeerKey, hy2.FromSecret(conn.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	stream, err := cl.DialConn(ctx, joinStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	joiner := me(63)
+	if _, err := join.Join(ctx, stream, join.JoinConfig{Invite: issued.Invite, Me: joiner, Name: "j", Secret: conn.Secret}); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	// The stream stays open: the admin holds it for the joiner to hang up.
+	if _, err := host(t, seed).JoinByInvite(ctx, issued.Invite, joiner, "j", joinCfg); err == nil {
+		t.Fatal("a second session for a key whose stream is still held was answered")
 	}
 }

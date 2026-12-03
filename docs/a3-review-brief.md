@@ -100,6 +100,10 @@ synchronization and the application of removals wait meanwhile. One stall
 is bounded by the timeout; repeated ones aren't. Should the answer be
 committed and snapshotted under `Do` and sent after releasing it?
 
+**Decided: send after releasing.** `join.Prepare` decides, commits and
+encodes the answer under `Do`; `Reply.Send` writes it once the group is
+free (`join.Answer` is the two together, for a standalone caller).
+
 ## Where to look
 
 - `docs/groups-design.md`: *Invites* for invites, retries and rejoining,

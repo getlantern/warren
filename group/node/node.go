@@ -320,7 +320,16 @@ type Node struct {
 	lmu       sync.Mutex
 	listening map[listenKey]keys.Signer  // the rendezvous keys listened under
 	invites   map[keys.PublicKey]*invite // by invite key
-	admit     atomic.Pointer[map[keys.PublicKey]bool]
+	// encoded is the roster as join answers send it, shared by those
+	// prepared from the same roster; it keeps the last one's until the
+	// roster changes.
+	encoded join.Encoded
+	// joining is the member keys a join session is under way for, past
+	// its proofs: one at a time each, so stalled sessions, each holding an
+	// encoded roster, are bounded by the keys that can pass them (amu).
+	amu     sync.Mutex
+	joining map[keys.PublicKey]bool
+	admit   atomic.Pointer[map[keys.PublicKey]bool]
 	// roles is the roster's members as of the last refresh, read without
 	// mu so a call or a directory write doesn't wait out a session.
 	roles atomic.Pointer[rolesView]

@@ -141,6 +141,10 @@ type AdminConfig struct {
 	// the roster alone (Issued.Answered), so their retries are answered
 	// again: such an answer leaves no trace in the roster.
 	Answered *Answered
+	// Encoded, if set, keeps the roster as answers send it, so answers
+	// prepared from the same roster share one copy while their joiners read
+	// them: one admin's sessions share one Encoded.
+	Encoded *Encoded
 	// Now is the clock the invite's expiry is checked against; nil means
 	// time.Now.
 	Now func() time.Time
@@ -187,33 +191,136 @@ func Verify(ctx context.Context, conn io.ReadWriteCloser, iv Invite, secret []by
 }
 
 // Answer decides a request Verify passed and answers it on conn, as Serve
-// describes. It closes conn if ctx ends, or at the invite's Deadline; from
-// the Deadline on, it closes conn without answering (ErrInviteUnusable).
+// describes: Prepare, then Send. It closes conn if ctx ends, or at the
+// invite's Deadline; from the Deadline on, it closes conn without
+// answering (ErrInviteUnusable). It returns the operation committed even
+// with an error, for the caller to share.
 func Answer(ctx context.Context, conn io.ReadWriteCloser, cfg AdminConfig, req Request) (*roster.Op, error) {
 	now := time.Now
 	if cfg.Now != nil {
 		now = cfg.Now
 	}
-	d := cfg.Invite.Deadline().Sub(now())
+	if d := cfg.Invite.Deadline().Sub(now()); d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	// While Approve decides, too, an ended session closes conn.
+	stop := watch(ctx, conn)
+	rep, err := Prepare(ctx, cfg, req)
+	stop()
+	if rep == nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if serr := rep.Send(ctx, conn); err == nil {
+		err = serr
+	}
+	return rep.Op, err
+}
+
+// Reply is an answer Prepare decided, ready to send: the operation it
+// committed, if any, and the answer encoded, so sending it needs neither
+// the roster nor whatever holds it.
+type Reply struct {
+	// Op is the operation committed, if any, for the caller to share with
+	// members.
+	Op       *roster.Op
+	code     int64
+	frames   [][]byte
+	count    int
+	none     bool // nothing to send
+	deadline time.Time
+	now      func() time.Time
+}
+
+// Prepare decides a request Verify passed, as Answer does, committing its
+// operation if it is approved, and returns the answer to Send, a
+// refusal's too, with the decision's error. It doesn't touch the
+// connection, so a caller holding the roster exclusively prepares under
+// it and sends after releasing it: a joiner slow to read then holds only
+// its own session. From the invite's Deadline on, it returns no Reply
+// (ErrInviteUnusable): close the connection without answering.
+func Prepare(ctx context.Context, cfg AdminConfig, req Request) (*Reply, error) {
+	now := time.Now
+	if cfg.Now != nil {
+		now = cfg.Now
+	}
+	deadline := cfg.Invite.Deadline()
+	d := deadline.Sub(now())
 	if d <= 0 {
 		// Nothing is admitted from the deadline on, and nothing is sent:
 		// even a refusal could block on a joiner that doesn't read.
-		_ = conn.Close()
 		return nil, ErrInviteUnusable
 	}
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	defer watch(ctx, conn)()
+	rep := &Reply{deadline: deadline, now: now}
 	op, err := decide(ctx, cfg, now, req)
 	if err != nil {
-		_ = writeAnswer(conn, codeOf(err), nil)
-		return nil, err
+		rep.code = codeOf(err)
+		return rep, err
 	}
+	rep.Op = op
 	f, err := cfg.Roster.Fold()
 	if err != nil {
-		return op, err
+		// The operation is committed: a refusal would contradict the
+		// roster, so nothing is sent.
+		rep.none = true
+		return rep, err
 	}
-	return op, writeAnswer(conn, 0, f.Order)
+	rep.frames, rep.count = cfg.Encoded.frames(cfg.Roster, f.Order), len(f.Order)
+	return rep, nil
+}
+
+// Encoded is a roster's operations as an answer sends them, kept for the
+// next answer from the same roster (AdminConfig.Encoded) until the roster
+// changes. Safe for concurrent use; the zero value is empty.
+type Encoded struct {
+	mu     sync.Mutex
+	r      *roster.Roster
+	n      int
+	last   roster.ID
+	cached [][]byte
+}
+
+// frames is order encoded as an answer's frames, from e if it holds r's
+// operations in that order (as many, ending with the same one: a roster
+// only grows), else made and kept. The frames are never changed once made.
+func (e *Encoded) frames(r *roster.Roster, order []*roster.Op) [][]byte {
+	if e == nil {
+		return opsFrames(order)
+	}
+	var last roster.ID
+	if len(order) > 0 {
+		last = order[len(order)-1].ID()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.r != r || e.n != len(order) || e.last != last {
+		e.r, e.n, e.last, e.cached = r, len(order), last, opsFrames(order)
+	}
+	return e.cached
+}
+
+// Send writes the reply on conn. It closes conn if ctx ends, or at the
+// invite's Deadline; from the Deadline on, it closes conn without writing
+// (ErrInviteUnusable). A reply whose roster couldn't be read after its
+// operation was committed is sent as nothing: conn is closed.
+func (r *Reply) Send(ctx context.Context, conn io.ReadWriteCloser) error {
+	d := r.deadline.Sub(r.now())
+	if r.none {
+		_ = conn.Close()
+		return nil
+	}
+	if d <= 0 {
+		_ = conn.Close()
+		return ErrInviteUnusable
+	}
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	defer watch(ctx, conn)()
+	return writeFrames(conn, r.code, r.frames, r.count)
 }
 
 // NeedsApproval reports whether Answer would put req to Approve: it passes
@@ -575,15 +682,21 @@ func decodeRequest(b []byte) (Request, []byte, []byte, error) {
 // writeAnswer sends a refusal code, or, with code 0, ops in frames of up to
 // opsChunk bytes and an end frame counting them.
 func writeAnswer(w io.Writer, code int64, ops []*roster.Op) error {
+	return writeFrames(w, code, opsFrames(ops), len(ops))
+}
+
+// writeFrames sends a refusal code, or, with code 0, the frame bodies
+// opsFrames made of count operations and an end frame counting them.
+func writeFrames(w io.Writer, code int64, frames [][]byte, count int) error {
 	if err := writeFrame(w, frameAnswer, bencode.AppendInt(nil, code)); err != nil || code != 0 {
 		return err
 	}
-	for _, b := range opsFrames(ops) {
+	for _, b := range frames {
 		if err := writeFrame(w, frameOps, b); err != nil {
 			return err
 		}
 	}
-	return writeFrame(w, frameEnd, bencode.AppendInt(nil, int64(len(ops))))
+	return writeFrame(w, frameEnd, bencode.AppendInt(nil, int64(count)))
 }
 
 // opsFrames is the bodies of the frames an answer carries ops in, up to

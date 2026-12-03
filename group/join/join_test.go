@@ -1059,3 +1059,120 @@ func TestRetryDeadline(t *testing.T) {
 		t.Fatalf("a stalled answer past the deadline: %v after %v", err, time.Since(start))
 	}
 }
+
+// TestPrepareThenSend: Prepare commits the add without touching the
+// connection, and Send sends the roster as it was then, though it has
+// changed since.
+func TestPrepareThenSend(t *testing.T) {
+	x := group(t, 1)
+	id := me(9)
+	cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret, Now: clock}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rep, err := Prepare(ctx, cfg, Request{Member: id.Public(), Name: "new"})
+	if err != nil || rep == nil || rep.Op == nil || rep.Op.Target != id.Public() {
+		t.Fatalf("prepare: %v %v", rep, err)
+	}
+	if f, _ := x.r.Fold(); f.Roles[id.Public()] != roster.Member {
+		t.Fatal("Prepare didn't commit the add")
+	}
+	later := me(11)
+	if _, err := (&roster.Writer{R: x.r, Me: x.owner}).Add(later.Public(), "later", roster.Member, keys.PublicKey{}); err != nil {
+		t.Fatal(err)
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	sent := make(chan struct{})
+	go func() { defer close(sent); _ = rep.Send(ctx, b); _ = b.Close() }()
+	defer func() { a.Close(); <-sent }()
+	ops, err := readAnswer(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := check(JoinConfig{Invite: x.issued.Invite, Me: id}, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := r.Fold(); f.Roles[later.Public()] != roster.None {
+		t.Fatal("Send sent the roster as it is now, not as Prepare decided it")
+	}
+	// A refusal is prepared too, and from the deadline on there's nothing
+	// to send.
+	if rep, err := Prepare(ctx, cfg, Request{Member: me(12).Public()}); rep == nil || !errors.Is(err, ErrInviteUnusable) {
+		t.Fatalf("a refusal: %v %v", rep, err)
+	}
+	cfg.Now = func() time.Time { return x.issued.Invite.Deadline() }
+	if rep, err := Prepare(ctx, cfg, Request{Member: id.Public()}); rep != nil || !errors.Is(err, ErrInviteUnusable) {
+		t.Fatalf("at the deadline: %v %v", rep, err)
+	}
+}
+
+// TestAnswerClosesWhileApproving: a session that ends while Approve still
+// decides closes the connection then, not once Approve returns.
+func TestAnswerClosesWhileApproving(t *testing.T) {
+	x := group(t, 1)
+	release := make(chan struct{})
+	cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret, Now: clock,
+		Approve: func(context.Context, Request) bool { <-release; return true }}
+	a, b := net.Pipe()
+	defer a.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	answered := make(chan struct{})
+	defer func() { close(release); <-answered }()
+	go func() {
+		defer close(answered)
+		_, _ = Answer(ctx, b, cfg, Request{Member: me(9).Public(), Name: "new"})
+	}()
+	_ = a.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := a.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("the joiner's read while Approve decided past the session: %v, want EOF", err)
+	}
+}
+
+// TestEncodedShared: answers prepared from the same roster share one
+// encoded copy; once the roster grows, the next answer is encoded afresh
+// and the earlier one is left as it was.
+func TestEncodedShared(t *testing.T) {
+	x := group(t, 2)
+	var enc Encoded
+	cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret, Now: clock, Encoded: &enc}
+	ctx := context.Background()
+	first, err := Prepare(ctx, cfg, Request{Member: x.member.Public(), Rejoin: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := Prepare(ctx, cfg, Request{Member: x.member.Public(), Rejoin: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &first.frames[0][0] != &again.frames[0][0] {
+		t.Fatal("two answers from the same roster were encoded twice")
+	}
+	n, before := first.count, len(first.frames[len(first.frames)-1])
+	joined, err := Prepare(ctx, cfg, Request{Member: me(9).Public(), Name: "new"}) // commits an add
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined.count != n+1 || &joined.frames[0][0] == &first.frames[0][0] {
+		t.Fatal("an answer after the roster grew reused the old encoding")
+	}
+	if first.count != n || len(first.frames[len(first.frames)-1]) != before {
+		t.Fatal("an earlier answer changed")
+	}
+}
+
+// TestReplyNone: a reply whose operation was committed but whose roster
+// couldn't be read sends nothing: the joiner reads EOF.
+func TestReplyNone(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	rep := &Reply{none: true, deadline: now.Add(time.Hour), now: clock}
+	if err := rep.Send(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := a.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("read %v, want EOF with nothing written", err)
+	}
+}
