@@ -141,6 +141,10 @@ type AdminConfig struct {
 	// the roster alone (Issued.Answered), so their retries are answered
 	// again: such an answer leaves no trace in the roster.
 	Answered *Answered
+	// Encoded, if set, keeps the roster as answers send it, so answers
+	// prepared from the same roster share one copy while their joiners read
+	// them: one admin's sessions share one Encoded.
+	Encoded *Encoded
 	// Now is the clock the invite's expiry is checked against; nil means
 	// time.Now.
 	Now func() time.Time
@@ -189,7 +193,8 @@ func Verify(ctx context.Context, conn io.ReadWriteCloser, iv Invite, secret []by
 // Answer decides a request Verify passed and answers it on conn, as Serve
 // describes: Prepare, then Send. It closes conn if ctx ends, or at the
 // invite's Deadline; from the Deadline on, it closes conn without
-// answering (ErrInviteUnusable).
+// answering (ErrInviteUnusable). It returns the operation committed even
+// with an error, for the caller to share.
 func Answer(ctx context.Context, conn io.ReadWriteCloser, cfg AdminConfig, req Request) (*roster.Op, error) {
 	now := time.Now
 	if cfg.Now != nil {
@@ -259,18 +264,44 @@ func Prepare(ctx context.Context, cfg AdminConfig, req Request) (*Reply, error) 
 	rep.Op = op
 	f, err := cfg.Roster.Fold()
 	if err != nil {
-		// Committed, so not refused: nothing is sent, and the joiner may
-		// ask again.
+		// The operation is committed: a refusal would contradict the
+		// roster, so nothing is sent.
 		rep.none = true
 		return rep, err
 	}
-	rep.frames, rep.count = opsFrames(f.Order), len(f.Order)
+	rep.frames, rep.count = cfg.Encoded.frames(cfg.Roster, f.Order), len(f.Order)
 	return rep, nil
+}
+
+// Encoded is a roster's operations as an answer sends them, kept for the
+// next answer from the same roster (AdminConfig.Encoded). Safe for
+// concurrent use; the zero value is empty.
+type Encoded struct {
+	mu     sync.Mutex
+	r      *roster.Roster
+	n      int
+	cached [][]byte
+}
+
+// frames is order encoded as an answer's frames, from e if it holds r with
+// as many operations (a roster only grows, so the same ones), else made and
+// kept. The frames are never changed once made.
+func (e *Encoded) frames(r *roster.Roster, order []*roster.Op) [][]byte {
+	if e == nil {
+		return opsFrames(order)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.r != r || e.n != len(order) {
+		e.r, e.n, e.cached = r, len(order), opsFrames(order)
+	}
+	return e.cached
 }
 
 // Send writes the reply on conn. It closes conn if ctx ends, or at the
 // invite's Deadline; from the Deadline on, it closes conn without writing
-// (ErrInviteUnusable).
+// (ErrInviteUnusable). A reply whose roster couldn't be read after its
+// operation was committed is sent as nothing: conn is closed.
 func (r *Reply) Send(ctx context.Context, conn io.ReadWriteCloser) error {
 	d := r.deadline.Sub(r.now())
 	if r.none {

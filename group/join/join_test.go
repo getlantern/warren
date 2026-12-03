@@ -1129,3 +1129,50 @@ func TestAnswerClosesWhileApproving(t *testing.T) {
 		t.Fatalf("the joiner's read while Approve decided past the session: %v, want EOF", err)
 	}
 }
+
+// TestEncodedShared: answers prepared from the same roster share one
+// encoded copy; once the roster grows, the next answer is encoded afresh
+// and the earlier one is left as it was.
+func TestEncodedShared(t *testing.T) {
+	x := group(t, 2)
+	var enc Encoded
+	cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret, Now: clock, Encoded: &enc}
+	ctx := context.Background()
+	first, err := Prepare(ctx, cfg, Request{Member: x.member.Public(), Rejoin: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := Prepare(ctx, cfg, Request{Member: x.member.Public(), Rejoin: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &first.frames[0][0] != &again.frames[0][0] {
+		t.Fatal("two answers from the same roster were encoded twice")
+	}
+	n, before := first.count, len(first.frames[len(first.frames)-1])
+	joined, err := Prepare(ctx, cfg, Request{Member: me(9).Public(), Name: "new"}) // commits an add
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined.count != n+1 || &joined.frames[0][0] == &first.frames[0][0] {
+		t.Fatal("an answer after the roster grew reused the old encoding")
+	}
+	if first.count != n || len(first.frames[len(first.frames)-1]) != before {
+		t.Fatal("an earlier answer changed")
+	}
+}
+
+// TestReplyNone: a reply whose operation was committed but whose roster
+// couldn't be read sends nothing: the joiner reads EOF.
+func TestReplyNone(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	rep := &Reply{none: true, deadline: now.Add(time.Hour), now: clock}
+	if err := rep.Send(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := a.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("read %v, want EOF with nothing written", err)
+	}
+}

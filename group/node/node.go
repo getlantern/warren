@@ -287,8 +287,6 @@ type Config struct {
 	// mirrorEvery, mirrorStall and mirrorTurn, for tests, replace the
 	// constants of those names when set.
 	mirrorEvery, mirrorStall, mirrorTurn time.Duration
-	// joinAnswers, for tests, replaces maxJoinAnswers when set.
-	joinAnswers int
 }
 
 func withDefaults(cfg Config) Config {
@@ -322,10 +320,10 @@ type Node struct {
 	lmu       sync.Mutex
 	listening map[listenKey]keys.Signer  // the rendezvous keys listened under
 	invites   map[keys.PublicKey]*invite // by invite key
-	// answering holds a slot for each join answer prepared and not yet
-	// sent (maxJoinAnswers).
-	answering chan struct{}
-	admit     atomic.Pointer[map[keys.PublicKey]bool]
+	// encoded is the roster as join answers send it, shared by those
+	// prepared from the same roster.
+	encoded join.Encoded
+	admit   atomic.Pointer[map[keys.PublicKey]bool]
 	// roles is the roster's members as of the last refresh, read without
 	// mu so a call or a directory write doesn't wait out a session.
 	roles atomic.Pointer[rolesView]
@@ -498,11 +496,6 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	n := &Node{h: h, cfg: cfg, listening: map[listenKey]keys.Signer{}, invites: map[keys.PublicKey]*invite{},
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
-	answers := maxJoinAnswers
-	if cfg.joinAnswers > 0 {
-		answers = cfg.joinAnswers
-	}
-	n.answering = make(chan struct{}, answers)
 	n.life, n.endLife = context.WithCancel(h.ctx)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})

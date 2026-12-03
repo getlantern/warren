@@ -21,11 +21,6 @@ import (
 // joinStream is the hysteria2 destination a join session stream asks for.
 const joinStream = "warren-join:1"
 
-// maxJoinAnswers bounds the join answers a node holds prepared and not yet
-// sent: each is the roster encoded, kept until the joiner reads it, so a
-// member replaying its join on many connections can't make it hold many.
-const maxJoinAnswers = 4
-
 // invite is an invite the node issued and listens under, per period, until
 // join.RetryGrace past its expiry, or until a removal kills it or its
 // record stops counting.
@@ -179,7 +174,7 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		}
 		cfg := func(r *roster.Roster) join.AdminConfig {
 			return join.AdminConfig{Roster: r, Me: n.cfg.Me, Invite: issued.Invite, Secret: c.Secret,
-				Now: n.now, Answered: &issued.Answered}
+				Now: n.now, Answered: &issued.Answered, Encoded: &n.encoded}
 		}
 		// Approve is the app's, and may take a while: it runs with the
 		// group free, between a brief check of whether it's needed and the
@@ -212,13 +207,7 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		}
 		// The answer is decided and committed with the roster to itself,
 		// and sent after: a joiner slow to read it holds its own session,
-		// not the group, and one of maxJoinAnswers slots.
-		select {
-		case n.answering <- struct{}{}:
-		case <-ctx.Done():
-			return
-		}
-		defer func() { <-n.answering }()
+		// not the group.
 		var (
 			rep    *join.Reply
 			behind bool
