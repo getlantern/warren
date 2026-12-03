@@ -1092,3 +1092,60 @@ func TestKilledInviteRefusedBeforeCleanup(t *testing.T) {
 		t.Fatal("a killed invite's lingering listener admitted a member's caller key")
 	}
 }
+
+// TestJoinSessionEndsAtDeadline: a join session ends at its invite's retry
+// deadline, though CallTimeout and SessionTimeout would hold it longer.
+func TestJoinSessionEndsAtDeadline(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	var off atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(off.Load())) }
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	o, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c), Now: clock,
+		CallTimeout: 20 * time.Second, SessionTimeout: 40 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := o.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two seconds before the deadline, in this period's listener.
+	off.Store(int64(time.Until(issued.Invite.Deadline().Add(-2 * time.Second))))
+	if err := o.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := issued.Invite.Listener(keys.PeriodOf(clock()))
+	if err != nil || !o.isInviteKey(listener) {
+		t.Fatalf("not listening for the invite near its deadline: %v", err)
+	}
+	caller := me(55)
+	jh := host(t, seed)
+	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cl, err := hy2.Dial(ctx, conn, conn.Remote, conn.PeerKey, hy2.FromSecret(conn.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	start := time.Now()
+	// No join stream: only the deadline ends the session before 40s.
+	eventually(t, "the join session outlived the invite's deadline", func() bool {
+		dctx, dcancel := context.WithTimeout(ctx, time.Second)
+		defer dcancel()
+		s, err := cl.DialConn(dctx, "probe")
+		if err == nil {
+			_ = s.Close()
+		}
+		return err != nil
+	})
+	if d := time.Since(start); d > 15*time.Second {
+		t.Fatalf("the join session ended %v after its call, past the deadline", d)
+	}
+}

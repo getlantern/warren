@@ -121,7 +121,8 @@ func ParseLink(s string) (Invite, error) {
 const RetryGrace = time.Hour
 
 // Deadline is when an invite's retry grace ends: RetryGrace past its
-// expiry. No session under the invite is answered after it.
+// expiry. From then on, no request under the invite is admitted, and a
+// session's answer is cut off.
 func (iv Invite) Deadline() time.Time {
 	return time.Unix(iv.Expires, 0).Add(RetryGrace)
 }

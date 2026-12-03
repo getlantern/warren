@@ -194,7 +194,8 @@ func Answer(ctx context.Context, conn io.ReadWriteCloser, cfg AdminConfig, req R
 		now = cfg.Now
 	}
 	if d := cfg.Invite.Deadline().Sub(now()); d > 0 {
-		// Past it, admit refuses everything, so only a refusal is sent.
+		// From the deadline on, admit refuses everything, so only a
+		// refusal is sent: one small frame, the first this side writes.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, d)
 		defer cancel()
@@ -382,7 +383,7 @@ func admit(cfg AdminConfig, req Request, t time.Time) (replay bool, err error) {
 		return false, ErrNoKeys
 	}
 	member := f.Roles[req.Member] != roster.None
-	if member && !t.After(cfg.Invite.Deadline()) &&
+	if member && t.Before(cfg.Invite.Deadline()) &&
 		(answered(f, cfg.Invite.Key, req.Member) || cfg.Answered.has(req.Member)) {
 		return true, nil
 	}
