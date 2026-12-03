@@ -941,7 +941,7 @@ func TestOneStallPolledOften(t *testing.T) {
 	setPeer(t, f, "idle", NewBitfield(10))
 	pr := f.peers["p"]
 	for k := range uint32(3) {
-		f.ask(pr, k)
+		f.ask("p", pr, k)
 		c.t = c.t.Add(time.Second)
 	}
 	for _, at := range []time.Duration{15500, 16500, 17500} { // ms
@@ -951,7 +951,7 @@ func TestOneStallPolledOften(t *testing.T) {
 	if f.Strikes("p") != 1 {
 		t.Fatalf("one continuous stall polled three times: %d strikes", f.Strikes("p"))
 	}
-	f.ask(f.peers["p"], 5) // asked after the strike
+	f.ask("p", f.peers["p"], 5) // asked after the strike
 	c.t = c.t.Add(16 * time.Second)
 	f.Next("idle")
 	if f.Strikes("p") != 2 {
@@ -1404,7 +1404,7 @@ func TestRecentDeliveryGrace(t *testing.T) {
 	asked := f.Next("p") // the first due at 15+32s, the second at 15+64s
 	now = start.Add(20 * time.Second)
 	f.Received("p", asked[1], 1<<20, true) // the second, first
-	now = start.Add(40 * time.Second)       // past 15+16s, the default MinRate's time
+	now = start.Add(40 * time.Second)      // past 15+16s, the default MinRate's time
 	f.Next("p")
 	if len(f.Cancels("p")) != 0 {
 		t.Fatal("a request went back before its time at the configured MinRate")
@@ -1416,5 +1416,70 @@ func TestRecentDeliveryGrace(t *testing.T) {
 	}
 	if f.Strikes("p") != 0 {
 		t.Fatal("a peer that delivered within RequestTimeout and a piece's time was struck")
+	}
+}
+
+// TestSharedQueue: with another fetch's two 4 MiB pieces queued ahead at
+// the same 100 KiB/s holder (Share), this fetch's request has their time
+// at MinRate too, and the holder's deliveries to the other fetch show it
+// isn't stalled; without Share, the request would go back at 15+64s,
+// before the holder reaches it at about 123s.
+func TestSharedQueue(t *testing.T) {
+	const piece = 4 << 20
+	now := time.Unix(1000, 0)
+	start := now
+	f, err := NewFetch[string](8, NewBitfield(8), Config{PieceSize: piece, MinDepth: 1, MaxDepth: 1,
+		RequestTimeout: 15 * time.Second, MinRate: 64 << 10, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queuedElsewhere := int64(2 * piece)
+	var deliveredElsewhere time.Time
+	f.Share(func(string) int64 { return queuedElsewhere }, func(string) time.Time { return deliveredElsewhere })
+	all := NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	if err := f.SetPeer("p", all); err != nil {
+		t.Fatal(err)
+	}
+	asked := f.Next("p")
+	perPiece := time.Duration(piece) * time.Second / (100 << 10) // ~41s
+	for k := 1; k <= 2; k++ {                                    // the other fetch's pieces arrive
+		now = start.Add(time.Duration(k) * perPiece)
+		deliveredElsewhere = now
+		queuedElsewhere -= piece
+		f.Next("p")
+	}
+	now = start.Add(2*perPiece + perPiece/2) // past 15+64s; this fetch's piece is under way
+	f.Next("p")
+	if len(f.Cancels("p")) != 0 || f.Strikes("p") != 0 {
+		t.Fatal("a request queued behind another fetch's went back or was struck")
+	}
+	now = start.Add(3 * perPiece)
+	f.Received("p", asked[0], piece, true)
+	if f.Strikes("p") != 0 {
+		t.Fatal("a holder serving a shared queue in order was struck")
+	}
+
+	// Past its time with nothing delivered anywhere for RequestTimeout and
+	// a piece's time, a request goes back, struck; a delivery to the other
+	// fetch within that keeps it unstruck.
+	g, err := NewFetch[string](8, NewBitfield(8), Config{PieceSize: piece, MinDepth: 1, MaxDepth: 1,
+		RequestTimeout: 15 * time.Second, MinRate: 64 << 10, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Share(nil, func(string) time.Time { return deliveredElsewhere })
+	if err := g.SetPeer("p", all); err != nil {
+		t.Fatal(err)
+	}
+	t0 := now
+	g.Next("p")
+	now = t0.Add(15*time.Second + 64*time.Second + time.Second)
+	deliveredElsewhere = now.Add(-30 * time.Second)
+	g.Next("p")
+	if len(g.Cancels("p")) != 1 || g.Strikes("p") != 0 {
+		t.Fatalf("a request past its time from a holder delivering elsewhere: strikes %d", g.Strikes("p"))
 	}
 }

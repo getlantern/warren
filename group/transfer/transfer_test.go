@@ -2810,3 +2810,48 @@ func TestUnlistedBitfieldOfAnotherDescription(t *testing.T) {
 		cancel()
 	}
 }
+
+// TestFetchSharesPeerQueue: a fetch's requests to a peer have the time of
+// other blobs' requests outstanding there, which its one queue serves
+// first, and a piece of another blob from it shows it isn't stalled.
+func TestFetchSharesPeerQueue(t *testing.T) {
+	const piece = content.MaxPieceSize
+	now := time.Unix(1000, 0)
+	start := now
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	a := content.Blob{ID: content.ID{1}, Size: 8 * piece, PieceSize: piece}
+	b := content.Blob{ID: content.ID{2}, Size: 8 * piece, PieceSize: piece}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fa, err := h.newFetch(a, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[a.ID] = fa
+	s.reqs[1], s.reqs[2] = reqKey{a.ID, 0}, reqKey{a.ID, 1} // a's two pieces queued first
+	fb, err := h.newFetch(b, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	if err := fb.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	if len(fb.f.Next(p)) != 1 {
+		t.Fatal("b asked nothing")
+	}
+	now = start.Add(15*time.Second + 64*time.Second + 10*time.Second) // past b's own piece time
+	s.lastPiece = now.Add(-5 * time.Second)                           // a's pieces arriving
+	fb.f.Next(p)
+	if len(fb.f.Cancels(p)) != 0 || fb.f.Strikes(p) != 0 {
+		t.Fatal("b's request queued behind a's went back or was struck")
+	}
+}

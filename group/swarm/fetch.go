@@ -133,6 +133,10 @@ type Fetch[P comparable] struct {
 	// avail counts, per piece, the peers holding it; asked how many peers
 	// have a piece outstanding.
 	avail, asked []int32
+	// others and lastFrom are the peers' queues shared with other fetches
+	// (Share).
+	others   func(P) int64
+	lastFrom func(P) time.Time
 	// streaming, with the playhead's piece.
 	streaming bool
 	playhead  uint32
@@ -165,15 +169,20 @@ type peer struct {
 // ask records piece i outstanding at pr; drop removes it. Every request
 // goes through both, so busy time counts exactly the spells pr had
 // requests out, whatever ended them.
-func (f *Fetch[P]) ask(pr *peer, i uint32) {
+func (f *Fetch[P]) ask(p P, pr *peer, i uint32) {
 	now := f.cfg.Now()
 	if len(pr.out) == 0 {
 		pr.busySince = now
 	}
 	// Due once RequestTimeout has passed beyond the time at MinRate to
-	// send it and those already outstanding, ahead of it: fixed now, so
-	// serving others first doesn't hold it off.
-	pr.due[i] = now.Add(f.cfg.RequestTimeout + time.Duration(len(pr.out)+1)*f.pieceTime())
+	// send it and those already outstanding, ahead of it, this fetch's and
+	// others' sharing the peer's queue (Share): fixed now, so serving
+	// others first doesn't hold it off.
+	ahead := int64(len(pr.out)+1) * int64(f.cfg.PieceSize)
+	if f.others != nil {
+		ahead += f.others(p)
+	}
+	pr.due[i] = now.Add(f.cfg.RequestTimeout + f.rateTime(ahead))
 	pr.out[i] = now
 	pr.outSet[i] = pr.sets
 	f.asked[i]++
@@ -352,7 +361,7 @@ func (f *Fetch[P]) NextUpTo(p P, limit int) []uint32 {
 	}
 	var picks []uint32
 	ask := func(i uint32) {
-		f.ask(pr, i)
+		f.ask(p, pr, i)
 		picks = append(picks, i)
 		slots--
 	}
@@ -445,8 +454,21 @@ func (f *Fetch[P]) expire() {
 }
 
 // pieceTime is how long one piece takes to send at MinRate.
-func (f *Fetch[P]) pieceTime() time.Duration {
-	return time.Duration(float64(f.cfg.PieceSize) / float64(f.cfg.MinRate) * float64(time.Second))
+func (f *Fetch[P]) pieceTime() time.Duration { return f.rateTime(int64(f.cfg.PieceSize)) }
+
+// rateTime is how long n bytes take to send at MinRate.
+func (f *Fetch[P]) rateTime(n int64) time.Duration {
+	return time.Duration(float64(n) / float64(f.cfg.MinRate) * float64(time.Second))
+}
+
+// Share tells f about the other fetches whose requests share a peer's
+// queue (one connection serves every blob's requests in order): others
+// is the bytes those have outstanding at p, counted ahead of each request
+// f asks of p, and lastFrom is when p last delivered a piece to any of
+// them, so one serving those isn't taken for stalled here. Either may be
+// nil. They are called with f's own serialization, so must not call f.
+func (f *Fetch[P]) Share(others func(P) int64, lastFrom func(P) time.Time) {
+	f.others, f.lastFrom = others, lastFrom
 }
 
 // overdue drops pr's requests past their time (RequestTimeout, beyond the
@@ -472,7 +494,13 @@ func (f *Fetch[P]) overdue(p P, pr *peer) bool {
 		}
 	}
 	per := f.pieceTime()
-	if fresh && pr.lastAt.Before(now.Add(-f.cfg.RequestTimeout-per)) {
+	last := pr.lastAt
+	if f.lastFrom != nil {
+		if t := f.lastFrom(p); t.After(last) {
+			last = t
+		}
+	}
+	if fresh && last.Before(now.Add(-f.cfg.RequestTimeout-per)) {
 		f.strikes[p]++
 		pr.chargedAt = now
 	}

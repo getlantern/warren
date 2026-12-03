@@ -392,6 +392,8 @@ type session struct {
 	reqs       map[uint32]reqKey           // our requests outstanding to it
 	byPiece    map[reqKey]uint32
 	struck     bool // it struck out of a fetch
+	// lastPiece is when it last delivered a good piece, of any blob (mu).
+	lastPiece time.Time
 
 	// Its requests waiting to be served, which the reader appends to and
 	// never waits on (a reader waiting on a full queue could deadlock two
@@ -898,6 +900,9 @@ func (s *session) piece(p piece) error {
 		h.put.Unlock()
 	}
 	h.mu.Lock()
+	if ok {
+		s.lastPiece = h.now()
+	}
 	var msgs []out
 	if stored {
 		msgs = h.haves(p.id, p.i)
@@ -1437,6 +1442,15 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 	}
 }
 
+// now is the swarm's clock (Config.Swarm.Now), so a session's last piece
+// is timed as its fetches' requests are.
+func (h *Hub) now() time.Time {
+	if h.cfg.Swarm.Now != nil {
+		return h.cfg.Swarm.Now()
+	}
+	return time.Now()
+}
+
 // newFetch begins fetching b, holding the pieces in have. mu held.
 func (h *Hub) newFetch(b content.Blob, n uint32, have *swarm.Bitfield) (*fetch, error) {
 	cfg := h.cfg.Swarm
@@ -1445,6 +1459,29 @@ func (h *Hub) newFetch(b content.Blob, n uint32, have *swarm.Bitfield) (*fetch, 
 	if err != nil {
 		return nil, err
 	}
+	// A peer serves every blob's requests from one queue: other fetches'
+	// requests are ahead of this one's, and their pieces show it isn't
+	// stalled. Called from f's methods, under mu like them.
+	f.Share(func(p Peer) int64 {
+		s := h.peers[p]
+		if s == nil {
+			return 0
+		}
+		var n int64
+		for _, k := range s.reqs {
+			if k.id != b.ID {
+				if o := h.fetch[k.id]; o != nil {
+					n += int64(o.blob.PieceSize)
+				}
+			}
+		}
+		return n
+	}, func(p Peer) time.Time {
+		if s := h.peers[p]; s != nil {
+			return s.lastPiece
+		}
+		return time.Time{}
+	})
 	ft := &fetch{blob: b, f: f, done: make(chan struct{})}
 	if f.Done() {
 		ft.finish(nil)
