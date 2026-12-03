@@ -1188,7 +1188,8 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+	h := host(t, seed)
+	o, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
 		CallTimeout: 5 * time.Second, SessionTimeout: 60 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -1201,6 +1202,13 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A single Connect waits for the listener's record, as in
+	// TestStalledInviteCaller.
+	eventually(t, "the invite's listener was never published", func() bool {
+		var ok bool
+		h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
+		return ok
+	})
 	jh := host(t, seed)
 	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(me(56)), listener)
 	if err != nil {
