@@ -1104,3 +1104,22 @@ func TestPrepareThenSend(t *testing.T) {
 		t.Fatalf("at the deadline: %v %v", rep, err)
 	}
 }
+
+// TestAnswerClosesWhileApproving: a session that ends while Approve still
+// decides closes the connection then, not once Approve returns.
+func TestAnswerClosesWhileApproving(t *testing.T) {
+	x := group(t, 1)
+	release := make(chan struct{})
+	defer close(release)
+	cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret, Now: clock,
+		Approve: func(context.Context, Request) bool { <-release; return true }}
+	a, b := net.Pipe()
+	defer a.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	go func() { _, _ = Answer(ctx, b, cfg, Request{Member: me(9).Public(), Name: "new"}) }()
+	_ = a.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := a.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("the joiner's read while Approve decided past the session: %v, want EOF", err)
+	}
+}

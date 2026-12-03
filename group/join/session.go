@@ -191,7 +191,19 @@ func Verify(ctx context.Context, conn io.ReadWriteCloser, iv Invite, secret []by
 // invite's Deadline; from the Deadline on, it closes conn without
 // answering (ErrInviteUnusable).
 func Answer(ctx context.Context, conn io.ReadWriteCloser, cfg AdminConfig, req Request) (*roster.Op, error) {
+	now := time.Now
+	if cfg.Now != nil {
+		now = cfg.Now
+	}
+	if d := cfg.Invite.Deadline().Sub(now()); d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	// While Approve decides, too, an ended session closes conn.
+	stop := watch(ctx, conn)
 	rep, err := Prepare(ctx, cfg, req)
+	stop()
 	if rep == nil {
 		_ = conn.Close()
 		return nil, err
