@@ -116,12 +116,21 @@ func ParseLink(s string) (Invite, error) {
 // RetryGrace is how long past an invite's expiry its admin keeps the
 // invite key and keeps listening, so a joiner whose answer was lost near
 // the expiry can still ask again, unless a removal kills the invite first.
+// It is a deadline: past it, admission refuses a retry, and a session
+// still open is ended.
 const RetryGrace = time.Hour
+
+// Deadline is when an invite's retry grace ends: RetryGrace past its
+// expiry. No session under the invite is answered after it.
+func (iv Invite) Deadline() time.Time {
+	return time.Unix(iv.Expires, 0).Add(RetryGrace)
+}
 
 // Issued is an invite with the admin's private half: the invite key it
 // listens under. The admin keeps it, and keeps listening, until RetryGrace
 // past the invite's expiry, even once it is spent, so a joiner whose answer
-// was lost can ask again (Serve answers it whatever the invite's state);
+// was lost can ask again (Serve answers it whatever the invite's state,
+// until its Deadline);
 // group/node stops listening at once when a removal kills the invite, or
 // its record no longer counts, so a joiner then needs a fresh invite.
 type Issued struct {

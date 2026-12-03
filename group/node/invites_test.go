@@ -841,8 +841,9 @@ func TestApprovalFailsClosed(t *testing.T) {
 	h := host(t, seed)
 	c := copyRoster(t, x.r)
 	base := time.Now()
-	// Once the joiner calls, the first Do's reads are onCurrentSecret's,
-	// then NeedsApproval's (Verify reads none): NeedsApproval's sees the
+	// Once the joiner calls, the first read bounds the session by the
+	// invite's retry deadline; the first Do's are onCurrentSecret's, then
+	// NeedsApproval's (Verify reads none): NeedsApproval's sees the
 	// invite expired, so Approve isn't asked; every later read, the final
 	// answer's included, sees it usable.
 	var calls, target atomic.Int64
@@ -867,7 +868,7 @@ func TestApprovalFailsClosed(t *testing.T) {
 	}
 	joiner := me(54)
 	jh := host(t, seed)
-	target.Store(calls.Load() + 2)
+	target.Store(calls.Load() + 3)
 	_, err = jh.JoinByInvite(ctx, issued.Invite, joiner, "j", joinCfg)
 	var added bool
 	if derr := o.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {

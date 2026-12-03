@@ -1007,3 +1007,38 @@ func TestCancelledRetryCommitsNothing(t *testing.T) {
 		t.Fatalf("a cancelled retry: op=%v err=%v, roster grew %d", op, err, len(x.r.IDs())-before)
 	}
 }
+
+// TestRetryDeadline: a retry is answered up to the invite's Deadline and
+// refused after it, and an answer still being written at the Deadline is
+// cut off there.
+func TestRetryDeadline(t *testing.T) {
+	x := group(t, 1)
+	id := me(9)
+	if _, _, _, jerr, serr := x.run(t, id, false, nil); jerr != nil || serr != nil {
+		t.Fatalf("first join: %v / %v", jerr, serr)
+	}
+	deadline := x.issued.Invite.Deadline()
+	at := func(t0 time.Time) func(*AdminConfig, *JoinConfig) {
+		return func(a *AdminConfig, _ *JoinConfig) { a.Now = func() time.Time { return t0 } }
+	}
+	if _, _, _, jerr, serr := x.run(t, id, false, at(deadline)); jerr != nil || serr != nil {
+		t.Fatalf("a retry at the deadline: %v / %v", jerr, serr)
+	}
+	if _, _, _, jerr, serr := x.run(t, id, false, at(deadline.Add(time.Second))); !errors.Is(jerr, ErrInviteUnusable) || !errors.Is(serr, ErrInviteUnusable) {
+		t.Fatalf("a retry past the deadline: %v / %v", jerr, serr)
+	}
+
+	// A joiner that stops reading holds the answer's write until the
+	// deadline, not the session's own timeout.
+	a, b := net.Pipe()
+	defer a.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret,
+		Now: func() time.Time { return deadline.Add(-100 * time.Millisecond) }}
+	start := time.Now()
+	_, err := Answer(ctx, b, cfg, Request{Member: id.Public()})
+	if err == nil || time.Since(start) > 5*time.Second {
+		t.Fatalf("a stalled answer past the deadline: %v after %v", err, time.Since(start))
+	}
+}

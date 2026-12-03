@@ -570,7 +570,8 @@ past the grace window, it may lack the rekeys sealed to it), so the admin
 remembers such rejoiners while it serves the invite. The admin keeps the
 invite key, and keeps listening, until an hour past the invite's expiry
 (`join.RetryGrace`), even once it is spent, unless a removal kills the
-invite first; a retry is answered while it listens. Nothing else changes: no `add`, no
+invite first. That hour is a deadline: admission refuses a retry past it,
+and a join session still open then is ended. Nothing else changes: no `add`, no
 removal, no rekey, and its log carries on. A removed member can't do this:
 its key is off the roster. A stolen device can, as it could use any member
 key; the admin sees which member is rejoining, and the answer to a stolen
