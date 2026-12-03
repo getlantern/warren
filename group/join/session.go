@@ -274,26 +274,31 @@ func Prepare(ctx context.Context, cfg AdminConfig, req Request) (*Reply, error) 
 }
 
 // Encoded is a roster's operations as an answer sends them, kept for the
-// next answer from the same roster (AdminConfig.Encoded). Safe for
-// concurrent use; the zero value is empty.
+// next answer from the same roster (AdminConfig.Encoded) until the roster
+// changes. Safe for concurrent use; the zero value is empty.
 type Encoded struct {
 	mu     sync.Mutex
 	r      *roster.Roster
 	n      int
+	last   roster.ID
 	cached [][]byte
 }
 
-// frames is order encoded as an answer's frames, from e if it holds r with
-// as many operations (a roster only grows, so the same ones), else made and
-// kept. The frames are never changed once made.
+// frames is order encoded as an answer's frames, from e if it holds r's
+// operations in that order (as many, ending with the same one: a roster
+// only grows), else made and kept. The frames are never changed once made.
 func (e *Encoded) frames(r *roster.Roster, order []*roster.Op) [][]byte {
 	if e == nil {
 		return opsFrames(order)
 	}
+	var last roster.ID
+	if len(order) > 0 {
+		last = order[len(order)-1].ID()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.r != r || e.n != len(order) {
-		e.r, e.n, e.cached = r, len(order), opsFrames(order)
+	if e.r != r || e.n != len(order) || e.last != last {
+		e.r, e.n, e.last, e.cached = r, len(order), last, opsFrames(order)
 	}
 	return e.cached
 }

@@ -172,6 +172,10 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		if err != nil {
 			return
 		}
+		if !n.startJoin(req.Member) {
+			return // a session for this key is under way: one at a time
+		}
+		defer n.endJoin(req.Member)
 		cfg := func(r *roster.Roster) join.AdminConfig {
 			return join.AdminConfig{Roster: r, Me: n.cfg.Me, Invite: issued.Invite, Secret: c.Secret,
 				Now: n.now, Answered: &issued.Answered, Encoded: &n.encoded}
@@ -259,6 +263,27 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 	returned = true
 	hmu.Unlock()
 	handlers.Wait()
+}
+
+// startJoin claims a join session for member, reporting false if one is
+// under way; endJoin releases it.
+func (n *Node) startJoin(member keys.PublicKey) bool {
+	n.amu.Lock()
+	defer n.amu.Unlock()
+	if n.joining[member] {
+		return false
+	}
+	if n.joining == nil {
+		n.joining = map[keys.PublicKey]bool{}
+	}
+	n.joining[member] = true
+	return true
+}
+
+func (n *Node) endJoin(member keys.PublicKey) {
+	n.amu.Lock()
+	defer n.amu.Unlock()
+	delete(n.joining, member)
 }
 
 // onCurrentSecret reports whether n runs on r's current group secret, and
