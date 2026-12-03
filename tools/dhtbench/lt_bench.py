@@ -161,6 +161,16 @@ def batch(label, targets):
             if time.monotonic() - began > 60:
                 emit({'t': 'lookup', 'label': label, 'ms': -1, 'found': False, 'target': t})
                 del pending[t]
+    if trace and raw:
+        # Replies to the last lookups' queries still count within the query
+        # timeout (the trace's late-reply round trips): capture that long
+        # past the batch.
+        until = time.monotonic() + GET_LIFE
+        while time.monotonic() < until:
+            s.wait_for_alert(200)
+            for a in s.pop_alerts():
+                if isinstance(a, lt.dht_pkt_alert):
+                    raw.append((a.message(), bytes(a.pkt_buf), a.timestamp().timestamp()))
     for m, buf, at in raw:
         r = traced_record(m, buf, at)
         if r is not None:

@@ -1106,12 +1106,23 @@ shared a median 2 to 3 bits with the target against libtorrent's 6. So
 while its lookups run, libtorrent's far capacity is large. That's
 consistent with far-bucket capacity giving it nearer seeds, not proof of
 it: other differences in the tables could too, and only a comparison
-varying capacity alone would show cause. The same run had libtorrent's
-queries at a median round trip of 44 ms to warren's 102, and sending 20 in
-the first 100 ms to warren's 10: another lead on the latency gap, from one
-run. *Larger far buckets* gave warren that capacity: it cut a hit's queries
-10 % and its latency within noise, and wasn't kept for its maintenance
-cost.
+varying capacity alone would show cause. That run had libtorrent's queries
+at a median round trip of 44 ms to warren's 102, which looked like faster
+contacts, but the trace counts only replies before the value, and
+libtorrent, with twice as many queries out (a lookup's most in flight a
+median 16 to 18 against warren's 9), ends a lookup on its fastest few.
+Counting every reply within the query timeout (the trace's "counting
+replies after the value" row, added for this, capturing a query timeout
+past each batch; one run's hits on airport wifi, its rehits lost to the
+network), the medians were 74 ms against warren's 88: libtorrent's
+answering contacts were about 16 % faster, small beside its 1.8 times
+faster lookups (272 against 480 ms), while its lookups kept a median 18
+queries in flight at most against warren's 10. That's consistent with its
+wider fan-out, more than faster contacts, giving it most of its lead; one
+run on one network doesn't establish the cause, but fan-out is `Alpha`
+(*Default `Alpha`*). *Larger far buckets* gave warren that capacity: it cut
+a hit's queries 10 % and its latency within noise, and wasn't kept for its
+maintenance cost.
 
 ## Phase 0: measure first (`natprobe/`, built)
 

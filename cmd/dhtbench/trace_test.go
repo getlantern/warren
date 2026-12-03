@@ -44,6 +44,9 @@ func TestTraceHits(t *testing.T) {
 		query("d", target, 4, 0.13),
 		reply("d", near, 4, 0.30, true), // the value
 		query("e", target, 5, 0.40),     // after the value: not counted
+		reply("c", far, 3, 0.95, false), // c answered after the value: rttAll only
+		query("f", target, 7, 0.20),
+		reply("f", far, 7, 1.16, false), // likewise, after the value
 		query("x", other, 6, 0.00),      // another get, never found
 		reply("x", far, 6, 0.10, false),
 	}
@@ -52,14 +55,17 @@ func TestTraceHits(t *testing.T) {
 		t.Fatalf("%d hits traced, want the one found", len(hs))
 	}
 	h := hs[0]
-	if h.queries != 4 || h.timeouts != 1 || h.inflight != 3 || h.start != 3 {
-		t.Fatalf("queries %d, unanswered %d, in flight %d, first 100 ms %d; want 4, 1, 3, 3", h.queries, h.timeouts, h.inflight, h.start)
+	if h.queries != 5 || h.timeouts != 2 || h.inflight != 3 || h.start != 3 {
+		t.Fatalf("queries %d, unanswered %d, in flight %d, first 100 ms %d; want 5, 2, 3, 3", h.queries, h.timeouts, h.inflight, h.start)
 	}
 	if h.toValue < 299 || h.toValue > 301 {
 		t.Fatalf("%.1f ms to the value, want 300", h.toValue)
 	}
 	if h.rtt < 109 || h.rtt > 111 { // 80, 110, 170: the median
 		t.Fatalf("median round trip %.1f ms, want 110", h.rtt)
+	}
+	if h.rttAll < 169 || h.rttAll > 171 { // 80, 110, 170, 900, 960: the median
+		t.Fatalf("median round trip with late replies %.1f ms, want 170", h.rttAll)
 	}
 	if h.prefix != 23 { // 4, 23, 23
 		t.Fatalf("first responders' prefix %.0f bits, want 23", h.prefix)
