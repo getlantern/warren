@@ -912,10 +912,10 @@ more at once: it opens 10 to 16 queries in the first 100 ms where warren
 opens its `Alpha` of 3 (raised since, see *Lookup parallelism* and *Default
 `Alpha`*), keeps about three times as many in flight, and pays for it in
 twice the queries and three times the unanswered ones. Round trips are
-close, and its first responders are nearer the target, consistent with
-sampling many more nodes at the start rather than a better table. warren's
-lookups rarely reach their in-flight cap (16): what holds them back is how
-few they start and how slowly they widen.
+close, and its first responders are nearer the target, for reasons not
+established: opening more queries didn't bring warren's nearer (*Bucket
+replacement*). warren's lookups rarely reach their in-flight cap (16): what
+holds them back is how few they start and how slowly they widen.
 
 **Lookup parallelism (built).** `Alpha` was raised to 5, from 3 (it's 8
 now, *Default `Alpha`*). Swept live with `-trace`, one run at a time with
