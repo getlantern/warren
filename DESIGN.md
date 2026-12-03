@@ -1080,9 +1080,10 @@ nearer. That gap is bucket size, not choice within a bucket: libtorrent's
 first buckets hold 128, 64, 32 and 16 nodes, so it knows more nodes near
 any target (*Larger far buckets*, tried and not kept for its maintenance
 cost). With no gain to show, the replacement rule wasn't kept; the cache
-fixes found on the way were (a cached node admitted leaves no stale copy;
-eviction never promotes the node it evicts nor a second entry for a live
-ID, and keeps candidates only inadmissible for now).
+fixes found on the way were (a cached node admitted, or answering from
+another address, leaves no stale copy; eviction never promotes the node it
+evicts, one at the address that just failed, nor a second entry for a live
+ID).
 
 ## Phase 0: measure first (`natprobe/`, built)
 
@@ -1473,10 +1474,10 @@ have (*Refresh depth*), and then made libtorrent's, one query a tick, which
 with lookups filling far buckets that aren't full cut its idle traffic by
 half to three quarters, to 2,000 to 2,700 datagrams an hour (*Single
 refresh*). libtorrent's eviction rule was tried and not kept (*Eviction*).
-libtorrent's bucket replacement, low-RTT preference among it, was tried and
-not kept (*Bucket replacement*): the remaining gap is the size of
-libtorrent's far buckets. Independent of A, so it fills the time while step
-A3's reviews run.
+libtorrent's bucket replacement, including its low-RTT preference, was
+tried and not kept (*Bucket replacement*): the remaining gap is the size of
+libtorrent's far buckets, whose maintenance cost was judged too high
+(*Larger far buckets*), so B has no step planned.
 
 **C. iOS** (row 6): wire warren into radiance and lantern-box (memory
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to

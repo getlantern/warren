@@ -172,6 +172,8 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time) {
 		e.lastResp, e.fails = now, 0
 		return
 	}
+	// It answers from addr: a cached copy at another address is stale.
+	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id && c.addr != addr })
 	if !t.admissible(id, addr, b, nil) {
 		return
 	}
@@ -214,13 +216,15 @@ func (t *table) failed(addr netip.AddrPort, threshold int) (promoted *entry) {
 	b := t.bucketFor(e.id)
 	b.nodes = slices.DeleteFunc(b.nodes, func(x *entry) bool { return x == e })
 	t.unindex(e)
-	// Never the node just evicted, nor a second entry for a live ID: those
-	// copies are stale and go. One inadmissible for now (an IP or prefix
-	// limit) stays for later.
-	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == e.id || t.get(c.id) != nil })
 	for i := len(b.cache) - 1; i >= 0; i-- {
-		if c := b.cache[i]; t.admissible(c.id, c.addr, b, nil) {
-			b.cache = slices.Delete(b.cache, i, i+1)
+		c := b.cache[i]
+		b.cache = slices.Delete(b.cache, i, i+1)
+		// Never the node just evicted, nor one at the address that just
+		// failed, nor a second entry for a live ID.
+		if c.id == e.id || t.key(c.addr) == t.key(e.addr) || t.get(c.id) != nil {
+			continue
+		}
+		if t.admissible(c.id, c.addr, b, nil) {
 			c.fails = 0
 			b.nodes = append(b.nodes, c)
 			t.index(c)
