@@ -929,8 +929,10 @@ func TestInviteCallerTransportLimits(t *testing.T) {
 		defer stream.Close()
 		opened++
 	}
-	if opened > maxStreams {
-		t.Fatalf("an unverified invite caller held %d streams open at once, past the limit of %d", opened, maxStreams)
+	// The limit is maxStreams less the one hysteria2 holds for itself; fewer
+	// means the connection failed and the limit went untested.
+	if opened < maxStreams-1 || opened > maxStreams {
+		t.Fatalf("an unverified invite caller held %d streams open at once, want %d or %d (the limit)", opened, maxStreams-1, maxStreams)
 	}
 }
 
