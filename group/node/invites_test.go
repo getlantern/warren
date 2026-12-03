@@ -944,3 +944,150 @@ func TestServeOptions(t *testing.T) {
 		t.Fatalf("serveOptions: MaxStreams %d, SingleConn %v; want %d, true", o.MaxStreams, o.SingleConn, maxStreams)
 	}
 }
+
+// A removal kills the invites issued before it, and the issuer stops
+// listening for them at once, rather than at their expiry plus RetryGrace:
+// a removed member holding an old link can't locate the issuer through it.
+// An invite issued after the removal is listened for as usual.
+func TestRemovalStopsInviteListener(t *testing.T) {
+	seed := network(t, 6)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	n, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := n.Invite(ctx, 1, 24*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := keys.PeriodOf(time.Now())
+	key := func(iv *join.Issued, q uint64) keys.PublicKey { k, _ := iv.Invite.Listener(q); return k }
+	if !n.listensUnder(key(before, p)) {
+		t.Fatal("not listening for a fresh invite")
+	}
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		_, err := (&roster.Writer{R: r, Me: x.owner}).Remove(x.m1.Public(), 0, [32]byte{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n.listensUnder(key(before, p)) || n.listensUnder(key(before, p+1)) || n.isInviteKey(key(before, p)) {
+		t.Fatal("still listening for an invite a removal killed")
+	}
+	after, err := n.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !n.listensUnder(key(after, p)) {
+		t.Fatal("not listening for an invite issued after the removal")
+	}
+}
+
+// A removal that reaches the node without a secret it can move to yet (one
+// written concurrently with its own admission, say) still drops the
+// invites it killed when the session or Do ends, not at the next rekey.
+func TestKilledInviteDroppedWithoutRekey(t *testing.T) {
+	seed := network(t, 6)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	n, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := n.Invite(ctx, 1, 24*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	if _, err := (&roster.Writer{R: n.cfg.Roster, Me: x.owner}).Remove(x.m1.Public(), 0, [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	n.refresh()
+	n.rekeyed.Store(false) // as if the removal's secret hadn't reached this node
+	n.afterGroup()
+	if n.listensUnder(k) {
+		t.Fatal("a killed invite was still listened for after the session ended")
+	}
+}
+
+// An invite whose record no longer counts (a concurrent demotion of its
+// issuer drops it from the fold) admits no one, and isn't listened for.
+func TestUncountedInviteDropped(t *testing.T) {
+	seed := network(t, 6)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	n, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := n.Invite(ctx, 1, 24*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	// Swap in a roster without the invite's record: as the fold reads once
+	// a demotion drops its issuer's operation.
+	n.cfg.Roster = copyRoster(t, x.r)
+	n.refresh()
+	n.afterGroup()
+	if n.listensUnder(k) {
+		t.Fatal("an invite whose record no longer counts was still listened for")
+	}
+}
+
+// A killed invite is refused at once, even while its listener lingers
+// because removing it failed: no caller is authorized or served under it.
+func TestKilledInviteRefusedBeforeCleanup(t *testing.T) {
+	seed := network(t, 6)
+	x := newGroup(t)
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	n, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := n.Invite(ctx, 1, 24*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	if !h.authorize(k, me(98).Public()) {
+		t.Fatal("a live invite's listener refused a caller")
+	}
+	n.lmu.Lock()
+	for _, iv := range n.invites {
+		iv.killed = true // as refresh marks it; the listener stays, as when its removal fails
+	}
+	n.lmu.Unlock()
+	if !n.listensUnder(k) {
+		t.Fatal("the test's premise: the listener should still be registered")
+	}
+	if h.authorize(k, me(99).Public()) || n.isInviteKey(k) {
+		t.Fatal("a killed invite still admitted a caller while its listener lingered")
+	}
+	// Nor a caller the group admits as a member (a sync key, say): the
+	// listener is no rendezvous key.
+	var member keys.PublicKey
+	for m := range *n.admit.Load() {
+		member = m
+		break
+	}
+	if member == (keys.PublicKey{}) {
+		t.Fatal("the test's premise: the group should admit some caller")
+	}
+	if h.authorize(k, member) {
+		t.Fatal("a killed invite's lingering listener admitted a member's caller key")
+	}
+}

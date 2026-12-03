@@ -208,9 +208,13 @@ func (h *Host) groupFor(key keys.PublicKey) *Node {
 	return nil
 }
 
+// authorize admits a caller by what it called: a live invite key admits
+// anyone (the join session checks them), a rendezvous key the members the
+// group admits, and anything else no one, so a killed invite's listener
+// left behind by a failed removal admits not even a member.
 func (h *Host) authorize(listener, caller [32]byte) bool {
 	n := h.groupFor(listener)
-	return n != nil && (n.isInviteKey(listener) || n.admits(caller))
+	return n != nil && (n.isInviteKey(listener) || (n.isRendezvousKey(listener) && n.admits(caller)))
 }
 
 func (h *Host) accept(ctx context.Context) {
@@ -343,8 +347,10 @@ type Node struct {
 	// starts one. nil until the first refresh. mu held.
 	seenKeys map[roster.ID]time.Time
 	// rekeyed is set when refresh moves to a new secret, so whoever ends
-	// the session or Do rotates the listeners onto it.
-	rekeyed atomic.Bool
+	// the session or Do rotates the listeners onto it; inviteKilled when it
+	// finds an invite this node serves killed by a removal, so they drop it.
+	rekeyed      atomic.Bool
+	inviteKilled atomic.Bool
 
 	// paused is set while the roster calls for a corrective rekey
 	// (roster.NeedsRekey): the current keys have reached a key that isn't
@@ -679,8 +685,12 @@ func (n *Node) dropListeners(ctx context.Context, g keys.Secret) bool {
 func (n *Node) listensUnder(key keys.PublicKey) bool {
 	n.lmu.Lock()
 	defer n.lmu.Unlock()
-	if is, _ := n.inviteFor(key); is != nil {
-		return true
+	for _, iv := range n.invites { // killed or not: what's still registered
+		for _, s := range iv.listening {
+			if s.Public() == key {
+				return true
+			}
+		}
 	}
 	s, _ := n.signerFor(key)
 	return s != nil
@@ -688,6 +698,15 @@ func (n *Node) listensUnder(key keys.PublicKey) bool {
 
 // signerFor is the rendezvous listener whose key is key, and its group
 // secret, or nil; lmu held.
+// isRendezvousKey reports whether key is one of the group's rendezvous
+// keys it listens under.
+func (n *Node) isRendezvousKey(key keys.PublicKey) bool {
+	n.lmu.Lock()
+	defer n.lmu.Unlock()
+	s, _ := n.signerFor(key)
+	return s != nil
+}
+
 func (n *Node) signerFor(key keys.PublicKey) (keys.Signer, keys.Secret) {
 	for k, s := range n.listening {
 		if s.Public() == key {
@@ -785,6 +804,19 @@ func (n *Node) refresh() {
 	n.admit.Store(&admit)
 	n.byRendezvous.Store(&byRendezvous)
 	n.dropContent(roles) // after roles is stored: see addContent
+	if err == nil {
+		n.lmu.Lock()
+		for k, iv := range n.invites {
+			// Dead after a removal, or no longer counting at all (a
+			// concurrent demotion of its issuer dropped its record): it can
+			// admit no one, so it's no longer listened for either.
+			if s := f.Invites[k]; (s == nil || s.Dead) && !iv.killed {
+				iv.killed = true
+				n.inviteKilled.Store(true)
+			}
+		}
+		n.lmu.Unlock()
+	}
 }
 
 // memberBy is the member whose rendezvous key r is, if it's admitted.
@@ -1202,9 +1234,10 @@ func (n *Node) Do(ctx context.Context, fn func(*roster.Roster, *memberlog.Set) e
 
 // afterGroup, once a session or Do has ended (deferred before end, so it
 // runs after it), moves the listeners onto a group secret refresh just
-// moved to.
+// moved to, and stops listening for an invite a removal just killed.
 func (n *Node) afterGroup() {
-	if n.rekeyed.Swap(false) && n.ready.Load() && !n.left.Load() { // Join rotates on its own
+	rekeyed, killed := n.rekeyed.Swap(false), n.inviteKilled.Swap(false)
+	if (rekeyed || killed) && n.ready.Load() && !n.left.Load() { // Join rotates on its own
 		ctx, cancel := context.WithTimeout(context.Background(), n.cfg.CallTimeout)
 		defer cancel()
 		_ = n.rotate(ctx) // the next Tick retries what fails

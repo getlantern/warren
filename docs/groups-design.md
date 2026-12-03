@@ -535,9 +535,11 @@ carries neither `G` nor any member key.
   invite's uses, so a single-use invite is spent by the first of either;
   since both are roster operations, every admin counts the uses alike. All
   invites are refused after expiry, and invites issued before a removal
-  are refused after it (*Removal*), but for a retry by a key the invite
-  already admitted (below): every member folds the same total
-  order, so they agree which invites a removal came after.
+  are refused after it (*Removal*): every member folds the same total
+  order, so they agree which invites a removal came after. The issuer
+  stops listening for such an invite as soon as it folds the removal, so
+  a removed member holding the link can't locate it through the
+  listener; a joiner stranded mid-join needs a fresh invite.
 - The fold counts uses and doesn't drop: two admins approving one invite at
   once both admit their joiner, and the invite reads as overspent. Dropping
   the second `add` would undo an admission its joiner was already told of.
@@ -567,8 +569,8 @@ alone leaves no trace in the roster (the rejoiner may still need it: away
 past the grace window, it may lack the rekeys sealed to it), so the admin
 remembers such rejoiners while it serves the invite. The admin keeps the
 invite key, and keeps listening, until an hour past the invite's expiry
-(`join.RetryGrace`), even once it is spent; a retry is answered while it
-listens. Nothing else changes: no `add`, no
+(`join.RetryGrace`), even once it is spent, unless a removal kills the
+invite first; a retry is answered while it listens. Nothing else changes: no `add`, no
 removal, no rekey, and its log carries on. A removed member can't do this:
 its key is off the roster. A stolen device can, as it could use any member
 key; the admin sees which member is rejoining, and the answer to a stolen
