@@ -1059,3 +1059,48 @@ func TestRetryDeadline(t *testing.T) {
 		t.Fatalf("a stalled answer past the deadline: %v after %v", err, time.Since(start))
 	}
 }
+
+// TestPrepareThenSend: Prepare commits the add without touching the
+// connection, and Send sends the roster as it was then, though it has
+// changed since.
+func TestPrepareThenSend(t *testing.T) {
+	x := group(t, 1)
+	id := me(9)
+	cfg := AdminConfig{Roster: x.r, Me: x.admin, Invite: x.issued.Invite, Secret: secret, Now: clock}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rep, err := Prepare(ctx, cfg, Request{Member: id.Public(), Name: "new"})
+	if err != nil || rep == nil || rep.Op == nil || rep.Op.Target != id.Public() {
+		t.Fatalf("prepare: %v %v", rep, err)
+	}
+	if f, _ := x.r.Fold(); f.Roles[id.Public()] != roster.Member {
+		t.Fatal("Prepare didn't commit the add")
+	}
+	later := me(11)
+	if _, err := (&roster.Writer{R: x.r, Me: x.owner}).Add(later.Public(), "later", roster.Member, keys.PublicKey{}); err != nil {
+		t.Fatal(err)
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	go func() { _ = rep.Send(ctx, b) }()
+	ops, err := readAnswer(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := check(JoinConfig{Invite: x.issued.Invite, Me: id}, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := r.Fold(); f.Roles[later.Public()] != roster.None {
+		t.Fatal("Send sent the roster as it is now, not as Prepare decided it")
+	}
+	// A refusal is prepared too, and from the deadline on there's nothing
+	// to send.
+	if rep, err := Prepare(ctx, cfg, Request{Member: me(12).Public()}); rep == nil || !errors.Is(err, ErrInviteUnusable) {
+		t.Fatalf("a refusal: %v %v", rep, err)
+	}
+	cfg.Now = func() time.Time { return x.issued.Invite.Deadline() }
+	if rep, err := Prepare(ctx, cfg, Request{Member: id.Public()}); rep != nil || !errors.Is(err, ErrInviteUnusable) {
+		t.Fatalf("at the deadline: %v %v", rep, err)
+	}
+}

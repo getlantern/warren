@@ -128,9 +128,9 @@ func (n *Node) isInviteKey(key keys.PublicKey) bool {
 // serveJoin runs one join session on c, a call to an invite listener. The
 // request's proofs are checked first, within a call's time and without the
 // roster, so a caller that can't prove the invite secret never takes the
-// group; the answer is then decided with the roster to itself (Do), and
-// the stream, a refusal's too, is held until the joiner hangs up, so the
-// answer isn't lost with the teardown. The session ends at the invite's
+// group; the answer is then decided with the roster to itself (Do) and
+// sent once it's free, and the stream, a refusal's too, is held until the
+// joiner hangs up, so the answer isn't lost with the teardown. The session ends at the invite's
 // retry deadline, if that comes before SessionTimeout.
 func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Issued, signer keys.Signer) {
 	timeout := min(n.cfg.SessionTimeout, issued.Invite.Deadline().Sub(n.now()))
@@ -205,9 +205,17 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 			}
 			approved = true
 		}
-		_ = n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		// The answer is decided and committed with the roster to itself,
+		// and sent after: a joiner slow to read it holds its own session,
+		// not the group.
+		var (
+			rep    *join.Reply
+			behind bool
+		)
+		if n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
 			if !n.onCurrentSecret(r) {
-				return join.Refuse(ctx, stream, join.ErrAdminBehind)
+				behind = true
+				return nil
 			}
 			// Fail closed: the answer asks for approval whenever it isn't
 			// a retry, and gets yes only if the app gave it above. A check
@@ -215,9 +223,17 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 			// promoted between them, say) is refused, not admitted unasked.
 			c := cfg(r)
 			c.Approve = func(context.Context, join.Request) bool { return approved }
-			_, err := join.Answer(ctx, stream, c, req)
-			return err
-		})
+			rep, _ = join.Prepare(ctx, c, req)
+			return nil
+		}) != nil {
+			return
+		}
+		switch {
+		case behind:
+			_ = join.Refuse(ctx, stream, join.ErrAdminBehind)
+		case rep != nil:
+			_ = rep.Send(ctx, stream)
+		}
 	})
 	if err != nil {
 		return

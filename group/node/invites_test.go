@@ -4,6 +4,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -1157,4 +1158,79 @@ func TestJoinSessionEndsAtDeadline(t *testing.T) {
 	if d := time.Since(start); d > 15*time.Second {
 		t.Fatalf("the join session ended %v after its call, past the deadline", d)
 	}
+}
+
+// stallReads passes writes through and blocks reads until done closes: a
+// joiner that sends its request and never reads the answer.
+type stallReads struct {
+	net.Conn
+	done <-chan struct{}
+}
+
+func (s stallReads) Read([]byte) (int, error) {
+	<-s.done
+	return 0, io.EOF
+}
+
+// TestSlowJoinerDoesntHoldGroup: a joiner that stops reading an answer too
+// large for the stream's flow-control window stalls its own session, not
+// the group: the add is committed and Do runs meanwhile.
+func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	c := copyRoster(t, x.r)
+	w := &roster.Writer{R: c, Me: x.owner}
+	for i := range 2500 { // about 1.4 MB of operations, past the 1 MiB window
+		if _, err := w.Add(keys.IdentityFromSeed([32]byte{0xee, byte(i), byte(i >> 8)}).Public(), "filler", roster.Member, keys.PublicKey{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+		CallTimeout: 5 * time.Second, SessionTimeout: 60 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := o.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jh := host(t, seed)
+	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(me(56)), listener)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cl, err := hy2.Dial(ctx, conn, conn.Remote, conn.PeerKey, hy2.FromSecret(conn.Secret, hy2.ObfsUTP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	stream, err := cl.DialConn(ctx, joinStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	stalled := make(chan struct{})
+	defer close(stalled)
+	joiner := me(57)
+	go func() {
+		_, _ = join.Join(ctx, stallReads{stream, stalled}, join.JoinConfig{Invite: issued.Invite, Me: joiner, Name: "slow", Secret: conn.Secret})
+	}()
+	eventually(t, "the group stayed held while a joiner didn't read its answer", func() bool {
+		dctx, dcancel := context.WithTimeout(ctx, time.Second)
+		defer dcancel()
+		added := false
+		err := o.Do(dctx, func(r *roster.Roster, _ *memberlog.Set) error {
+			f, _ := r.Fold()
+			added = f.Roles[joiner.Public()] != roster.None
+			return nil
+		})
+		return err == nil && added
+	})
 }

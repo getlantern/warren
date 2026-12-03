@@ -1269,8 +1269,8 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          locate the issuer through it); the host admits any
          caller on an invite key and runs a join session instead of a
          member session: `join.Verify` (the request's proofs, within
-         `CallTimeout`, without the roster), then `join.Answer` under `Do`
-         with `Config.Approve`;
+         `CallTimeout`, without the roster), then `join.Prepare` under `Do`
+         with `Config.Approve`, the reply sent once the group is free;
          `Host.JoinByInvite` and `Host.Rejoin` call the blinded key (this,
          the next, then the previous period's), run `join.Join`, and join
          the group with the roster and `G` they get; `Node.Leave` drops a

@@ -187,33 +187,85 @@ func Verify(ctx context.Context, conn io.ReadWriteCloser, iv Invite, secret []by
 }
 
 // Answer decides a request Verify passed and answers it on conn, as Serve
-// describes. It closes conn if ctx ends, or at the invite's Deadline; from
-// the Deadline on, it closes conn without answering (ErrInviteUnusable).
+// describes: Prepare, then Send. It closes conn if ctx ends, or at the
+// invite's Deadline; from the Deadline on, it closes conn without
+// answering (ErrInviteUnusable).
 func Answer(ctx context.Context, conn io.ReadWriteCloser, cfg AdminConfig, req Request) (*roster.Op, error) {
+	rep, err := Prepare(ctx, cfg, req)
+	if rep == nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if serr := rep.Send(ctx, conn); err == nil {
+		err = serr
+	}
+	return rep.Op, err
+}
+
+// Reply is an answer Prepare decided, ready to send: the operation it
+// committed, if any, and the answer encoded, so sending it needs neither
+// the roster nor whatever holds it.
+type Reply struct {
+	// Op is the operation committed, if any, for the caller to share with
+	// members.
+	Op       *roster.Op
+	code     int64
+	frames   [][]byte
+	count    int
+	deadline time.Time
+	now      func() time.Time
+}
+
+// Prepare decides a request Verify passed, as Answer does, committing its
+// operation if it is approved, and returns the answer to Send, a
+// refusal's too, with the decision's error. It doesn't touch the
+// connection, so a caller holding the roster exclusively prepares under
+// it and sends after releasing it: a joiner slow to read then holds only
+// its own session. From the invite's Deadline on, it returns no Reply
+// (ErrInviteUnusable): close the connection without answering.
+func Prepare(ctx context.Context, cfg AdminConfig, req Request) (*Reply, error) {
 	now := time.Now
 	if cfg.Now != nil {
 		now = cfg.Now
 	}
-	d := cfg.Invite.Deadline().Sub(now())
+	deadline := cfg.Invite.Deadline()
+	d := deadline.Sub(now())
 	if d <= 0 {
 		// Nothing is admitted from the deadline on, and nothing is sent:
 		// even a refusal could block on a joiner that doesn't read.
-		_ = conn.Close()
 		return nil, ErrInviteUnusable
 	}
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	defer watch(ctx, conn)()
+	rep := &Reply{deadline: deadline, now: now}
 	op, err := decide(ctx, cfg, now, req)
 	if err != nil {
-		_ = writeAnswer(conn, codeOf(err), nil)
-		return nil, err
+		rep.code = codeOf(err)
+		return rep, err
 	}
+	rep.Op = op
 	f, err := cfg.Roster.Fold()
 	if err != nil {
-		return op, err
+		rep.code = codeOf(err)
+		return rep, err
 	}
-	return op, writeAnswer(conn, 0, f.Order)
+	rep.frames, rep.count = opsFrames(f.Order), len(f.Order)
+	return rep, nil
+}
+
+// Send writes the reply on conn. It closes conn if ctx ends, or at the
+// invite's Deadline; from the Deadline on, it closes conn without writing
+// (ErrInviteUnusable).
+func (r *Reply) Send(ctx context.Context, conn io.ReadWriteCloser) error {
+	d := r.deadline.Sub(r.now())
+	if d <= 0 {
+		_ = conn.Close()
+		return ErrInviteUnusable
+	}
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	defer watch(ctx, conn)()
+	return writeFrames(conn, r.code, r.frames, r.count)
 }
 
 // NeedsApproval reports whether Answer would put req to Approve: it passes
@@ -575,15 +627,21 @@ func decodeRequest(b []byte) (Request, []byte, []byte, error) {
 // writeAnswer sends a refusal code, or, with code 0, ops in frames of up to
 // opsChunk bytes and an end frame counting them.
 func writeAnswer(w io.Writer, code int64, ops []*roster.Op) error {
+	return writeFrames(w, code, opsFrames(ops), len(ops))
+}
+
+// writeFrames sends a refusal code, or, with code 0, the frame bodies
+// opsFrames made of count operations and an end frame counting them.
+func writeFrames(w io.Writer, code int64, frames [][]byte, count int) error {
 	if err := writeFrame(w, frameAnswer, bencode.AppendInt(nil, code)); err != nil || code != 0 {
 		return err
 	}
-	for _, b := range opsFrames(ops) {
+	for _, b := range frames {
 		if err := writeFrame(w, frameOps, b); err != nil {
 			return err
 		}
 	}
-	return writeFrame(w, frameEnd, bencode.AppendInt(nil, int64(len(ops))))
+	return writeFrame(w, frameEnd, bencode.AppendInt(nil, int64(count)))
 }
 
 // opsFrames is the bodies of the frames an answer carries ops in, up to
