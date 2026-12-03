@@ -343,8 +343,10 @@ type Node struct {
 	// starts one. nil until the first refresh. mu held.
 	seenKeys map[roster.ID]time.Time
 	// rekeyed is set when refresh moves to a new secret, so whoever ends
-	// the session or Do rotates the listeners onto it.
-	rekeyed atomic.Bool
+	// the session or Do rotates the listeners onto it; inviteKilled when it
+	// finds an invite this node serves killed by a removal, so they drop it.
+	rekeyed      atomic.Bool
+	inviteKilled atomic.Bool
 
 	// paused is set while the roster calls for a corrective rekey
 	// (roster.NeedsRekey): the current keys have reached a key that isn't
@@ -785,6 +787,16 @@ func (n *Node) refresh() {
 	n.admit.Store(&admit)
 	n.byRendezvous.Store(&byRendezvous)
 	n.dropContent(roles) // after roles is stored: see addContent
+	if err == nil {
+		n.lmu.Lock()
+		for k, iv := range n.invites {
+			if s := f.Invites[k]; s != nil && s.Dead && !iv.killed {
+				iv.killed = true
+				n.inviteKilled.Store(true)
+			}
+		}
+		n.lmu.Unlock()
+	}
 }
 
 // memberBy is the member whose rendezvous key r is, if it's admitted.
@@ -1202,9 +1214,10 @@ func (n *Node) Do(ctx context.Context, fn func(*roster.Roster, *memberlog.Set) e
 
 // afterGroup, once a session or Do has ended (deferred before end, so it
 // runs after it), moves the listeners onto a group secret refresh just
-// moved to.
+// moved to, and stops listening for an invite a removal just killed.
 func (n *Node) afterGroup() {
-	if n.rekeyed.Swap(false) && n.ready.Load() && !n.left.Load() { // Join rotates on its own
+	rekeyed, killed := n.rekeyed.Swap(false), n.inviteKilled.Swap(false)
+	if (rekeyed || killed) && n.ready.Load() && !n.left.Load() { // Join rotates on its own
 		ctx, cancel := context.WithTimeout(context.Background(), n.cfg.CallTimeout)
 		defer cancel()
 		_ = n.rotate(ctx) // the next Tick retries what fails

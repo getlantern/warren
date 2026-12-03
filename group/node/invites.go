@@ -26,6 +26,10 @@ const joinStream = "warren-join:1"
 type invite struct {
 	issued    *join.Issued
 	listening map[uint64]keys.Signer
+	// killed is set once the roster records a removal after the invite: it
+	// is no longer listened for, so a removed member holding its link can't
+	// locate the issuer through it (lmu held).
+	killed bool
 }
 
 // Invite issues an invite admitting up to uses joiners and rejoiners for
@@ -56,12 +60,13 @@ func (n *Node) Invite(ctx context.Context, uses uint32, ttl time.Duration, hints
 
 // rotateInvites listens under each invite's key blinded for this and the
 // next period, keeping the previous period's for a call across the
-// boundary, and drops an invite join.RetryGrace past its expiry. lmu held.
+// boundary, and drops an invite join.RetryGrace past its expiry, or at once
+// once a removal killed it. lmu held.
 func (n *Node) rotateInvites(ctx context.Context, p uint64) []error {
 	var errs []error
 	now := n.now()
 	for k, iv := range n.invites {
-		over := now.After(time.Unix(iv.issued.Invite.Expires, 0).Add(join.RetryGrace))
+		over := iv.killed || now.After(time.Unix(iv.issued.Invite.Expires, 0).Add(join.RetryGrace))
 		for q, s := range iv.listening {
 			if over || q+1 < p || q > p+1 {
 				if n.h.ep.RemoveListener(ctx, s.Public()) == nil { // else the next Tick retries

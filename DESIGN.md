@@ -1222,7 +1222,9 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          the joiner checks admit it with the current `G`;
       3. `group/node` (built): `Node.Invite` issues an invite and listens
          under its key blinded per period, rotating with the clock and
-         dropping it `join.RetryGrace` past expiry; the host admits any
+         dropping it `join.RetryGrace` past expiry, or at once when a
+         removal kills it (so a removed member holding the link can't
+         locate the issuer through it); the host admits any
          caller on an invite key and runs a join session instead of a
          member session: `join.Verify` (the request's proofs, within
          `CallTimeout`, without the roster), then `join.Answer` under `Do`
