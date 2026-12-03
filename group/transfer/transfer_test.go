@@ -2814,9 +2814,11 @@ func TestUnlistedBitfieldOfAnotherDescription(t *testing.T) {
 // TestFetchSharesPeerQueue: a fetch's requests to a peer that's
 // delivering have the time of other blobs' requests outstanding there,
 // which its one queue serves first; a peer's deliveries to another blob
-// show it isn't stalled, even once its session has gone (a fetch removes a
-// peer after the hub drops its session); and one delivering nothing gets
-// no extra time from requests it holds elsewhere.
+// show it isn't stalled, and the time of the last one is kept per peer, so
+// a fetch removing the peer after its session is gone still sees it (Hub.drop
+// removes it from fetches first; this checks the record outlives the
+// session); and one delivering nothing gets no extra time from requests it
+// holds elsewhere.
 func TestFetchSharesPeerQueue(t *testing.T) {
 	const piece = content.MaxPieceSize
 	now := time.Unix(1000, 0)
