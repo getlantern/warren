@@ -1036,6 +1036,12 @@ func TestRetryDeadline(t *testing.T) {
 		if _, err := Answer(context.Background(), b, cfg, Request{Member: id.Public()}); !errors.Is(err, ErrInviteUnusable) {
 			t.Fatalf("an answer at %v past the deadline: %v", t0.Sub(deadline), err)
 		}
+		// And the joiner isn't left waiting for it: the connection is
+		// closed.
+		_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := a.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("the joiner's read at %v past the deadline: %v, want EOF", t0.Sub(deadline), err)
+		}
 		a.Close()
 	}
 
