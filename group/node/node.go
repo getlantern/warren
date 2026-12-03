@@ -208,9 +208,13 @@ func (h *Host) groupFor(key keys.PublicKey) *Node {
 	return nil
 }
 
+// authorize admits a caller by what it called: a live invite key admits
+// anyone (the join session checks them), a rendezvous key the members the
+// group admits, and anything else no one, so a killed invite's listener
+// left behind by a failed removal admits not even a member.
 func (h *Host) authorize(listener, caller [32]byte) bool {
 	n := h.groupFor(listener)
-	return n != nil && (n.isInviteKey(listener) || n.admits(caller))
+	return n != nil && (n.isInviteKey(listener) || (n.isRendezvousKey(listener) && n.admits(caller)))
 }
 
 func (h *Host) accept(ctx context.Context) {
@@ -694,6 +698,15 @@ func (n *Node) listensUnder(key keys.PublicKey) bool {
 
 // signerFor is the rendezvous listener whose key is key, and its group
 // secret, or nil; lmu held.
+// isRendezvousKey reports whether key is one of the group's rendezvous
+// keys it listens under.
+func (n *Node) isRendezvousKey(key keys.PublicKey) bool {
+	n.lmu.Lock()
+	defer n.lmu.Unlock()
+	s, _ := n.signerFor(key)
+	return s != nil
+}
+
 func (n *Node) signerFor(key keys.PublicKey) (keys.Signer, keys.Secret) {
 	for k, s := range n.listening {
 		if s.Public() == key {

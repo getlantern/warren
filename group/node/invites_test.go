@@ -1077,4 +1077,17 @@ func TestKilledInviteRefusedBeforeCleanup(t *testing.T) {
 	if h.authorize(k, me(99).Public()) || n.isInviteKey(k) {
 		t.Fatal("a killed invite still admitted a caller while its listener lingered")
 	}
+	// Nor a caller the group admits as a member (a sync key, say): the
+	// listener is no rendezvous key.
+	var member keys.PublicKey
+	for m := range *n.admit.Load() {
+		member = m
+		break
+	}
+	if member == (keys.PublicKey{}) {
+		t.Fatal("the test's premise: the group should admit some caller")
+	}
+	if h.authorize(k, member) {
+		t.Fatal("a killed invite's lingering listener admitted a member's caller key")
+	}
 }
