@@ -1,6 +1,7 @@
 package join
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -145,6 +147,12 @@ type AdminConfig struct {
 	// prepared from the same roster share one copy while their joiners read
 	// them: one admin's sessions share one Encoded.
 	Encoded *Encoded
+	// Persist, if set, saves Answered once a rejoiner is added to it,
+	// before the answer is made: so a restart can't lose an approval the
+	// rejoiner may have received. If it fails, the rejoiner is taken out of
+	// Answered again and refused (it may ask again). It runs while the
+	// caller holds the roster.
+	Persist func() error
 	// Now is the clock the invite's expiry is checked against; nil means
 	// time.Now.
 	Now func() time.Time
@@ -398,8 +406,14 @@ func decide(ctx context.Context, cfg AdminConfig, now func() time.Time, req Requ
 		}
 		return op, err
 	})
-	if err == nil && op == nil {
+	if err == nil && op == nil && cfg.Answered != nil && !cfg.Answered.has(req.Member) {
 		cfg.Answered.add(req.Member)
+		if cfg.Persist != nil {
+			if perr := cfg.Persist(); perr != nil {
+				cfg.Answered.remove(req.Member)
+				return nil, perr
+			}
+		}
 	}
 	return op, err
 }
@@ -423,6 +437,31 @@ func (a *Answered) add(k keys.PublicKey) {
 		a.keys = map[keys.PublicKey]bool{}
 	}
 	a.keys[k] = true
+}
+
+func (a *Answered) remove(k keys.PublicKey) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.keys, k)
+}
+
+// list is the rejoiners remembered, sorted.
+func (a *Answered) list() []keys.PublicKey {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]keys.PublicKey, 0, len(a.keys))
+	for k := range a.keys {
+		out = append(out, k)
+	}
+	slices.SortFunc(out, func(x, y keys.PublicKey) int { return bytes.Compare(x[:], y[:]) })
+	return out
+}
+
+// replace makes a hold what b holds.
+func (a *Answered) replace(b *Answered) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.keys = b.keys
 }
 
 func (a *Answered) has(k keys.PublicKey) bool {

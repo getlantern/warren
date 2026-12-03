@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1210,7 +1211,7 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 		return ok
 	})
 	jh := host(t, seed)
-	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(me(56)), listener)
+	conn, err := connectFound(ctx, jh, me(56), listener)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1300,7 +1301,7 @@ func TestKeyClaimHeldWithStream(t *testing.T) {
 		return ok
 	})
 	jh := host(t, seed)
-	conn, err := jh.ep.Connect(ctx, keys.CryptoSigner(me(62)), listener)
+	conn, err := connectFound(ctx, jh, me(62), listener)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1322,5 +1323,296 @@ func TestKeyClaimHeldWithStream(t *testing.T) {
 	// The stream stays open: the admin holds it for the joiner to hang up.
 	if _, err := host(t, seed).JoinByInvite(ctx, issued.Invite, joiner, "j", joinCfg); err == nil {
 		t.Fatal("a second session for a key whose stream is still held was answered")
+	}
+}
+
+// memInvites is an InviteStore in memory, holding each invite encoded;
+// failSave and failDelete make the next calls fail.
+type memInvites struct {
+	mu                   sync.Mutex
+	m                    map[keys.PublicKey][]byte
+	failSave, failDelete int
+}
+
+var errStore = errors.New("store unavailable")
+
+func (s *memInvites) Save(is *join.Issued) error {
+	s.mu.Lock()
+	if s.failSave > 0 {
+		s.failSave--
+		s.mu.Unlock()
+		return errStore
+	}
+	s.mu.Unlock()
+	b, err := is.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[is.Invite.Key] = b
+	return nil
+}
+
+func (s *memInvites) Delete(k keys.PublicKey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failDelete > 0 {
+		s.failDelete--
+		return errStore
+	}
+	delete(s.m, k)
+	return nil
+}
+
+// load decodes what s holds for k, or fails the test.
+func (s *memInvites) load(t *testing.T, k keys.PublicKey) *join.Issued {
+	t.Helper()
+	s.mu.Lock()
+	b, ok := s.m[k]
+	s.mu.Unlock()
+	var is join.Issued
+	if !ok || is.UnmarshalBinary(b) != nil {
+		t.Fatal("the invite isn't saved")
+	}
+	return &is
+}
+
+// TestReceiptSurvivesRestart: an invite saved through Config.Invites is
+// served again after a restart (Config.Issued), and the receipt of a rejoin
+// answered with the roster alone, saved before the answer went out, lets
+// that rejoiner's retry through once the invite has expired; restored from
+// before the receipt, the retry is refused. The invite is deleted from the
+// store once past its deadline.
+func TestReceiptSurvivesRestart(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	var clock atomic.Int64 // mid-period, as in TestJoinRefusals
+	clock.Store(time.Now().Truncate(keys.Period).Add(keys.Period / 2).UnixNano())
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	store := &memInvites{m: map[keys.PublicKey][]byte{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cfg := Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+		Now:         func() time.Time { return time.Unix(0, clock.Load()) },
+		CallTimeout: 3 * time.Second, SessionTimeout: 15 * time.Second, Invites: store}
+	o, err := h.Join(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := o.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := store.load(t, issued.Invite.Key)
+	// m1 holds every key: answered with the roster alone, spending nothing.
+	if _, err := host(t, seed).Rejoin(ctx, issued.Invite, x.m1, joinCfg); err != nil {
+		t.Fatalf("rejoin: %v", err)
+	}
+	after := store.load(t, issued.Invite.Key)
+	clock.Add(int64(time.Hour + time.Minute)) // expired, within the retry grace
+
+	restart := func(is *join.Issued) *Node {
+		t.Helper()
+		if err := o.Leave(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c := cfg
+		c.Issued = []*join.Issued{is}
+		if o, err = h.Join(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	restart(before)
+	if _, err := host(t, seed).Rejoin(ctx, issued.Invite, x.m1, joinCfg); !errors.Is(err, join.ErrInviteUnusable) {
+		t.Fatalf("a retry restored without its receipt: %v, want ErrInviteUnusable", err)
+	}
+	restart(after)
+	if _, err := host(t, seed).Rejoin(ctx, issued.Invite, x.m1, joinCfg); err != nil {
+		t.Fatalf("a retry restored with its receipt: %v", err)
+	}
+
+	clock.Add(int64(time.Hour)) // past the deadline
+	if err := o.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	_, held := store.m[issued.Invite.Key]
+	store.mu.Unlock()
+	if held {
+		t.Fatal("an invite past its deadline is still saved")
+	}
+}
+
+func (s *memInvites) holds(k keys.PublicKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[k]
+	return ok
+}
+
+// TestInviteStoreFailures: an invite that can't be saved isn't handed out
+// or listened for; one whose deletion fails past its deadline is kept, and
+// deleted at a later Tick.
+func TestInviteStoreFailures(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	var clock atomic.Int64
+	clock.Store(time.Now().Truncate(keys.Period).Add(keys.Period / 2).UnixNano())
+	c := copyRoster(t, x.r)
+	store := &memInvites{m: map[keys.PublicKey][]byte{}, failSave: 1}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+		Now: func() time.Time { return time.Unix(0, clock.Load()) }, Invites: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issued, err := o.Invite(ctx, 1, time.Hour, nil); issued != nil || !errors.Is(err, errStore) {
+		t.Fatalf("an invite that couldn't be saved: %v, %v", issued, err)
+	}
+	o.lmu.Lock()
+	held := len(o.invites)
+	o.lmu.Unlock()
+	if held != 0 {
+		t.Fatal("an invite that couldn't be saved is listened for")
+	}
+	issued, err := o.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Add(int64(2*time.Hour + time.Minute)) // past the deadline
+	store.mu.Lock()
+	store.failDelete = 1
+	store.mu.Unlock()
+	_ = o.Tick(ctx)
+	o.lmu.Lock()
+	_, tracked := o.invites[issued.Invite.Key]
+	o.lmu.Unlock()
+	if !tracked || !store.holds(issued.Invite.Key) {
+		t.Fatal("an invite whose deletion failed was let go")
+	}
+	_ = o.Tick(ctx)
+	o.lmu.Lock()
+	_, tracked = o.invites[issued.Invite.Key]
+	o.lmu.Unlock()
+	if tracked || store.holds(issued.Invite.Key) {
+		t.Fatal("a failed deletion wasn't retried at Tick")
+	}
+	// A receipt for an invite dropped since isn't saved again.
+	if err := o.saveInvite(issued); !errors.Is(err, errInviteDropped) || store.holds(issued.Invite.Key) {
+		t.Fatalf("a dropped invite's receipt: %v", err)
+	}
+}
+
+// TestRestoreOverfull: restoring more invites than the listener table
+// holds doesn't fail the join; those that fit are listened for.
+func TestRestoreOverfull(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	c := copyRoster(t, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	var issued []*join.Issued
+	for range dht.MaxListeners/2 + 2 { // two listeners each, past the table
+		is, _, err := join.Issue(&roster.Writer{R: c, Me: x.owner}, 1, time.Hour, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued = append(issued, is)
+	}
+	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c), Issued: issued})
+	if err != nil {
+		t.Fatalf("a join restoring more invites than fit: %v", err)
+	}
+	// Every one is held, those whose listeners didn't fit for Tick to
+	// retry.
+	o.lmu.Lock()
+	defer o.lmu.Unlock()
+	listened := 0
+	for _, iv := range o.invites {
+		if len(iv.listening) > 0 {
+			listened++
+		}
+	}
+	if listened == 0 || len(o.invites) != len(issued) {
+		t.Fatalf("restored %d invites, %d listened for, of %d", len(o.invites), listened, len(issued))
+	}
+}
+
+// TestRestoreCancelled: restoring takes the invites back even when the
+// join's context has ended, so Tick can listen for them.
+func TestRestoreCancelled(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	c := copyRoster(t, x.r)
+	is, _, err := join.Issue(&roster.Writer{R: c, Me: x.owner}, 1, time.Hour, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.cfg.Issued = []*join.Issued{is}
+	ended, end := context.WithCancel(ctx)
+	end()
+	o.restoreInvites(ended)
+	o.lmu.Lock()
+	_, held := o.invites[is.Invite.Key]
+	o.lmu.Unlock()
+	if !held {
+		t.Fatal("an invite restored under an ended context wasn't taken back")
+	}
+}
+
+// connectFound connects to listener, trying again while a lookup misses
+// its record (one stored at a few nodes can be missed under load). A miss
+// reaches no one, so it costs none of the listener's inbound budget.
+func connectFound(ctx context.Context, h *Host, caller *keys.Identity, listener keys.PublicKey) (*endpoint.Conn, error) {
+	for i := 0; ; i++ {
+		c, err := h.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
+		if !errors.Is(err, dht.ErrNoRecord) || i == 4 {
+			return c, err
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, err
+		}
+	}
+}
+
+// TestInviteDead: a restored invite is dead when the fold fails (with no
+// result to read), its record is missing, or a removal killed it.
+func TestInviteDead(t *testing.T) {
+	x := newGroup(t)
+	c := copyRoster(t, x.r)
+	is, _, err := join.Issue(&roster.Writer{R: c, Me: x.owner}, 1, time.Hour, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := c.Fold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inviteDead(f, nil, is.Invite.Key) {
+		t.Fatal("a counted invite is dead")
+	}
+	if !inviteDead(nil, roster.ErrNoFixpoint, is.Invite.Key) {
+		t.Fatal("an invite restored on a failed fold isn't dead")
+	}
+	if !inviteDead(f, nil, me(64).Public()) {
+		t.Fatal("an invite the roster doesn't record isn't dead")
+	}
+	if _, err := (&roster.Writer{R: c, Me: x.owner}).Remove(x.m1.Public(), 0, [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err = c.Fold(); err != nil || !inviteDead(f, nil, is.Invite.Key) {
+		t.Fatalf("an invite issued before a removal isn't dead: %v", err)
 	}
 }

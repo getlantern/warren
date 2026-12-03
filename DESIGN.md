@@ -1209,7 +1209,10 @@ line, B runs alongside it, C waits on device time, D is maintenance.
    the Ed25519 blinding and expanded-key signer in `group/keys`. The
    independent review is done (no defect in the cryptography; two invite
    findings fixed in #52 and #53); `docs/a3-review-brief.md` briefs the
-   human reviewers, with three open questions.
+   human reviewers and records the three design questions it raised as
+   decided (the retry grace a deadline, receipts kept across a restart,
+   answers sent after releasing the group). The human review itself is
+   still to do.
 4. **Warren changes**, each its own small PR, signer first since every
    later step signs with blinded keys:
    1. a signer interface through `endpoint.Listen`, `Connect`,
@@ -1266,7 +1269,8 @@ line, B runs alongside it, C waits on device time, D is maintenance.
          under its key blinded per period, rotating with the clock and
          dropping it `join.RetryGrace` past expiry, or at once when a
          removal kills it (so a removed member holding the link can't
-         locate the issuer through it); the host admits any
+         locate the issuer through it); `Config.Invites` keeps issued
+         invites and their receipts across a restart (`Config.Issued`); the host admits any
          caller on an invite key and runs a join session instead of a
          member session: `join.Verify` (the request's proofs, within
          `CallTimeout`, without the roster), then `join.Prepare` under `Do`

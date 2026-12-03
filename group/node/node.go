@@ -268,6 +268,17 @@ type Config struct {
 	// SessionTimeout), should return when that ends, and nothing is
 	// committed once it has. A retry after a lost answer isn't put to it.
 	Approve func(context.Context, join.Request) bool
+	// Invites, if set, keeps the invites this node issues, so they are
+	// served again after a restart (pass them back as Issued): each is
+	// saved when issued, and again before a rejoin it answers with the
+	// roster alone is sent (that approval leaves no trace in the roster),
+	// and deleted once the node drops it (past its join.Invite.Deadline,
+	// or killed by a removal).
+	Invites InviteStore
+	// Issued is invites this node issued before a restart, as Invites
+	// saved them, to serve again: ones killed or past their deadline are
+	// dropped (and deleted from Invites) at once.
+	Issued []*join.Issued
 	// Store holds blobs' pieces: those this member publishes (PublishBlob),
 	// and those it fetches and serves to other members over content
 	// streams. Without one, PublishBlob refuses (ErrNoStore) and content
@@ -495,8 +506,17 @@ func (n *Node) follow(g keys.Secret, cands []supersededSecret, now time.Time) bo
 	return !maps.Equal(before, after)
 }
 
+// InviteStore keeps the invites a node issued (Config.Invites). Save
+// replaces what it holds for the invite (join.Issued.MarshalBinary encodes
+// it); Delete forgets it. The node calls them holding its locks: they must
+// not call back into it.
+type InviteStore interface {
+	Save(*join.Issued) error
+	Delete(invite keys.PublicKey) error
+}
+
 // Join listens for cfg's group on the host under this and the next
-// period's rendezvous keys.
+// period's rendezvous keys, and for cfg.Issued's invites.
 func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	cfg = withDefaults(cfg)
 	n := &Node{h: h, cfg: cfg, listening: map[listenKey]keys.Signer{}, invites: map[keys.PublicKey]*invite{},
@@ -525,6 +545,7 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 		n.leave()
 		return nil, err
 	}
+	n.restoreInvites(ctx)
 	n.ready.Store(true)
 	if n.hub != nil {
 		go n.mirror() // does nothing unless this member is a mirror
@@ -558,6 +579,44 @@ func (n *Node) leave() {
 		}
 		delete(n.invites, k)
 	}
+}
+
+// restoreInvites takes cfg.Issued's invites back once the group runs:
+// killed if the roster no longer counts them, and listened for at best, as
+// an issued invite is (a listener that fails, in a full table say, is
+// retried at Tick), so restoring them can't fail the join. The rotation
+// drops a killed one, and one past its deadline.
+func (n *Node) restoreInvites(ctx context.Context) {
+	if len(n.cfg.Issued) == 0 {
+		return
+	}
+	// Not cancelled with ctx: an invite not taken back now never is.
+	_ = n.Do(context.WithoutCancel(ctx), func(r *roster.Roster, _ *memberlog.Set) error {
+		f, err := r.Fold()
+		n.lmu.Lock()
+		for _, is := range n.cfg.Issued {
+			killed := inviteDead(f, err, is.Invite.Key)
+			iv := &invite{issued: is, listening: map[uint64]keys.Signer{}, killed: killed}
+			if iv.killed {
+				n.inviteKilled.Store(true)
+			}
+			n.invites[is.Invite.Key] = iv
+		}
+		n.lmu.Unlock()
+		_ = n.rotate(ctx) // the next Tick retries what fails
+		return nil
+	})
+}
+
+// inviteDead reports whether a fold (f, or its error) leaves invite unable
+// to admit anyone: dead after a removal, not counted, or the roster
+// unreadable (failing closed).
+func inviteDead(f *roster.Result, err error, invite keys.PublicKey) bool {
+	if err != nil {
+		return true
+	}
+	s := f.Invites[invite]
+	return s == nil || s.Dead
 }
 
 func (n *Node) now() time.Time {

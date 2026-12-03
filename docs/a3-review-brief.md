@@ -90,6 +90,13 @@ approval, so after the invite expires or is spent its retry is refused.
 What should persist, and should receipts be saved before an answer is
 acknowledged?
 
+**Decided: persist receipts.** `join.Issued` encodes itself, key and
+receipts included (`MarshalBinary`). `AdminConfig.Persist` saves a
+receipt before its answer is made, and refuses the rejoiner if saving
+fails. A node with `Config.Invites` saves each invite it issues and each
+receipt, deletes an invite once it's dropped, and serves the invites
+passed back as `Config.Issued` after a restart.
+
 ### Q3: should sending the answer hold the group?
 
 `join.Answer` writes its response inside `Node.Do`

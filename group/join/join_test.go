@@ -1176,3 +1176,75 @@ func TestReplyNone(t *testing.T) {
 		t.Fatalf("read %v, want EOF with nothing written", err)
 	}
 }
+
+// TestIssuedEncoding: an issued invite, its key and its receipts survive
+// MarshalBinary and UnmarshalBinary; a key that isn't the invite's, or
+// garbage, is refused.
+func TestIssuedEncoding(t *testing.T) {
+	x := group(t, 1)
+	x.issued.Answered.add(x.member.Public())
+	b, err := x.issued.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Issued
+	if err := got.UnmarshalBinary(b); err != nil {
+		t.Fatal(err)
+	}
+	if got.Invite.Link() != x.issued.Invite.Link() || got.Key.Seed() != x.issued.Key.Seed() ||
+		!got.Answered.has(x.member.Public()) || len(got.Answered.list()) != 1 {
+		t.Fatal("the decoded invite differs")
+	}
+	other := &Issued{Invite: x.issued.Invite, Key: me(77)}
+	bad, _ := other.MarshalBinary()
+	for _, b := range [][]byte{bad, b[:len(b)-1], []byte("de")} {
+		if err := new(Issued).UnmarshalBinary(b); !errors.Is(err, ErrBadIssued) {
+			t.Fatalf("decoded %q: %v", b, err)
+		}
+	}
+}
+
+// TestPersistReceipt: a rejoin answered with the roster alone is saved
+// through Persist before its answer is made; if saving fails, the rejoiner
+// is refused and not remembered, so its retry past expiry is refused too.
+func TestPersistReceipt(t *testing.T) {
+	x := group(t, 1)
+	var saved int
+	ok := func(a *AdminConfig, _ *JoinConfig) {
+		a.Answered = &x.issued.Answered
+		a.Persist = func() error {
+			if !x.issued.Answered.has(x.member.Public()) {
+				t.Error("Persist ran before the receipt was recorded")
+			}
+			saved++
+			return nil
+		}
+	}
+	if _, _, _, jerr, serr := x.run(t, x.member, true, ok); jerr != nil || serr != nil || saved != 1 {
+		t.Fatalf("rejoin: %v / %v, saved %d times", jerr, serr, saved)
+	}
+	// A retry is answered from the receipt, saving nothing more.
+	if _, _, _, jerr, serr := x.run(t, x.member, true, ok); jerr != nil || serr != nil || saved != 1 {
+		t.Fatalf("retry: %v / %v, saved %d times", jerr, serr, saved)
+	}
+
+	y := group(t, 1)
+	failed := errors.New("disk full")
+	fail := func(a *AdminConfig, _ *JoinConfig) {
+		a.Answered = &y.issued.Answered
+		a.Persist = func() error { return failed }
+	}
+	if r, _, _, jerr, serr := y.run(t, y.member, true, fail); r != nil || jerr == nil || !errors.Is(serr, failed) {
+		t.Fatalf("a rejoin whose receipt couldn't be saved: %v / %v", jerr, serr)
+	}
+	if y.issued.Answered.has(y.member.Public()) {
+		t.Fatal("a receipt that couldn't be saved is remembered")
+	}
+	late := func(a *AdminConfig, _ *JoinConfig) {
+		a.Answered = &y.issued.Answered
+		a.Now = func() time.Time { return now.Add(90 * time.Minute) }
+	}
+	if _, _, _, jerr, _ := y.run(t, y.member, true, late); !errors.Is(jerr, ErrInviteUnusable) {
+		t.Fatalf("a retry after an unsaved receipt: %v", jerr)
+	}
+}

@@ -567,7 +567,9 @@ invite, spending nothing) of any keys it has since come to lack, so a spent
 or expired invite can't strand it. A rejoin answered with the roster
 alone leaves no trace in the roster (the rejoiner may still need it: away
 past the grace window, it may lack the rekeys sealed to it), so the admin
-remembers such rejoiners while it serves the invite. The admin keeps the
+remembers such rejoiners while it serves the invite, and saves that
+receipt before sending the answer: an admin that restarts restores its
+invites, receipts included, and keeps serving them. The admin keeps the
 invite key, and keeps listening, until an hour past the invite's expiry
 (`join.RetryGrace`), even once it is spent, unless a removal kills the
 invite first. That hour is a deadline: admission refuses a retry past it,
