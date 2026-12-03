@@ -1112,12 +1112,17 @@ contacts, but the trace counts only replies before the value, and
 libtorrent, with twice as many queries out (a lookup's most in flight a
 median 16 to 18 against warren's 9), ends a lookup on its fastest few.
 Counting every reply within the query timeout (the trace's "counting
-replies after the value" row, added for this; one run on airport wifi), the
-medians were 76 and 75 ms against warren's 81 and 85 for hits and rehits:
-libtorrent's contacts are about as fast. Its lead is in how many queries a
-lookup keeps out, which is `Alpha` (*Default `Alpha`*). *Larger far
-buckets* gave warren that capacity: it cut a hit's queries 10 % and its
-latency within noise, and wasn't kept for its maintenance cost.
+replies after the value" row, added for this, capturing a query timeout
+past each batch; one run's hits on airport wifi, its rehits lost to the
+network), the medians were 74 ms against warren's 88: libtorrent's
+answering contacts were about 16 % faster, small beside its 1.8 times
+faster lookups (272 against 480 ms), while its lookups kept a median 18
+queries in flight at most against warren's 10. That's consistent with its
+wider fan-out, more than faster contacts, giving it most of its lead; one
+run on one network doesn't establish the cause, but fan-out is `Alpha`
+(*Default `Alpha`*). *Larger far buckets* gave warren that capacity: it cut
+a hit's queries 10 % and its latency within noise, and wasn't kept for its
+maintenance cost.
 
 ## Phase 0: measure first (`natprobe/`, built)
 

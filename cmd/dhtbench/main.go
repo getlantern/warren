@@ -176,6 +176,16 @@ func main() {
 			w.n.SetTap(tr.tap)
 		}
 		ph.w = w.gets(ph.targets, *concurrency)
+		if tr != nil && strings.HasSuffix(ph.name, "hit") {
+			// Replies to the last lookups' queries still count within the
+			// query timeout (the trace's late-reply round trips): capture
+			// that long past the batch.
+			life := dht.DefaultQueryTimeout
+			if tune.QueryTimeout > 0 {
+				life = tune.QueryTimeout // as the trace's wLife
+			}
+			time.Sleep(life)
+		}
 		w.n.SetTap(nil)
 		ph.busy = busyRetries.Load()
 		ph.table = w.size()
