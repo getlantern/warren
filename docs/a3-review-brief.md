@@ -26,8 +26,9 @@ and matched the pinned test vectors.
   usual assumptions, not a proof). With `G`, every period's mapping is
   computable; a leaked blinded scalar plus its factor gives back the
   identity scalar.
-- Signing (`group/keys/identity.go:181`): the nonce prefix hashes the
-  identity's secret prefix with the factor, so nonces are secret and differ
+- Signing (`group/keys/identity.go:181`, with the blinded nonce prefix
+  derived at `:237`): the nonce prefix hashes the identity's secret prefix
+  with the factor, so nonces are secret and differ
   across periods and groups; signatures verify as pure Ed25519 (RFC 8032).
   Unlike Tor's published A.2 formula, the prefix includes the factor, which
   is safer here; keep it.
@@ -52,10 +53,12 @@ answers) and found each handled, except the two below.
   8 streams).
 - **F2, a killed invite stayed a locator** (#53): a removal marked earlier
   invites dead, but the issuer kept listening until expiry plus an hour,
-  so a removed member holding its old link could find the issuer. A
-  removal now stops those listeners at once, and the host authorizes a
-  caller by the kind of key it called. A joiner stranded mid-join by a
-  removal needs a fresh invite (the trade-off chosen).
+  so a removed member holding its old link could find the issuer. Once a
+  node folds the removal, those invites refuse new callers at once, and the
+  host authorizes a caller by the kind of key it called; their listeners
+  are removed promptly, and a removal that fails is retried at the next
+  `Tick`. A joiner stranded mid-join by a removal needs a fresh invite (the
+  trade-off chosen).
 
 ## Open questions
 
