@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1322,5 +1323,110 @@ func TestKeyClaimHeldWithStream(t *testing.T) {
 	// The stream stays open: the admin holds it for the joiner to hang up.
 	if _, err := host(t, seed).JoinByInvite(ctx, issued.Invite, joiner, "j", joinCfg); err == nil {
 		t.Fatal("a second session for a key whose stream is still held was answered")
+	}
+}
+
+// memInvites is an InviteStore in memory, holding each invite encoded.
+type memInvites struct {
+	mu sync.Mutex
+	m  map[keys.PublicKey][]byte
+}
+
+func (s *memInvites) Save(is *join.Issued) error {
+	b, err := is.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[is.Invite.Key] = b
+	return nil
+}
+
+func (s *memInvites) Delete(k keys.PublicKey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.m, k)
+	return nil
+}
+
+// load decodes what s holds for k, or fails the test.
+func (s *memInvites) load(t *testing.T, k keys.PublicKey) *join.Issued {
+	t.Helper()
+	s.mu.Lock()
+	b, ok := s.m[k]
+	s.mu.Unlock()
+	var is join.Issued
+	if !ok || is.UnmarshalBinary(b) != nil {
+		t.Fatal("the invite isn't saved")
+	}
+	return &is
+}
+
+// TestReceiptSurvivesRestart: an invite saved through Config.Invites is
+// served again after a restart (Config.Issued), and the receipt of a rejoin
+// answered with the roster alone, saved before the answer went out, lets
+// that rejoiner's retry through once the invite has expired; restored from
+// before the receipt, the retry is refused. The invite is deleted from the
+// store once past its deadline.
+func TestReceiptSurvivesRestart(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	var clock atomic.Int64 // mid-period, as in TestJoinRefusals
+	clock.Store(time.Now().Truncate(keys.Period).Add(keys.Period / 2).UnixNano())
+	h := host(t, seed)
+	c := copyRoster(t, x.r)
+	store := &memInvites{m: map[keys.PublicKey][]byte{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cfg := Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+		Now:         func() time.Time { return time.Unix(0, clock.Load()) },
+		CallTimeout: 3 * time.Second, SessionTimeout: 15 * time.Second, Invites: store}
+	o, err := h.Join(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := o.Invite(ctx, 1, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := store.load(t, issued.Invite.Key)
+	// m1 holds every key: answered with the roster alone, spending nothing.
+	if _, err := host(t, seed).Rejoin(ctx, issued.Invite, x.m1, joinCfg); err != nil {
+		t.Fatalf("rejoin: %v", err)
+	}
+	after := store.load(t, issued.Invite.Key)
+	clock.Add(int64(time.Hour + time.Minute)) // expired, within the retry grace
+
+	restart := func(is *join.Issued) *Node {
+		t.Helper()
+		if err := o.Leave(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c := cfg
+		c.Issued = []*join.Issued{is}
+		if o, err = h.Join(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	restart(before)
+	if _, err := host(t, seed).Rejoin(ctx, issued.Invite, x.m1, joinCfg); !errors.Is(err, join.ErrInviteUnusable) {
+		t.Fatalf("a retry restored without its receipt: %v, want ErrInviteUnusable", err)
+	}
+	restart(after)
+	if _, err := host(t, seed).Rejoin(ctx, issued.Invite, x.m1, joinCfg); err != nil {
+		t.Fatalf("a retry restored with its receipt: %v", err)
+	}
+
+	clock.Add(int64(time.Hour)) // past the deadline
+	if err := o.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	_, held := store.m[issued.Invite.Key]
+	store.mu.Unlock()
+	if held {
+		t.Fatal("an invite past its deadline is still saved")
 	}
 }

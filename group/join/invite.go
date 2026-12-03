@@ -138,9 +138,74 @@ type Issued struct {
 	Invite Invite
 	Key    *keys.Identity
 	// Answered is the rejoiners this invite answered with the roster alone;
-	// pass it as AdminConfig.Answered.
+	// pass it as AdminConfig.Answered. It is lost on a restart unless the
+	// Issued is kept (MarshalBinary), saved through AdminConfig.Persist
+	// before each such answer goes out.
 	Answered Answered
 }
+
+// MarshalBinary encodes the issued invite, its private key and the
+// rejoiners it answered with the roster alone, for the admin to keep across
+// a restart. It holds the invite key's private half: keep it as secret as
+// a member key.
+func (is *Issued) MarshalBinary() ([]byte, error) {
+	str := func(b []byte) bencode.Value { return bencode.Value{Kind: bencode.String, Str: b} }
+	answered := bencode.Value{Kind: bencode.List}
+	for _, k := range is.Answered.list() {
+		answered.List = append(answered.List, str(k[:]))
+	}
+	seed := is.Key.Seed()
+	return bencode.Append(nil, bencode.Value{Kind: bencode.Dict, Dict: []bencode.Pair{
+		{Key: []byte("a"), Value: answered},
+		{Key: []byte("k"), Value: str(seed[:])},
+		{Key: []byte("l"), Value: str([]byte(is.Invite.Link()))},
+	}}), nil
+}
+
+// UnmarshalBinary decodes what MarshalBinary made, refusing an encoding
+// whose key isn't the invite's.
+func (is *Issued) UnmarshalBinary(b []byte) error {
+	v, err := bencode.DecodeLimit(b, maxAnsweredKeys+8)
+	if err != nil || v.Kind != bencode.Dict || len(v.Dict) != 3 {
+		return ErrBadIssued
+	}
+	a, okA := v.Get("a")
+	k, okK := v.Get("k")
+	l, okL := v.Get("l")
+	if !okA || !okK || !okL || a.Kind != bencode.List || len(a.List) > maxAnsweredKeys ||
+		k.Kind != bencode.String || len(k.Str) != 32 || l.Kind != bencode.String {
+		return ErrBadIssued
+	}
+	iv, err := ParseLink(string(l.Str))
+	if err != nil {
+		return ErrBadIssued
+	}
+	key := keys.IdentityFromSeed([32]byte(k.Str))
+	if key.Public() != iv.Key {
+		return ErrBadIssued
+	}
+	var answered Answered
+	for _, x := range a.List {
+		var m keys.PublicKey
+		if x.Kind != bencode.String || len(x.Str) != len(m) {
+			return ErrBadIssued
+		}
+		copy(m[:], x.Str)
+		if m.Valid() != nil {
+			return ErrBadIssued
+		}
+		answered.add(m)
+	}
+	is.Invite, is.Key = iv, key
+	is.Answered.replace(&answered)
+	return nil
+}
+
+// ErrBadIssued means an encoding that isn't an issued invite's.
+var ErrBadIssued = errors.New("join: bad issued invite")
+
+// maxAnsweredKeys bounds the rejoiners an encoded issued invite holds.
+const maxAnsweredKeys = 1 << 16
 
 // Listener is the signer the admin listens under in period p (see
 // Invite.Listener).

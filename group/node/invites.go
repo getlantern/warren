@@ -42,13 +42,21 @@ type invite struct {
 // a deliver), it refuses them (join.ErrAdminBehind). If
 // a listener fails (a full listener table, say), the invite is still
 // returned, with the error: it is recorded and held, and Tick retries the
-// listener.
+// listener. If Config.Invites can't save it, no invite is returned.
 func (n *Node) Invite(ctx context.Context, uses uint32, ttl time.Duration, hints []netip.AddrPort) (*join.Issued, error) {
 	var issued *join.Issued
 	err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
 		var err error
 		if issued, _, err = join.Issue(&roster.Writer{R: r, Me: n.cfg.Me, Now: n.now}, uses, ttl, hints, nil); err != nil {
 			return err
+		}
+		if n.cfg.Invites != nil {
+			if err := n.cfg.Invites.Save(issued); err != nil {
+				// Not handed out: no one holds its link, and its record
+				// lapses at its expiry.
+				issued = nil
+				return err
+			}
 		}
 		// Registered and listened for within the Do, so a Leave (also a
 		// Do) comes wholly before or after it.
@@ -77,7 +85,7 @@ func (n *Node) rotateInvites(ctx context.Context, p uint64) []error {
 			}
 		}
 		if over {
-			if len(iv.listening) == 0 {
+			if len(iv.listening) == 0 && (n.cfg.Invites == nil || n.cfg.Invites.Delete(k) == nil) { // else the next Tick retries
 				delete(n.invites, k)
 			}
 			continue
@@ -184,8 +192,12 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		}
 		member = &req.Member
 		cfg := func(r *roster.Roster) join.AdminConfig {
-			return join.AdminConfig{Roster: r, Me: n.cfg.Me, Invite: issued.Invite, Secret: c.Secret,
+			ac := join.AdminConfig{Roster: r, Me: n.cfg.Me, Invite: issued.Invite, Secret: c.Secret,
 				Now: n.now, Answered: &issued.Answered, Encoded: &n.encoded}
+			if n.cfg.Invites != nil {
+				ac.Persist = func() error { return n.cfg.Invites.Save(issued) }
+			}
+			return ac
 		}
 		// Approve is the app's, and may take a while: it runs with the
 		// group free, between a brief check of whether it's needed and the

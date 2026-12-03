@@ -268,6 +268,17 @@ type Config struct {
 	// SessionTimeout), should return when that ends, and nothing is
 	// committed once it has. A retry after a lost answer isn't put to it.
 	Approve func(context.Context, join.Request) bool
+	// Invites, if set, keeps the invites this node issues, so they are
+	// served again after a restart (pass them back as Issued): each is
+	// saved when issued, and again before a rejoin it answers with the
+	// roster alone is sent (that approval leaves no trace in the roster),
+	// and deleted once the node drops it (past its join.Invite.Deadline,
+	// or killed by a removal).
+	Invites InviteStore
+	// Issued is invites this node issued before a restart, as Invites
+	// saved them, to serve again: ones killed or past their deadline are
+	// dropped (and deleted from Invites) at once.
+	Issued []*join.Issued
 	// Store holds blobs' pieces: those this member publishes (PublishBlob),
 	// and those it fetches and serves to other members over content
 	// streams. Without one, PublishBlob refuses (ErrNoStore) and content
@@ -495,13 +506,27 @@ func (n *Node) follow(g keys.Secret, cands []supersededSecret, now time.Time) bo
 	return !maps.Equal(before, after)
 }
 
+// InviteStore keeps the invites a node issued (Config.Invites). Save
+// replaces what it holds for the invite (join.Issued.MarshalBinary encodes
+// it); Delete forgets it. The node calls them holding its locks: they must
+// not call back into it.
+type InviteStore interface {
+	Save(*join.Issued) error
+	Delete(invite keys.PublicKey) error
+}
+
 // Join listens for cfg's group on the host under this and the next
-// period's rendezvous keys.
+// period's rendezvous keys, and for cfg.Issued's invites.
 func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	cfg = withDefaults(cfg)
 	n := &Node{h: h, cfg: cfg, listening: map[listenKey]keys.Signer{}, invites: map[keys.PublicKey]*invite{},
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
+	for _, is := range cfg.Issued {
+		// refresh, below, kills one the roster no longer counts; the first
+		// rotation drops it, and one past its deadline.
+		n.invites[is.Invite.Key] = &invite{issued: is, listening: map[uint64]keys.Signer{}}
+	}
 	n.life, n.endLife = context.WithCancel(h.ctx)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})
