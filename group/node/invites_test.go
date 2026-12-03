@@ -288,6 +288,14 @@ func TestStalledInviteCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	listener, _ := issued.Invite.Listener(keys.PeriodOf(time.Now()))
+	// Invite returns once the listener is added, not once its record is
+	// stored: a single Connect (unlike JoinByInvite, which tries three
+	// periods' keys) must wait for it.
+	eventually(t, "the invite's listener was never published", func() bool {
+		var ok bool
+		owner.h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
+		return ok
+	})
 	caller, _ := keys.NewIdentity(crand.Reader)
 	c, err := m1.h.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
 	if err != nil {
