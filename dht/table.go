@@ -176,6 +176,10 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time) {
 		return
 	}
 	e := &entry{id: id, addr: addr, lastResp: now}
+	// Its cached copies, at any address, are superseded however it gets in;
+	// only after the admission check, or any queried address claiming the ID
+	// could wipe a real node's cached copy.
+	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
 	if len(b.nodes) < t.k {
 		b.nodes = append(b.nodes, e)
 		t.index(e)
@@ -193,7 +197,6 @@ func (t *table) heard(id krpc.NodeID, addr netip.AddrPort, now time.Time) {
 		t.index(e)
 		return
 	}
-	b.cache = slices.DeleteFunc(b.cache, func(c *entry) bool { return c.id == id })
 	if len(b.cache) >= t.k {
 		b.cache = b.cache[1:]
 	}
@@ -216,6 +219,11 @@ func (t *table) failed(addr netip.AddrPort, threshold int) (promoted *entry) {
 	for i := len(b.cache) - 1; i >= 0; i-- {
 		c := b.cache[i]
 		b.cache = slices.Delete(b.cache, i, i+1)
+		// Never the node just evicted, nor one at the address that just
+		// failed, nor a second entry for a live ID.
+		if c.id == e.id || t.key(c.addr) == t.key(e.addr) || t.get(c.id) != nil {
+			continue
+		}
 		if t.admissible(c.id, c.addr, b, nil) {
 			c.fails = 0
 			b.nodes = append(b.nodes, c)

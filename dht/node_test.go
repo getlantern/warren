@@ -1000,3 +1000,73 @@ func TestSendUnmapsAddress(t *testing.T) {
 		t.Fatal("the reply from the plain address didn't match the query")
 	}
 }
+
+// A cached node admitted any way leaves no stale copy behind, and eviction
+// never promotes the node it evicts nor a second entry for a live ID.
+func TestCacheCopiesAndPromotion(t *testing.T) {
+	r := rng(301)
+	tb := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	x := tb.randomIDInBucket(0, r)
+	tb.buckets[0].cache = []*entry{{id: x, addr: addr(9)}}
+	tb.heard(x, addr(9), t0) // room: admitted directly
+	if len(tb.buckets[0].cache) != 0 {
+		t.Fatal("a cached node admitted to a bucket with room left its copy cached")
+	}
+	y := tb.randomIDInBucket(0, r)
+	tb.heard(y, addr(10), t0)
+	tb.buckets[0].cache = []*entry{{id: x, addr: addr(11)}, {id: y, addr: addr(10)}}
+	if p := tb.failed(addr(10), 1); p != nil {
+		t.Fatalf("eviction promoted %v: the evicted node or a live ID's copy", p.addr)
+	}
+	if tb.get(y) != nil || len(tb.buckets[0].nodes) != 1 || tb.get(x) == nil || tb.get(x).addr != addr(9) {
+		t.Fatal("eviction didn't leave just x, at its own address")
+	}
+	if len(tb.buckets[0].cache) != 0 {
+		t.Fatal("stale copies (the evicted node's, a live ID's) stayed cached")
+	}
+
+	// Admitted in place of a failing node, a cached node leaves no copy.
+	full := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	for i := range 8 {
+		full.heard(full.randomIDInBucket(0, r), addr(100+i), t0)
+	}
+	full.failed(addr(100), 5)
+	z := full.randomIDInBucket(0, r)
+	full.buckets[0].cache = []*entry{{id: z, addr: addr(120)}}
+	full.heard(z, addr(120), t0)
+	if full.get(z) == nil || len(full.buckets[0].cache) != 0 {
+		t.Fatal("a cached node admitted in place of a failing one left its copy cached")
+	}
+}
+
+// A cached copy at an address its node no longer answers from goes once
+// the node is admissible at the new one; a reply that fails admission (here
+// an ID the table won't accept from it, as BEP 42 would refuse) doesn't wipe
+// a real node's cached copy. And eviction never promotes an entry at the
+// address that just failed.
+func TestStaleCacheAddresses(t *testing.T) {
+	r := rng(381)
+	var refused netip.Addr
+	tb := newTable(outsiderID(r), 8, true, func(_ krpc.NodeID, ip netip.Addr) bool { return ip != refused })
+	x := tb.randomIDInBucket(0, r)
+	tb.buckets[0].cache = []*entry{{id: x, addr: addr(1)}}
+	refused = addr(2).Addr()
+	tb.heard(x, addr(2), t0) // a queried address claiming x, refused
+	if len(tb.buckets[0].cache) != 1 || tb.buckets[0].cache[0].addr != addr(1) {
+		t.Fatal("a reply that failed admission wiped a real node's cached copy")
+	}
+	tb.heard(x, addr(3), t0) // x, admissible at a new address
+	for _, c := range tb.buckets[0].cache {
+		if c.id == x && c.addr == addr(1) {
+			t.Fatal("a cached copy at an address its node left stayed cached")
+		}
+	}
+	// A cached entry at the address of a node that then fails isn't promoted.
+	u := newTable(outsiderID(r), 8, true, func(krpc.NodeID, netip.Addr) bool { return true })
+	e := u.randomIDInBucket(0, r)
+	u.heard(e, addr(5), t0)
+	u.buckets[0].cache = []*entry{{id: u.randomIDInBucket(0, r), addr: addr(5)}}
+	if p := u.failed(addr(5), 1); p != nil {
+		t.Fatal("eviction promoted an entry at the address that just failed")
+	}
+}
