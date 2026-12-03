@@ -1586,3 +1586,33 @@ func connectFound(ctx context.Context, h *Host, caller *keys.Identity, listener 
 		}
 	}
 }
+
+// TestInviteDead: a restored invite is dead when the fold fails (with no
+// result to read), its record is missing, or a removal killed it.
+func TestInviteDead(t *testing.T) {
+	x := newGroup(t)
+	c := copyRoster(t, x.r)
+	is, _, err := join.Issue(&roster.Writer{R: c, Me: x.owner}, 1, time.Hour, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := c.Fold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inviteDead(f, nil, is.Invite.Key) {
+		t.Fatal("a counted invite is dead")
+	}
+	if !inviteDead(nil, roster.ErrNoFixpoint, is.Invite.Key) {
+		t.Fatal("an invite restored on a failed fold isn't dead")
+	}
+	if !inviteDead(f, nil, me(64).Public()) {
+		t.Fatal("an invite the roster doesn't record isn't dead")
+	}
+	if _, err := (&roster.Writer{R: c, Me: x.owner}).Remove(x.m1.Public(), 0, [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err = c.Fold(); err != nil || !inviteDead(f, nil, is.Invite.Key) {
+		t.Fatalf("an invite issued before a removal isn't dead: %v", err)
+	}
+}

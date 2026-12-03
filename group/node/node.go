@@ -595,11 +595,7 @@ func (n *Node) restoreInvites(ctx context.Context) {
 		f, err := r.Fold()
 		n.lmu.Lock()
 		for _, is := range n.cfg.Issued {
-			killed := err != nil // fail closed
-			if !killed {
-				s := f.Invites[is.Invite.Key]
-				killed = s == nil || s.Dead
-			}
+			killed := inviteDead(f, err, is.Invite.Key)
 			iv := &invite{issued: is, listening: map[uint64]keys.Signer{}, killed: killed}
 			if iv.killed {
 				n.inviteKilled.Store(true)
@@ -610,6 +606,17 @@ func (n *Node) restoreInvites(ctx context.Context) {
 		_ = n.rotate(ctx) // the next Tick retries what fails
 		return nil
 	})
+}
+
+// inviteDead reports whether a fold (f, or its error) leaves invite unable
+// to admit anyone: dead after a removal, not counted, or the roster
+// unreadable (failing closed).
+func inviteDead(f *roster.Result, err error, invite keys.PublicKey) bool {
+	if err != nil {
+		return true
+	}
+	s := f.Invites[invite]
+	return s == nil || s.Dead
 }
 
 func (n *Node) now() time.Time {
