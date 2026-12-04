@@ -626,3 +626,79 @@ func TestDirStoreSweepsEmpty(t *testing.T) {
 		t.Fatalf("an empty blob directory survived opening: %v", err)
 	}
 }
+
+// TestDirStoreKeepsUnreadablePieces: opening the store leaves a blob whose
+// piece files can't be read for now (not swept as empty), and it reads
+// again once they can be.
+func TestDirStoreKeepsUnreadablePieces(t *testing.T) {
+	needPermissions(t)
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	pf := d.pieceFile(b.ID, 0)
+	if err := os.Chmod(pf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDirStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(pf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := again.Get(b.ID, 0); err != nil || !bytes.Equal(got, piece(b, 0, 1)) {
+		t.Fatalf("a blob once unreadable: %v", err)
+	}
+}
+
+// TestDirStoreCommitRepairs: committing a blob held with a damaged piece
+// replaces that piece, so the blob reads back whole.
+func TestDirStoreCommitRepairs(t *testing.T) {
+	data := random(t, 2*MinPieceSize+3)
+	scratch := NewMemStore()
+	s, err := SealTo(scratch, bytes.NewReader(data), MinPieceSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: s.ID, Size: s.Size, PieceSize: s.PieceSize}
+	d, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := Pieces(b.Size, b.PieceSize)
+	for i := range n {
+		p, _ := scratch.Get(b.ID, i)
+		if err := d.Put(b, i, p, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Truncate(d.pieceFile(b.ID, 1), 5); err != nil { // damaged
+		t.Fatal(err)
+	}
+	w, err := d.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range n {
+		p, _ := scratch.Get(b.ID, i)
+		if err := w.Put(i, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Commit(b); err != nil {
+		t.Fatal(err)
+	}
+	var back bytes.Buffer
+	if err := Read(d, s.Announce(nil), &back); err != nil || !bytes.Equal(back.Bytes(), data) {
+		t.Fatalf("a damaged piece after recommitting: %v", err)
+	}
+}

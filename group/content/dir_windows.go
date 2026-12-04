@@ -14,17 +14,19 @@ import (
 // there (FlushFileBuffers refuses it), and NTFS journals renames itself.
 func syncDir(string) error { return nil }
 
-// rename and removeAll retry a while on Windows, where a file another
-// goroutine has open (a piece being read) can't be replaced or removed
-// for that moment.
+// rename and removeAll retry briefly on Windows, where a file another
+// process has open (an antivirus scan, say) can't be replaced or removed
+// for that moment, and a directory whose files are pending deletion isn't
+// empty yet. A lasting refusal (a real permission error) gives up within
+// about a tenth of a second.
 func rename(from, to string) error { return retry(func() error { return os.Rename(from, to) }) }
 
 func removeAll(path string) error { return retry(func() error { return os.RemoveAll(path) }) }
 
 func retry(op func() error) error {
 	var err error
-	for wait := time.Millisecond; wait < 500*time.Millisecond; wait *= 2 {
-		if err = op(); err == nil || !sharing(err) {
+	for wait := time.Millisecond; wait <= 32*time.Millisecond; wait *= 2 {
+		if err = op(); err == nil || !transient(err) {
 			return err
 		}
 		time.Sleep(wait)
@@ -32,9 +34,11 @@ func retry(op func() error) error {
 	return err
 }
 
-func sharing(err error) bool {
+// transient is a refusal that a file in use, or one pending deletion,
+// causes: sharing violation (32), access denied, directory not empty (145).
+func transient(err error) bool {
 	var errno syscall.Errno
-	return errors.As(err, &errno) && (errno == syscall.ERROR_ACCESS_DENIED || errno == 32) // ERROR_SHARING_VIOLATION
+	return errors.As(err, &errno) && (errno == 32 || errno == syscall.ERROR_ACCESS_DENIED || errno == 145)
 }
 
 // readFile reads a file opened to share deletion, so a rename over it, or
