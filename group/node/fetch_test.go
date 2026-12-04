@@ -1391,9 +1391,21 @@ func TestWithheldOwnBlobKept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = n.Tick(ctx) // two blobs' worth held, one allowed
+	if err := n.Tick(ctx); err != nil { // two blobs' worth held, one allowed
+		t.Fatal(err)
+	}
 	held := func(id content.ID) bool { _, ok := n.cfg.Store.Info(id); return ok }
 	if held(other.ID) || !held(own) {
 		t.Fatalf("eviction: unrelated held %v, own (withheld) held %v", held(other.ID), held(own))
+	}
+	// Eviction read the own log at the current fold: the announcement is
+	// withheld, and its withdrawal reported. (Read straight from the Set:
+	// no accessor that would update it first.)
+	n.mu.Lock()
+	es := n.cfg.Logs.Log(x.m1.Public()).Entries()
+	w := n.cfg.Logs.Withdrawn()
+	n.mu.Unlock()
+	if len(es) != 1 || !es[0].Withheld || len(w) != 1 || !w[0].Withheld {
+		t.Fatalf("after eviction, the own log wasn't brought to the fold: %d entries, %d withdrawn", len(es), len(w))
 	}
 }
