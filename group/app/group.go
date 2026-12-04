@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -34,14 +36,17 @@ type Group struct {
 	r    *roster.Roster
 	logs *memberlog.Set
 
-	mu      sync.Mutex
-	seen    map[keys.PublicKey]uint64          // the last entry looked at, per author
-	unread  map[keys.PublicKey]map[uint64]bool // entries looked at that couldn't be opened yet (no key)
-	epochs  map[roster.ID]bool                 // epoch keys held when unread was last checked
-	roles   map[keys.PublicKey]roster.Role     // the members when last checked
-	saved   saveMark                           // the state the last successful save wrote
-	unsaved bool                               // the node's Unsaved when last checked
-	saveMu  sync.Mutex                         // one save at a time
+	mu     sync.Mutex
+	seen   map[keys.PublicKey]uint64          // the last entry looked at, per author
+	unread map[keys.PublicKey]map[uint64]bool // entries looked at that couldn't be opened yet (no key)
+	// withheld is entries reported withdrawn as withheld, which may show
+	// again if their epoch counts once more.
+	withheld map[keys.PublicKey]map[uint64]bool
+	epochs   map[roster.ID]bool             // epoch keys held when unread was last checked
+	roles    map[keys.PublicKey]roster.Role // the members when last checked
+	saved    saveMark                       // the state the last successful save wrote
+	unsaved  bool                           // the node's Unsaved when last checked
+	saveMu   sync.Mutex                     // one save at a time
 }
 
 // Member is one member of a group, as Members lists it.
@@ -124,7 +129,7 @@ func currentSecret(r *roster.Roster, me *keys.Identity) (keys.Secret, error) {
 
 func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node, ref *groupRef) *Group {
 	g := &Group{app: a, dir: dir, me: me, n: n, seen: map[keys.PublicKey]uint64{},
-		unread: map[keys.PublicKey]map[uint64]bool{}}
+		unread: map[keys.PublicKey]map[uint64]bool{}, withheld: map[keys.PublicKey]map[uint64]bool{}}
 	defer ref.g.Store(g) // once its fields are set: Wrote reads them
 	_ = n.Do(context.Background(), func(r *roster.Roster, logs *memberlog.Set) error {
 		g.r, g.logs = r, logs
@@ -454,7 +459,14 @@ func (g *Group) changed(ctx context.Context) error {
 		}
 		for _, e := range logs.Withdrawn() {
 			events = append(events, Event{Kind: EventWithdrawn, Group: g.id, Author: hex.EncodeToString(e.Author[:]), Seq: e.Seq})
-			if !e.Withheld && g.seen[e.Author] >= e.Seq {
+			if e.Withheld {
+				// Still there, flagged: reported again if its epoch counts
+				// once more.
+				if g.withheld[e.Author] == nil {
+					g.withheld[e.Author] = map[uint64]bool{}
+				}
+				g.withheld[e.Author][e.Seq] = true
+			} else if g.seen[e.Author] >= e.Seq {
 				// Gone, not withheld: what shows from its number on (another
 				// entry there, a fork's head's chain) is news again.
 				g.seen[e.Author] = e.Seq - 1
@@ -470,6 +482,27 @@ func (g *Group) changed(ctx context.Context) error {
 			events = append(events, Event{Kind: EventMessage, Group: g.id, Author: hex.EncodeToString(au[:]), Seq: seq})
 		}
 		newKeys := !sameKeys(epochs, g.epochs)
+		for au, seqs := range g.withheld {
+			l := logs.Log(au)
+			for seq := range seqs {
+				var e *memberlog.Entry
+				if l != nil {
+					e = l.Entry(seq)
+				}
+				switch {
+				case e == nil || seq > g.seen[au]:
+					delete(seqs, seq) // gone, or not yet reported: the usual paths cover it
+				case !e.Withheld:
+					if _, ok := message(e, epochs); ok {
+						report(au, seq) // its epoch counts again: shows again
+					}
+					delete(seqs, seq)
+				}
+			}
+			if len(seqs) == 0 {
+				delete(g.withheld, au)
+			}
+		}
 		for _, au := range logs.Authors() {
 			l := logs.Log(au)
 			h := l.Head()
@@ -564,18 +597,27 @@ func (g *Group) wrote(r *roster.Roster, logs *memberlog.Set, held []node.Held) e
 }
 
 // saveMark is what a save wrote, in brief: the roster only grows, the
-// logs count every change (memberlog.Set.Changes), and the held queue
-// only gains posts at its end or loses them to the log, so a state that
-// differs from a saved one differs in one of these.
+// logs count every change (memberlog.Set.Changes), and the held posts are
+// digested whole (TakeHeld can empty the queue and a post refill it to
+// the same length), so a state that differs from a saved one differs in
+// one of these.
 type saveMark struct {
 	roster    int
 	logs      uint64
-	held      int
+	held      [32]byte // the held posts' digest: their kinds and bodies, in order
 	restoring bool
 }
 
 func markOf(r *roster.Roster, logs *memberlog.Set, held []node.Held, restoring bool) saveMark {
-	return saveMark{roster: r.Len(), logs: logs.Changes(), held: len(held), restoring: restoring}
+	h := sha256.New()
+	for _, p := range held {
+		var n [9]byte
+		n[0] = byte(p.Kind)
+		binary.BigEndian.PutUint64(n[1:], uint64(len(p.Body)))
+		h.Write(n[:])
+		h.Write(p.Body)
+	}
+	return saveMark{roster: r.Len(), logs: logs.Changes(), held: [32]byte(h.Sum(nil)), restoring: restoring}
 }
 
 // shutdown takes the group off the host, then saves it, with the posts

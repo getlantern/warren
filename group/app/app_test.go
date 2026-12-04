@@ -21,7 +21,10 @@ import (
 	"github.com/getlantern/warren/driver"
 	"github.com/getlantern/warren/endpoint"
 	"github.com/getlantern/warren/group/join"
+	"github.com/getlantern/warren/group/keys"
 	"github.com/getlantern/warren/group/memberlog"
+	"github.com/getlantern/warren/group/node"
+	"github.com/getlantern/warren/group/roster"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
 )
@@ -677,5 +680,30 @@ func TestEventsInOrder(t *testing.T) {
 			t.Fatalf("messages out of order: %d after %d", e.Seq, last)
 		}
 		last = e.Seq
+	}
+}
+
+// TestSaveMarkSeesHeldContents: a held queue emptied (TakeHeld) and
+// refilled to the same length reads as changed, so it's saved.
+func TestSaveMarkSeesHeldContents(t *testing.T) {
+	me, err := keys.NewIdentity(crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := roster.Found(me, "family", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, err := newLogs(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := markOf(r, logs, []node.Held{{Kind: memberlog.App, Body: []byte("a")}}, false)
+	b := markOf(r, logs, []node.Held{{Kind: memberlog.App, Body: []byte("b")}}, false)
+	if a == b {
+		t.Fatal("held posts of the same count read as the same state")
+	}
+	if a != markOf(r, logs, []node.Held{{Kind: memberlog.App, Body: []byte("a")}}, false) {
+		t.Fatal("the same state read as changed")
 	}
 }

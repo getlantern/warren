@@ -72,9 +72,9 @@ type App struct {
 	stop context.CancelFunc
 	wg   sync.WaitGroup
 
-	// joinMu is held from choosing a join's identity until its join
-	// record is written, so joins by one link at once share an identity
-	// to retry with.
+	// joinMu is held for the whole of a Join, so joins by one link at
+	// once share an identity to retry with, and none reopens another's
+	// store.
 	joinMu sync.Mutex
 
 	mu       sync.Mutex
@@ -215,7 +215,11 @@ func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
+	// One join at a time, start to finish: an overlapping one could pick
+	// this one's identity to retry with, and reopening its store would
+	// clear the staging files of a share it started meanwhile.
 	a.joinMu.Lock()
+	defer a.joinMu.Unlock()
 	me, dir, err := a.joinIdentity(iv)
 	var store *content.DirStore
 	if err == nil {
@@ -224,7 +228,6 @@ func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 	if err == nil {
 		err = writeAtomic(filepath.Join(dir, joinFile), iv.Key[:])
 	}
-	a.joinMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
