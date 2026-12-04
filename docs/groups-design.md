@@ -669,11 +669,22 @@ err = g.Fetch(ctx, author, id)                // a shared file, whole, from ever
 r, err := g.Open(ctx, author, id)             // read as it's fetched
 ```
 
-Events (`app.Event`: a new message, a roster change, a withdrawn entry)
-arrive through `Config.OnEvent`. Each group lives in a directory named by
-this device's member key for it (known before a joiner learns the
-group's ID): its identity, its roster and logs, the invites it issued,
-and its content (`content.DirStore`). What `group/app` doesn't wrap is
+Events (`app.Event`: a new message, a roster change, a withdrawn entry,
+a failed save) arrive through `Config.OnEvent`. Each group lives in a
+directory named by this device's member key for it (known before a
+joiner learns the group's ID): its identity, its roster and logs, the
+invites it issued, and its content (`content.DirStore`).
+
+Whatever this device signs is saved before any peer can read it: the
+node calls `node.Config.Wrote` with the group held whenever its own log
+gains an entry. If that save fails, the node signs nothing more
+(`node.ErrUnsaved`) until a retry succeeds, so a restart never forgets an
+entry a peer holds and signs another at its number. Posts held while
+publishing is paused are saved with the state and handed back to the
+node at the next start (`node.Config.Held`). A restore (`node.Config.Restored`)
+lasts across restarts until the app ends it, and the logs reload as they
+were held (`memberlog` `Restore`, `RestoreFork`, `RestorePeak`), including
+what a removal left unanchored and each log's high-water mark. What `group/app` doesn't wrap is
 reached through `Group.Node`. A mobile binding (gomobile, for the
 Flutter demo app) is the next layer, over this one.
 

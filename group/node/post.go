@@ -95,6 +95,9 @@ func (n *Node) post(ctx context.Context, kind memberlog.Kind, body []byte) (queu
 			}
 			key, ok = r.Keyring(n.cfg.Me).Epochs[f.Current]
 		}
+		if !n.saved(r, logs) {
+			return fmt.Errorf("%w: %w", ErrUnsaved, n.unsaved)
+		}
 		if n.flushErr != nil {
 			return fmt.Errorf("%w: %w", ErrHeldFailed, n.flushErr)
 		}
@@ -110,7 +113,8 @@ func (n *Node) post(ctx context.Context, kind memberlog.Kind, body []byte) (queu
 		if err := n.write(r, logs, f, key, kind, body); err != nil {
 			return err
 		}
-		return n.wrote(r, logs)
+		n.wrote(r, logs) // appended: a failure stops the next signing, not this one
+		return nil
 	})
 	if err != nil || held == nil {
 		return false, err
@@ -248,10 +252,10 @@ func (n *Node) ownLog(logs *memberlog.Set) error {
 // get this one. A failure leaves the rest held, and is kept for Post, until
 // a later flush succeeds. mu held.
 func (n *Node) flush() {
-	if len(n.queue) == 0 {
-		return
-	}
 	r, logs := n.cfg.Roster, n.cfg.Logs
+	if !n.saved(r, logs) || len(n.queue) == 0 {
+		return // what's written first saved: a refresh retries it
+	}
 	f, err := r.Fold()
 	if err != nil {
 		return
@@ -276,28 +280,43 @@ func (n *Node) flush() {
 		n.queue[0].written = true
 		n.queue[0] = nil // so the backing array doesn't keep the body
 		n.queue = n.queue[1:]
-		if err := n.wrote(r, logs); err != nil {
-			n.flushErr = err // the rest wait until what's written is saved
-			return
+		if !n.wrote(r, logs) {
+			return // the rest wait until what's written is saved
 		}
 	}
 	n.flushErr = nil
 }
 
-// ErrNotSaved means Config.Wrote failed for an entry this member's log
-// gained: the entry was appended.
-var ErrNotSaved = errors.New("node: an entry was appended but not saved")
+// ErrUnsaved means nothing was signed because what this member signed
+// before isn't saved yet (Config.Wrote failed: the disk is full, say): a
+// restart would forget it, and could sign another entry at its number.
+var ErrUnsaved = errors.New("node: what was signed before isn't saved yet")
 
-// wrote calls Config.Wrote after this member's log gained an entry. mu
-// held.
-func (n *Node) wrote(r *roster.Roster, logs *memberlog.Set) error {
+// Unsaved is why the last Config.Wrote failed, or nil: while it's set, the
+// node signs no entry (ErrUnsaved).
+func (n *Node) Unsaved() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.unsaved
+}
+
+// wrote calls Config.Wrote after this member's log gained an entry,
+// reporting whether it saved. mu held.
+func (n *Node) wrote(r *roster.Roster, logs *memberlog.Set) bool {
 	if n.cfg.Wrote == nil {
-		return nil
+		return true
 	}
-	if err := n.cfg.Wrote(r, logs, n.heldCopy()); err != nil {
-		return fmt.Errorf("%w: %w", ErrNotSaved, err)
+	n.unsaved = n.cfg.Wrote(r, logs, n.heldCopy())
+	return n.unsaved == nil
+}
+
+// saved reports whether what this member signed is saved, calling
+// Config.Wrote again first if it last failed. mu held.
+func (n *Node) saved(r *roster.Roster, logs *memberlog.Set) bool {
+	if n.unsaved == nil {
+		return true
 	}
-	return nil
+	return n.wrote(r, logs)
 }
 
 // heldCopy is the held posts, copied. mu held.

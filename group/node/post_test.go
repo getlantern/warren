@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -888,8 +889,10 @@ func TestDoHeld(t *testing.T) {
 
 // TestWroteHook: Config.Wrote sees each entry this member's log gains,
 // held posts appended once they may be included, with the queue as it is
-// after; a failure is ErrNotSaved, and holds the posts behind it until a
-// later call succeeds.
+// after. After a failure the call that appended still succeeds, but
+// nothing more is signed (ErrUnsaved) until Wrote, called again before
+// each attempt and at each refresh, succeeds: the last held post's
+// failure too.
 func TestWroteHook(t *testing.T) {
 	x := newGroup(t)
 	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
@@ -910,25 +913,80 @@ func TestWroteHook(t *testing.T) {
 		t.Fatalf("after a post: %d calls, %d shown, %d held", calls, shown, held)
 	}
 	fail = errors.New("disk full")
-	if _, err := n.Post(ctx, []byte("b")); !errors.Is(err, ErrNotSaved) {
-		t.Fatalf("a post Wrote failed: %v", err)
+	if _, err := n.Post(ctx, []byte("b")); err != nil || n.Unsaved() == nil {
+		t.Fatalf("a post Wrote failed: %v, unsaved %v", err, n.Unsaved())
 	}
-	n.mu.Lock()
-	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("c")}, &heldPost{kind: memberlog.App, body: []byte("d")})
-	n.mu.Unlock()
-	_ = n.Do(ctx, func(*roster.Roster, *memberlog.Set) error { return nil }) // its refresh flushes
-	n.mu.Lock()
-	left := len(n.queue)
-	n.mu.Unlock()
-	if left != 1 || shown != 3 || held != 1 {
-		t.Fatalf("a failed Wrote didn't hold the rest: %d left, %d shown, %d held at the call", left, shown, held)
+	if _, err := n.Post(ctx, []byte("refused")); !errors.Is(err, ErrUnsaved) {
+		t.Fatalf("signed while unsaved: %v", err)
 	}
 	fail = nil
-	_ = n.Do(ctx, func(*roster.Roster, *memberlog.Set) error { return nil })
+	if _, err := n.Post(ctx, []byte("c")); err != nil || n.Unsaved() != nil || shown != 3 {
+		t.Fatalf("once Wrote works: %v, unsaved %v, %d shown", err, n.Unsaved(), shown)
+	}
+	refresh := func() { _ = n.Do(ctx, func(*roster.Roster, *memberlog.Set) error { return nil }) }
+	queued := func() int {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return len(n.queue)
+	}
+	fail = errors.New("disk full")
 	n.mu.Lock()
-	left = len(n.queue)
+	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("d")}, &heldPost{kind: memberlog.App, body: []byte("e")})
 	n.mu.Unlock()
-	if left != 0 || shown != 4 {
-		t.Fatalf("held posts stayed once Wrote worked: %d left, %d shown", left, shown)
+	refresh() // appends d; its save fails, so e waits
+	if left := queued(); left != 1 || shown != 4 || held != 1 {
+		t.Fatalf("a failed Wrote didn't hold the rest: %d left, %d shown, %d held at the call", left, shown, held)
+	}
+	refresh() // still failing: e still waits
+	if left := queued(); left != 1 || shown != 4 {
+		t.Fatalf("appended while unsaved: %d left, %d shown", left, shown)
+	}
+	fail = nil
+	refresh() // saved, then e appended
+	if left := queued(); left != 0 || shown != 5 || n.Unsaved() != nil {
+		t.Fatalf("held posts stayed once Wrote worked: %d left, %d shown, unsaved %v", left, shown, n.Unsaved())
+	}
+	// The last held post's save failing, then working: posting goes on.
+	fail = errors.New("disk full")
+	n.mu.Lock()
+	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("f")})
+	n.mu.Unlock()
+	refresh()
+	fail = nil
+	if _, err := n.Post(ctx, []byte("g")); err != nil || shown != 7 {
+		t.Fatalf("after the last held post's failed save: %v, %d shown", err, shown)
+	}
+}
+
+// TestConfigHeld: posts held before a restart start held, and are appended
+// first, in order.
+func TestConfigHeld(t *testing.T) {
+	x := newGroup(t)
+	h := host(t, network(t, 5))
+	if _, err := h.Join(context.Background(), Config{Me: x.m1, Group: x.g, Roster: copyRoster(t, x.r), Logs: memberlogSet(t, x.r),
+		Held: []Held{{Kind: 99, Body: []byte("x")}}}); !errors.Is(err, ErrNoSuchKind) {
+		t.Fatalf("a held post of no kind it takes: %v", err)
+	}
+	n := x.joinWith(t, h, x.m1, x.r, func(c *Config) {
+		c.Held = []Held{{Kind: memberlog.App, Body: []byte("one")}, {Kind: memberlog.App, Body: []byte("two")}}
+	})
+	ctx := context.Background()
+	if _, err := n.Post(ctx, []byte("three")); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	_ = n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		key := r.Keyring(x.m1).Epochs
+		for _, e := range logs.Log(x.m1.Public()).Entries() {
+			_, body, err := e.Open(key[e.Epoch])
+			if err != nil {
+				return err
+			}
+			got = append(got, string(body))
+		}
+		return nil
+	})
+	if strings.Join(got, ",") != "one,two,three" {
+		t.Fatalf("appended %v", got)
 	}
 }

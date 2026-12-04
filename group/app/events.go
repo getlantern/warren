@@ -14,13 +14,9 @@ const (
 	// its epoch stopped counting (Message.Withheld).
 	EventWithdrawn = "withdrawn"
 
-	// EventHeldDropped: a post held from the last session could never be
-	// appended (this member's log forked, it may no longer post) and was
-	// dropped.
-	EventHeldDropped = "held-dropped"
-	// EventSaveFailed: what this device just signed couldn't be saved (the
-	// disk is full, say). Nothing more is signed (ErrUnsaved) until a save,
-	// retried at every tick, succeeds.
+	// EventSaveFailed: what this device signed couldn't be saved (the disk
+	// is full, say). Nothing more is signed (ErrUnsaved) until a save,
+	// retried at every tick and before each signing, succeeds.
 	EventSaveFailed = "save-failed"
 )
 
