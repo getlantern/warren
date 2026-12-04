@@ -4,7 +4,6 @@ package content
 
 import (
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,17 +40,6 @@ func retry(op func() error) error {
 func transient(err error) bool {
 	var errno syscall.Errno
 	return errors.As(err, &errno) && (errno == 32 || errno == syscall.ERROR_ACCESS_DENIED || errno == 145)
-}
-
-// readFile reads a file opened to share deletion, so a rename over it, or
-// its removal, isn't refused while it's read.
-func readFile(path string) ([]byte, error) {
-	f, err := openShared(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(f)
 }
 
 // openShared opens a file for reading, sharing deletion (os.Open doesn't),

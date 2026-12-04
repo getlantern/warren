@@ -125,13 +125,13 @@ const (
 
 // description is the state of blob id's description.
 func (s *DirStore) description(id ID) int {
-	raw, err := os.ReadFile(filepath.Join(s.blobDir(id), dirInfoFile))
+	raw, err := readHead(filepath.Join(s.blobDir(id), dirInfoFile), infoLen+1)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return descMissing
 	case err != nil:
 		return descUnreadable
-	case len(raw) != 12:
+	case len(raw) != infoLen:
 		return descDamaged
 	}
 	if _, err := Pieces(binary.BigEndian.Uint64(raw), binary.BigEndian.Uint32(raw[8:])); err != nil {
@@ -161,8 +161,8 @@ func (s *DirStore) info(id ID) (Blob, bool) {
 	if b, ok := s.infos[id]; ok {
 		return b, true
 	}
-	raw, err := os.ReadFile(filepath.Join(s.blobDir(id), dirInfoFile))
-	if err != nil || len(raw) != 12 {
+	raw, err := readHead(filepath.Join(s.blobDir(id), dirInfoFile), infoLen+1)
+	if err != nil || len(raw) != infoLen {
 		return Blob{}, false
 	}
 	b := Blob{ID: id, Size: binary.BigEndian.Uint64(raw), PieceSize: binary.BigEndian.Uint32(raw[8:])}
@@ -209,8 +209,22 @@ func (s *DirStore) pieceWhole(b Blob, i uint32) bool {
 	return err == nil && fi.Size() == int64(1+proofHashes(hdr[0])*len(Hash{})+PieceLen(b.Size, b.PieceSize, i))
 }
 
+// infoLen is a description's length: the blob's size and its piece size.
+const infoLen = 12
+
+// readHead reads at most max bytes of the file at path, opened to share
+// deletion (openShared).
+func readHead(path string, max int64) ([]byte, error) {
+	f, err := openShared(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, max))
+}
+
 func encodeInfo(b Blob) []byte {
-	var raw [12]byte
+	var raw [infoLen]byte
 	binary.BigEndian.PutUint64(raw[:], b.Size)
 	binary.BigEndian.PutUint32(raw[8:], b.PieceSize)
 	return raw[:]
@@ -234,7 +248,12 @@ func encodePiece(piece []byte, proof []Hash) []byte {
 // A file that's missing, unreadable, or not a whole piece of b reads as
 // not held.
 func (s *DirStore) readPiece(b Blob, i uint32) ([]byte, []Hash, bool) {
-	raw, err := readFile(s.pieceFile(b.ID, i))
+	if n, _ := Pieces(b.Size, b.PieceSize); i >= n {
+		return nil, nil, false // no such piece: a file left from a longer blob isn't one
+	}
+	// Read no more than the largest proof and the piece allow, and a byte
+	// past: a longer file is damaged, and isn't read whole to find out.
+	raw, err := readHead(s.pieceFile(b.ID, i), int64(1+0xFF*len(Hash{})+PieceLen(b.Size, b.PieceSize, i)+1))
 	if err != nil || len(raw) < 1 {
 		return nil, nil, false
 	}
@@ -344,7 +363,7 @@ func (s *DirStore) clearUnfinished(b Blob) (bool, error) {
 	case descUnreadable:
 		return false, fmt.Errorf("content: blob %x is held but can't be read now", b.ID[:4])
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, dirInfoFile))
+	raw, err := readHead(filepath.Join(dir, dirInfoFile), infoLen+1)
 	if err != nil {
 		return false, fmt.Errorf("content: blob %x is held but can't be read now: %w", b.ID[:4], err)
 	}

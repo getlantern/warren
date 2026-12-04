@@ -676,7 +676,8 @@ func TestDirStoreCommitRepairs(t *testing.T) {
 // (cut short, or valid in length but not as a blob) is dropped on opening
 // like an unfinished one, and stores again from a Put.
 func TestDirStoreDamagedDescription(t *testing.T) {
-	for _, damage := range [][]byte{{1, 2, 3, 4, 5}, make([]byte, 12)} { // short; piece size 0
+	long := append(encodeInfo(Blob{Size: 2 * MinPieceSize, PieceSize: MinPieceSize}), 0) // sound, and a byte past
+	for _, damage := range [][]byte{{1, 2, 3, 4, 5}, make([]byte, 12), long} {           // short; piece size 0; long
 		dir := t.TempDir()
 		d, err := NewDirStore(dir)
 		if err != nil {
@@ -771,5 +772,44 @@ func TestDirStoreRereadsDescription(t *testing.T) {
 	}
 	if err := d.Put(b, 2, piece(b, 2, 2), nil); err == nil {
 		t.Fatal("a Put stored into a blob whose description changed under it")
+	}
+}
+
+// TestDirStoreOutOfRange: a piece file past a blob's last piece (left from
+// a description that was longer) doesn't read as a piece, and a piece file
+// longer than any piece's shape doesn't either.
+func TestDirStoreOutOfRange(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 3 * MinPieceSize, PieceSize: MinPieceSize}
+	for i := uint32(0); i < 3; i++ {
+		if err := d.Put(b, i, piece(b, i, byte(i+1)), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	short := Blob{ID: b.ID, Size: MinPieceSize, PieceSize: MinPieceSize}
+	if err := os.WriteFile(filepath.Join(d.blobDir(b.ID), dirInfoFile), encodeInfo(short), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := again.Get(b.ID, 2); !errors.Is(err, ErrNotStored) {
+		t.Fatalf("a piece past the blob's end read (err %v)", err)
+	}
+	f, err := os.OpenFile(again.pieceFile(b.ID, 0), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(make([]byte, 0xFF*len(Hash{}))); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := again.Get(b.ID, 0); !errors.Is(err, ErrNotStored) {
+		t.Fatalf("an overlong piece file read (err %v)", err)
 	}
 }
