@@ -22,9 +22,12 @@ import (
 // A blob sealed here is assembled in a temporary directory and moved into
 // place on Commit.
 //
-// Content is addressed by its ID, so a Commit over a held blob only adds
-// the pieces missing. Put replaces a held piece (a repair), so its caller
-// verifies what it puts.
+// Content is addressed by its ID, so a Commit over a held blob replaces
+// its pieces with the ones just sealed (which need no proof), repairing
+// any damage. Put replaces a held piece (a repair), so its caller verifies
+// what it puts. A blob whose description is damaged (only outside damage
+// can do that: it's written whole) is left alone and refused until it's
+// deleted.
 //
 // Whether a piece is held is asked of its file every time (its header and
 // size, not its bytes), so nothing cached can go stale. A rename is
@@ -255,10 +258,9 @@ func (s *DirStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 	created := false
 	switch {
 	case !ok:
-		if err = s.create(b); err != nil {
+		if created, err = s.create(b); err != nil {
 			return fmt.Errorf("content: storing piece %d: %w", i, err)
 		}
-		created = true
 	case held != b:
 		// One ID, two descriptions: what's held stays (transfer refuses a
 		// conflicting fetch the same way).
@@ -274,31 +276,31 @@ func (s *DirStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 	return nil
 }
 
-// create makes blob b's directory and description. mu held.
-func (s *DirStore) create(b Blob) error {
+// create makes blob b's directory and description, reporting whether it
+// made them (false: b was held after all). mu held.
+func (s *DirStore) create(b Blob) (bool, error) {
 	dir := s.blobDir(b.ID)
-	if repaired, err := s.clearUnfinished(b); err != nil || repaired {
-		return err
+	if held, err := s.clearUnfinished(b); err != nil || held {
+		return false, err
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
-		return err
+		return false, err
 	}
 	if err := s.writeAtomic(filepath.Join(dir, dirInfoFile), encodeInfo(b)); err != nil {
 		_ = removeAll(dir)
-		return err
+		return false, err
 	}
 	_ = syncDir(s.root) // the new directory's entry: best effort, as every sync
 	s.infos[b.ID] = b
-	return nil
+	return true, nil
 }
 
-// clearUnfinished readies blob id's directory for b: none there, it
-// returns false; one with no description (a create that didn't finish, so
-// nothing in it was reported stored) is removed; one whose description
-// reads but is malformed gets b's, reporting true (an ID names its blob's
-// size and piece size, so b is the description, and the pieces stay to be
-// checked as any are); one it can't read is refused, its pieces possibly
-// intact. mu held.
+// clearUnfinished readies blob b's directory: none there, it reports
+// false; one with no description (a create that didn't finish, so nothing
+// in it was reported stored) is removed; one whose description reads and
+// is b's is held, reporting true (a read that failed a moment ago); one
+// with another description, a damaged one, or one it can't read is
+// refused, its pieces left alone. mu held.
 func (s *DirStore) clearUnfinished(b Blob) (bool, error) {
 	dir := s.blobDir(b.ID)
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
@@ -310,13 +312,12 @@ func (s *DirStore) clearUnfinished(b Blob) (bool, error) {
 		return false, removeAll(dir)
 	case err != nil:
 		return false, fmt.Errorf("content: blob %x is held but can't be read: %w", b.ID[:4], err)
-	case len(raw) == 12:
-		if _, perr := Pieces(binary.BigEndian.Uint64(raw), binary.BigEndian.Uint32(raw[8:])); perr == nil {
-			return false, fmt.Errorf("content: blob %x is held with another description", b.ID[:4])
-		}
+	case len(raw) != 12:
+		return false, fmt.Errorf("content: blob %x is held with a damaged description", b.ID[:4])
 	}
-	if err := s.writeAtomic(filepath.Join(dir, dirInfoFile), encodeInfo(b)); err != nil {
-		return false, err
+	held := Blob{ID: b.ID, Size: binary.BigEndian.Uint64(raw), PieceSize: binary.BigEndian.Uint32(raw[8:])}
+	if held != b {
+		return false, fmt.Errorf("content: blob %x is held with another description", b.ID[:4])
 	}
 	s.infos[b.ID] = b
 	return true, nil
@@ -477,14 +478,13 @@ func (w *dirWriter) Commit(b Blob) error {
 	defer w.s.mu.Unlock()
 	held, ok := w.s.info(b.ID)
 	if !ok {
-		// None there, an unfinished create cleared, or a malformed
-		// description repaired (committed into as a held blob).
-		repaired, err := w.s.clearUnfinished(b)
+		// None there, an unfinished create cleared, or held after all.
+		wasHeld, err := w.s.clearUnfinished(b)
 		if err != nil {
 			_ = removeAll(w.stage)
 			return err
 		}
-		held, ok = b, repaired
+		held, ok = b, wasHeld
 	}
 	if ok {
 		// Held in part already (fetched, say): every piece is replaced by

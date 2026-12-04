@@ -71,15 +71,19 @@ func openShared(path string) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
-// longPath is path made absolute and prefixed \\?\ when it's past
-// MAX_PATH, as the os package does.
+// longPath is path made absolute and given the long-path prefix when it's
+// past MAX_PATH, as the os package does: \\?\ for a drive path, \\?\UNC\
+// for a network one.
 func longPath(path string) string {
-	if len(path) < 248 || strings.HasPrefix(path, `\\`) {
+	if len(path) < 248 || strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
 		return path
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return path
+	}
+	if rest, ok := strings.CutPrefix(abs, `\\`); ok {
+		return `\\?\UNC\` + rest
 	}
 	return `\\?\` + abs
 }

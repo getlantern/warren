@@ -424,7 +424,6 @@ func TestDirStoreRetriesUnfinished(t *testing.T) {
 	}
 }
 
-
 // TestDirStoreRejectsConflict: a Put describing a held blob differently is
 // refused, and what's held stays, across reopening too.
 func TestDirStoreRejectsConflict(t *testing.T) {
@@ -673,9 +672,9 @@ func TestDirStoreCommitRepairs(t *testing.T) {
 	}
 }
 
-// TestDirStoreRepairsDescription: a blob whose description is malformed
-// (cut short) takes the description a Put supplies, keeping its pieces.
-func TestDirStoreRepairsDescription(t *testing.T) {
+// TestDirStoreDamagedDescription: a blob whose description is damaged
+// (cut short) is unlisted and refuses Puts, its pieces left untouched.
+func TestDirStoreDamagedDescription(t *testing.T) {
 	dir := t.TempDir()
 	d, err := NewDirStore(dir)
 	if err != nil {
@@ -685,17 +684,24 @@ func TestDirStoreRepairsDescription(t *testing.T) {
 	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(d.blobDir(b.ID), dirInfoFile), []byte{1, 2, 3, 4, 5}, 0o600); err != nil {
+	info := filepath.Join(d.blobDir(b.ID), dirInfoFile)
+	if err := os.WriteFile(info, []byte{1, 2, 3, 4, 5}, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	again, err := NewDirStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := again.Put(b, 1, piece(b, 1, 2), nil); err != nil {
-		t.Fatalf("a Put over a malformed description: %v", err)
+	if again.Has(b.ID, 0) || len(again.Blobs()) != 0 {
+		t.Fatal("a blob with a damaged description is listed")
 	}
-	if got, err := again.Get(b.ID, 0); err != nil || !bytes.Equal(got, piece(b, 0, 1)) {
-		t.Fatalf("a piece kept through the repair: %v", err)
+	if err := again.Put(b, 1, piece(b, 1, 2), nil); err == nil {
+		t.Fatal("a Put went into a blob with a damaged description")
+	}
+	if raw, _ := os.ReadFile(info); !bytes.Equal(raw, []byte{1, 2, 3, 4, 5}) {
+		t.Fatal("a damaged description was changed")
+	}
+	if _, err := os.Stat(d.pieceFile(b.ID, 0)); err != nil {
+		t.Fatalf("a piece under a damaged description was removed: %v", err)
 	}
 }
