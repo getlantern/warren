@@ -29,8 +29,8 @@ var (
 	// ErrNotWriter means the roster doesn't let the author write a log: it
 	// was never admitted, or it is (or was) a mirror.
 	ErrNotWriter = errors.New("memberlog: author may not write a log")
-	// ErrUnknownEpoch means the entry names no counting key-making roster
-	// operation.
+	// ErrUnknownEpoch means the entry names no key-making roster operation
+	// the roster holds.
 	ErrUnknownEpoch = errors.New("memberlog: unknown epoch")
 	// ErrNoRoster means Add came before any Update gave the Set a fold.
 	ErrNoRoster = errors.New("memberlog: no roster fold yet")
@@ -62,8 +62,11 @@ type Log struct {
 	// visible ones, so what is held ahead of the chain costs nothing to
 	// read however far past the window it lies.
 	held, shown int
-	// ok reports whether an entry may show under the roster now.
-	ok func(*Entry) bool
+	// status is how an entry may show under the roster now.
+	status func(*Entry) showing
+	// withheld is the visible entries whose epoch stopped counting, so a
+	// change either way is noticed (retop).
+	withheld map[uint64]bool
 
 	removed bool
 	cutSeq  uint64
@@ -75,8 +78,30 @@ type Log struct {
 	peak uint64
 }
 
-func newLog(author keys.PublicKey, ok func(*Entry) bool) *Log {
-	return &Log{author: author, bySeq: map[uint64]*Entry{}, ok: ok}
+func newLog(author keys.PublicKey, status func(*Entry) showing) *Log {
+	return &Log{author: author, bySeq: map[uint64]*Entry{}, status: status, withheld: map[uint64]bool{}}
+}
+
+// showing is how an entry may show under the roster.
+type showing int
+
+const (
+	// wait: not yet (its epoch's operation isn't held, say), so the chain
+	// stops before it.
+	wait showing = iota
+	// show: it shows.
+	show
+	// withheld: its epoch's operation is held but doesn't count. The chain
+	// goes on past it, flagged Withheld, so an author's later entries
+	// aren't hidden behind it for good.
+	withheld
+)
+
+// out is a copy of visible entry seq, flagged if it's withheld.
+func (l *Log) out(seq uint64) *Entry {
+	c := l.bySeq[seq].clone()
+	c.Withheld = l.withheld[seq]
+	return c
 }
 
 // Fork returns a copy of the proof the log forked, or nil.
@@ -97,7 +122,7 @@ func (l *Log) Fork() *ForkProof {
 func (l *Log) Entries() []*Entry {
 	out := make([]*Entry, 0, l.top)
 	for seq := uint64(1); seq <= l.top; seq++ {
-		out = append(out, l.bySeq[seq].clone())
+		out = append(out, l.out(seq))
 	}
 	return out
 }
@@ -108,7 +133,7 @@ func (l *Log) Entry(seq uint64) *Entry {
 	if seq == 0 || seq > l.top {
 		return nil
 	}
-	return l.bySeq[seq].clone()
+	return l.out(seq)
 }
 
 // Head returns a copy of the last entry the app may see, or nil.
@@ -116,7 +141,7 @@ func (l *Log) Head() *Entry {
 	if l.top == 0 {
 		return nil
 	}
-	return l.bySeq[l.top].clone()
+	return l.out(l.top)
 }
 
 // Last returns a copy of the last entry on the visible chain's line: the
@@ -180,9 +205,13 @@ func (l *Log) retop(seq uint64, gone *[]*Entry) {
 				*gone = append(*gone, e)
 				l.shown -= len(e.Box)
 			}
+			delete(l.withheld, s)
 		}
 		for s := old + 1; s <= l.top; s++ {
 			l.shown += len(l.bySeq[s].Box)
+			if l.status(l.bySeq[s]) == withheld {
+				l.withheld[s] = true // enters the view withheld
+			}
 		}
 	}()
 	if seq <= l.top {
@@ -191,10 +220,25 @@ func (l *Log) retop(seq uint64, gone *[]*Entry) {
 	l.top = min(l.top, l.limit())
 	for l.top < l.limit() {
 		next := l.bySeq[l.top+1]
-		if next == nil || !l.ok(next) || (l.top > 0 && next.Prev != l.bySeq[l.top].id) {
+		if next == nil || l.status(next) == wait || (l.top > 0 && next.Prev != l.bySeq[l.top].id) {
 			break
 		}
 		l.top++
+	}
+}
+
+// rewithhold recomputes which visible entries are withheld after the
+// roster changed, appending to gone each that just became so: its content
+// leaves the app's view, though the chain goes on past it.
+func (l *Log) rewithhold(gone *[]*Entry) {
+	for seq := uint64(1); seq <= l.top; seq++ {
+		w := l.status(l.bySeq[seq]) == withheld
+		if w && !l.withheld[seq] {
+			l.withheld[seq] = true
+			*gone = append(*gone, l.out(seq))
+		} else if !w {
+			delete(l.withheld, seq)
+		}
 	}
 }
 
@@ -356,6 +400,7 @@ type Set struct {
 	// Facts from the last fold seen, which every Add asks.
 	fold     *roster.Result
 	epochs   map[roster.ID]bool             // counting key-making ops
+	dropped  map[roster.ID]bool             // held key-making ops that don't count
 	lastRole map[keys.PublicKey]roster.Role // each key's last counting role
 	cutoffs  map[keys.PublicKey]cutoff      // each removed key's cutoff
 }
@@ -399,8 +444,16 @@ func (s *Set) writer(author keys.PublicKey) bool {
 // eligible reports whether e may show under the current fold: its author
 // may write, and its epoch counts. A fold that changes either hides e and
 // what follows it, and a later one can show them again.
-func (s *Set) eligible(e *Entry) bool {
-	return s.writer(e.Author) && s.epochs[e.Epoch]
+func (s *Set) eligible(e *Entry) showing {
+	switch {
+	case !s.writer(e.Author):
+		return wait
+	case s.epochs[e.Epoch]:
+		return show
+	case s.dropped[e.Epoch]:
+		return withheld
+	}
+	return wait
 }
 
 // learn caches what Add needs from fold f.
@@ -410,6 +463,7 @@ func (s *Set) learn(f *roster.Result) {
 	}
 	s.fold = f
 	s.epochs = map[roster.ID]bool{}
+	s.dropped = map[roster.ID]bool{}
 	s.lastRole = map[keys.PublicKey]roster.Role{}
 	s.cutoffs = map[keys.PublicKey]cutoff{}
 	removing := map[roster.ID]bool{}
@@ -418,6 +472,9 @@ func (s *Set) learn(f *roster.Result) {
 	}
 	for _, o := range f.Order {
 		if !f.Counts[o.ID()] {
+			if o.Kind == roster.Genesis || o.Kind == roster.Rekey || o.Kind == roster.Remove {
+				s.dropped[o.ID()] = true // held, made a key, doesn't count
+			}
 			continue
 		}
 		switch o.Kind {
@@ -456,6 +513,7 @@ func (s *Set) Update(f *roster.Result) error {
 	for author, l := range s.logs {
 		s.apply(author, l)
 		l.retop(1, &s.gone) // eligibility may have changed either way
+		l.rewithhold(&s.gone)
 		if !l.removed {
 			l.trim() // what just left view is held ahead, within bounds
 		}
@@ -554,11 +612,12 @@ func (s *Set) check(e *Entry) error {
 	if err := s.admits(e); err != nil {
 		return err
 	}
-	// A removed author's log is filled top-down from the recorded head, so
-	// an entry whose epoch stopped counting must still be taken to anchor
-	// the eligible ones below it; it stays hidden (eligible), and anchoring
-	// bounds what is held.
-	if _, removed := s.cutoffs[e.Author]; !removed && !s.epochs[e.Epoch] {
+	// An entry whose epoch stopped counting is taken: the chain goes on
+	// past it, withheld (eligible). A removed author's log is filled
+	// top-down from the recorded head, so one naming an epoch not held yet
+	// is taken there too, to anchor those below it; anchoring bounds what
+	// is held.
+	if _, removed := s.cutoffs[e.Author]; !removed && !s.epochs[e.Epoch] && !s.dropped[e.Epoch] {
 		return ErrUnknownEpoch
 	}
 	return nil

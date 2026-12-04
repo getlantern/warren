@@ -1475,14 +1475,16 @@ line, B runs alongside it, C waits on device time, D is maintenance.
       `node.ErrQueueFull`), as it does for a member that holds no current
       epoch key yet, and a post goes in behind anything held; a refresh
       that finds the condition gone appends them in order under the new
-      epoch. If the member's own log holds entries that don't show (under
-      an epoch that stopped counting: an admin's rekey racing its
-      demotion), memberlog hides everything after them too, and an entry
-      after the visible head would fork the log; the same goes for own
-      entries held past a gap, or held once and dropped by a removal's cut
-      that stopped counting (`memberlog.Log.Peak`). So `Post` refuses
-      (`node.ErrHidden`) and held posts stay held; letting the chain show
-      past such entries is a memberlog change still to make. A failed
+      epoch. An entry under an epoch that stopped counting (an admin's
+      rekey racing its demotion) is shown withheld (`memberlog.Entry`'s
+      `Withheld`, its content not to be shown; reported through
+      `Withdrawn` when it becomes so), and the chain goes on past it, so
+      an author's later entries aren't hidden behind it; it shows again if
+      the epoch counts again. If the member's own log holds entries that
+      don't show (past a gap, or held once and dropped by a removal's cut
+      that stopped counting, `memberlog.Log.Peak`), an entry after the
+      visible head would fork the log, so `Post` refuses
+      (`node.ErrHidden`) and held posts stay held. A failed
       append is reported to later posts
       (`node.ErrHeldFailed`), and `Node.TakeHeld` hands over what's held,
       which `Leave` also leaves to the caller. A mirror's or removed

@@ -123,11 +123,13 @@ var (
 	// error wraps why.
 	ErrHeldFailed = errors.New("node: held posts failed to append")
 	// ErrHidden means a post wasn't appended because this member's own log
-	// holds entries that don't show: under an epoch that stopped counting
-	// (an admin's rekey racing its demotion), which memberlog hides with
-	// everything after, or past a gap sync hasn't filled, which a new entry
+	// holds entries that don't show: past a gap sync hasn't filled, or
+	// under an epoch whose operation it doesn't hold yet, which a new entry
 	// would fork against, or short of entries it once held (dropped by a
-	// removal's cut that stopped counting) until sync brings them back.
+	// removal's cut that stopped counting) until sync brings them back. An
+	// entry under an epoch that stopped counting (an admin's rekey racing
+	// its demotion) doesn't stall it: memberlog shows it withheld, and the
+	// chain goes on.
 	ErrHidden = errors.New("node: own log stalled behind entries that don't show")
 )
 

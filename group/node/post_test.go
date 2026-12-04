@@ -359,11 +359,11 @@ func TestPausedMemberTickDoesntWait(t *testing.T) {
 	}
 }
 
-// TestPostAfterEpochStopsCounting: posts flushed under an admin's
+// TestPostAfterEpochStopsCounting: a post flushed under an admin's
 // corrective rekey that then stops counting (the owner demoted the admin
-// concurrently) are still this member's, and memberlog hides them and
-// everything after. So later posts are refused (ErrHidden), not appended
-// hidden or at a number that would fork the log, and held ones stay held.
+// concurrently) is withheld, and the member's chain goes on past it: a post
+// while paused for the owner's rekey is held, then flushed under it, and
+// later posts append, with no fork.
 func TestPostAfterEpochStopsCounting(t *testing.T) {
 	x := newGroup(t)
 	a := x.admins(t)
@@ -404,12 +404,10 @@ func TestPostAfterEpochStopsCounting(t *testing.T) {
 	if !n.Paused() {
 		t.Fatal("the admin's rekey still counts")
 	}
-	if queued, err := n.Post(ctx, []byte("two")); !errors.Is(err, ErrHidden) || queued {
-		t.Fatalf("a post behind hidden entries: queued %v, %v", queued, err)
+	// Paused for the corrective rekey: a post is held, not refused.
+	if queued, err := n.Post(ctx, []byte("two")); err != nil || !queued {
+		t.Fatalf("a post while paused, behind a withheld entry: queued %v, %v", queued, err)
 	}
-	n.mu.Lock()
-	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("held")})
-	n.mu.Unlock()
 	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
 		_, err := (&roster.Writer{R: r, Me: x.owner}).Rekey()
 		return err
@@ -419,17 +417,22 @@ func TestPostAfterEpochStopsCounting(t *testing.T) {
 	if n.Paused() {
 		t.Fatal("still paused after the owner's rekey")
 	}
-	if queued, err := n.Post(ctx, []byte("three")); !errors.Is(err, ErrHidden) || queued {
+	if queued, err := n.Post(ctx, []byte("three")); err != nil || queued {
 		t.Fatalf("a post after the owner's rekey: queued %v, %v", queued, err)
 	}
+	// The chain went on past the withheld entry: one (withheld), two (the
+	// held post, flushed), three.
 	n.mu.Lock()
 	l := n.cfg.Logs.Log(x.m1.Public())
-	last, fork, ferr := l.Last(), l.Fork(), n.flushErr
+	es, fork, ferr := l.Entries(), l.Fork(), n.flushErr
 	n.mu.Unlock()
-	if last == nil || last.Seq != 1 || fork != nil || ferr != nil {
-		t.Fatalf("the member's own chain: last %v, fork %v, flush %v", last, fork != nil, ferr)
+	if len(es) != 3 || fork != nil || ferr != nil {
+		t.Fatalf("the member's own chain: %d entries, fork %v, flush %v", len(es), fork != nil, ferr)
 	}
-	if h := n.TakeHeld(); len(h) != 1 || string(h[0].Body) != "held" {
+	if !es[0].Withheld || es[1].Withheld || es[2].Withheld {
+		t.Fatalf("withheld: %v %v %v, want only the first", es[0].Withheld, es[1].Withheld, es[2].Withheld)
+	}
+	if h := n.TakeHeld(); len(h) != 0 {
 		t.Fatalf("held %q", h)
 	}
 }

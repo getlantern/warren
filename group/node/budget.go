@@ -194,9 +194,9 @@ func (n *Node) evict(ctx context.Context) error {
 	}
 	keep, err := n.ownBlobs(ctx)
 	if errors.Is(err, errOwnUnknown) {
-		// What's this member's can't all be told (a fork, or an epoch that
-		// stopped counting, hides part of its log): nothing goes until it
-		// can, since any blob might be its only copy of one it published.
+		// What's this member's can't all be told (a fork, or a gap, hides
+		// part of its log): nothing goes until it can, since any blob might
+		// be its only copy of one it published.
 		// Over budget for a while is the lesser harm, and the cause passes.
 		return nil
 	}
