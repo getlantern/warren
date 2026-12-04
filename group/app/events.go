@@ -13,6 +13,11 @@ const (
 	// (Author, Seq): its author was removed past it, its log forked, or
 	// its epoch stopped counting (Message.Withheld).
 	EventWithdrawn = "withdrawn"
+
+	// EventHeldDropped: a post held from the last session could never be
+	// appended (this member's log forked, it may no longer post) and was
+	// dropped.
+	EventHeldDropped = "held-dropped"
 )
 
 // Event is something that changed in a group.

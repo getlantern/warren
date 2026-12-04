@@ -9,7 +9,6 @@ import (
 	"maps"
 	"math"
 	"path/filepath"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -38,7 +37,7 @@ type Group struct {
 	mu        sync.Mutex
 	seen      map[keys.PublicKey]uint64          // the last entry looked at, per author
 	unread    map[keys.PublicKey]map[uint64]bool // entries looked at that couldn't be opened yet (no key)
-	epochs    int                                // epoch keys held when unread was last checked
+	epochs    map[roster.ID]bool                 // epoch keys held when unread was last checked
 	roles     map[keys.PublicKey]roster.Role     // the members when last checked
 	rosterLen int                                // the roster's size when last checked
 	gen       uint64                             // bumped by every change to save
@@ -120,26 +119,40 @@ var ErrHeldPending = errors.New("app: earlier posts are still held")
 func (g *Group) repost(ctx context.Context) {
 	g.saveMu.Lock() // no save between a post going back and the list shrinking
 	defer g.saveMu.Unlock()
-	g.mu.Lock()
-	held := slices.Clone(g.unposted)
-	g.mu.Unlock()
-	done := 0
-	for _, h := range held {
-		if _, err := g.n.Repost(ctx, h); err != nil {
-			break
+	for {
+		g.mu.Lock()
+		if len(g.unposted) == 0 {
+			g.mu.Unlock()
+			return
 		}
-		done++
+		h := g.unposted[0]
+		g.mu.Unlock()
+		queued, err := g.n.Repost(ctx, h)
+		if err != nil && !permanent(err) {
+			return // waits, and later ones behind it, to keep the order
+		}
+		g.mu.Lock()
+		g.unposted = g.unposted[1:]
+		g.gen++
+		g.mu.Unlock()
+		if err != nil {
+			g.app.emit(Event{Kind: EventHeldDropped, Group: g.id})
+		}
+		if err == nil && !queued || err != nil {
+			// Appended (signed: saved before the next, so a crash can't
+			// sign it again at its number), or dropped.
+			if s, gen, serr := g.snapshot(ctx); serr == nil && s.write(g.dir) == nil {
+				g.markSaved(gen)
+			}
+		}
 	}
-	if done == 0 {
-		return
-	}
-	g.mu.Lock()
-	g.unposted = g.unposted[done:]
-	g.gen++
-	g.mu.Unlock()
-	if s, err := g.snapshot(ctx); err == nil && s.write(g.dir) == nil {
-		g.markSaved()
-	}
+}
+
+// permanent reports whether Repost refused a post for good: this member's
+// log is forked, it may not post (a mirror, removed), or the post's kind
+// is none it takes.
+func permanent(err error) bool {
+	return errors.Is(err, memberlog.ErrForked) || errors.Is(err, roster.ErrNotAllowed) || errors.Is(err, node.ErrNoSuchKind)
 }
 
 // currentSecret is the group secret me holds that the roster calls
@@ -172,16 +185,17 @@ func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node) *Group {
 		g.roles = rolesOf(r)
 		g.rosterLen = r.Len()
 		epochs := r.Keyring(me).Epochs
-		g.epochs = len(epochs)
+		g.epochs = keySet(epochs)
 		for _, au := range logs.Authors() {
 			l := logs.Log(au)
 			h := l.Head()
 			if h == nil {
 				continue
 			}
-			g.seen[au] = h.Seq // what's held already isn't news, unless it can't be opened yet
-			for seq := uint64(1); seq <= h.Seq; seq++ {
-				if _, ok := message(l.Entry(seq), epochs); !ok {
+			g.seen[au] = h.Seq // what's held already isn't news, unless its key isn't held yet
+			for _, e := range l.Entries() {
+				if _, ok := epochs[e.Epoch]; !ok { // no decrypting: only whether its key is held
+					seq := e.Seq
 					if g.unread[au] == nil {
 						g.unread[au] = map[uint64]bool{}
 					}
@@ -192,6 +206,28 @@ func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node) *Group {
 		return nil
 	})
 	return g
+}
+
+// keySet is the epoch keys held, by the operation that made each.
+func keySet(epochs map[roster.ID]keys.EpochKey) map[roster.ID]bool {
+	out := make(map[roster.ID]bool, len(epochs))
+	for id := range epochs {
+		out[id] = true
+	}
+	return out
+}
+
+// sameKeys reports whether epochs holds exactly the keys in set.
+func sameKeys(epochs map[roster.ID]keys.EpochKey, set map[roster.ID]bool) bool {
+	if len(epochs) != len(set) {
+		return false
+	}
+	for id := range epochs {
+		if !set[id] {
+			return false
+		}
+	}
+	return true
 }
 
 // rolesOf is r's members and roles, or nil if it won't fold.
@@ -437,6 +473,7 @@ func (g *Group) run(ctx context.Context) {
 	tick := time.NewTicker(cfg.Tick)
 	defer tick.Stop()
 	var lastSync, lastDir time.Time
+	g.repost(ctx) // posts held from the last session go back at once
 	for {
 		select {
 		case <-ctx.Done():
@@ -483,6 +520,7 @@ func (g *Group) changed(ctx context.Context) {
 		report := func(au keys.PublicKey, seq uint64) {
 			events = append(events, Event{Kind: EventMessage, Group: g.id, Author: hex.EncodeToString(au[:]), Seq: seq})
 		}
+		newKeys := !sameKeys(epochs, g.epochs)
 		for _, au := range logs.Authors() {
 			l := logs.Log(au)
 			h := l.Head()
@@ -494,8 +532,8 @@ func (g *Group) changed(ctx context.Context) {
 			// Entries looked at before without their key: news once it's
 			// held (a deliver came), so looked at again only then.
 			for seq := range g.unread[au] {
-				if len(epochs) == g.epochs && seq <= h.Seq {
-					break
+				if seq <= h.Seq && !newKeys {
+					continue
 				}
 				if seq > h.Seq {
 					delete(g.unread[au], seq)
@@ -516,7 +554,7 @@ func (g *Group) changed(ctx context.Context) {
 			}
 			g.seen[au] = h.Seq // cut back (a removal, a fork): later ones count again as they show
 		}
-		g.epochs = len(epochs)
+		g.epochs = keySet(epochs)
 		if len(events) > 0 {
 			g.gen++
 		}
@@ -526,16 +564,10 @@ func (g *Group) changed(ctx context.Context) {
 		return
 	}
 	g.mu.Lock()
-	gen, saved := g.gen, g.savedGen
+	dirty := g.gen != g.savedGen
 	g.mu.Unlock()
-	if gen != saved {
-		if err := g.save(ctx); err == nil {
-			g.mu.Lock()
-			if gen > g.savedGen { // only what this save's snapshot covered: a change since stays to save
-				g.savedGen = gen
-			}
-			g.mu.Unlock()
-		}
+	if dirty {
+		_ = g.save(ctx) // marks only what its snapshot covered; a failure is retried at the next tick
 	}
 	for _, e := range events {
 		g.app.emit(e)
@@ -546,33 +578,42 @@ func (g *Group) changed(ctx context.Context) {
 func (g *Group) save(ctx context.Context) error {
 	g.saveMu.Lock()
 	defer g.saveMu.Unlock()
-	s, err := g.snapshot(ctx)
+	s, gen, err := g.snapshot(ctx)
 	if err != nil {
 		return err
 	}
-	return s.write(g.dir)
+	if err := s.write(g.dir); err != nil {
+		return err
+	}
+	g.markSaved(gen)
+	return nil
 }
 
 // snapshot encodes the group's state: the roster, logs and the node's held
 // posts read together (DoHeld), then the posts from the last session not
 // yet back in the node, which come after them. saveMu held.
-func (g *Group) snapshot(ctx context.Context) (snapshot, error) {
+func (g *Group) snapshot(ctx context.Context) (snapshot, uint64, error) {
 	var s snapshot
+	var gen uint64
+	restoring := g.n.Restoring()
 	err := g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
 		g.mu.Lock()
 		held = append(held, g.unposted...)
+		gen = g.gen // what this snapshot covers: changes after it aren't saved by it
 		g.mu.Unlock()
 		var err error
-		s, err = takeSnapshot(r, logs, held)
+		s, err = takeSnapshot(r, logs, held, restoring)
 		return err
 	})
-	return s, err
+	return s, gen, err
 }
 
-// markSaved records that a save covered every change so far.
-func (g *Group) markSaved() {
+// markSaved records that a save covered every change up to gen.
+func (g *Group) markSaved(gen uint64) {
 	g.mu.Lock()
-	g.savedGen = g.gen
+	if gen > g.savedGen {
+		g.savedGen = gen
+	}
 	g.mu.Unlock()
 }
 
@@ -599,7 +640,7 @@ func (g *Group) shutdown() error {
 	g.mu.Unlock()
 	g.saveMu.Lock()
 	defer g.saveMu.Unlock()
-	s, err := takeSnapshot(g.r, g.logs, held)
+	s, err := takeSnapshot(g.r, g.logs, held, g.n.Restoring())
 	if err != nil {
 		return err
 	}

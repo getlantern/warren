@@ -403,6 +403,7 @@ func TestHeldPostsReturn(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw = appendRecord(raw, recHeld, append([]byte{byte(memberlog.App)}, "held text"...))
+	raw = appendRecord(raw, recHeld, append([]byte{0x7f}, "no such kind"...)) // left out at load: it could never be posted
 	if err := os.WriteFile(filepath.Join(gdir, stateFile), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -420,4 +421,46 @@ func TestHeldPostsReturn(t *testing.T) {
 		_, _, _, held, _, err := loadState(gdir)
 		return err == nil && len(held) == 0
 	})
+}
+
+// TestRestoringKept: a group restoring stays so across restarts until the
+// app ends it, and is saved as no longer restoring once it does.
+func TestRestoringKept(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	a, _ := open(t, dir, seed)
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, gdir := g.ID(), g.dir
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(gdir, stateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gdir, stateFile), appendRecord(raw, recRestoring, nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ { // the second open is after a save that didn't end it
+		b, _ := open(t, dir, seed)
+		if g := b.Group(id); g == nil || !g.Restoring() {
+			t.Fatalf("open %d: not restoring", i+1)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, _ := open(t, dir, seed)
+	defer b.Close()
+	if err := b.Group(id).EndRestore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, restoring, err := loadState(gdir); err != nil || restoring {
+		t.Fatalf("still saved restoring after EndRestore (err %v)", err)
+	}
 }

@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/getlantern/warren/group/keys"
@@ -164,13 +165,16 @@ func (n *Node) DoHeld(ctx context.Context, fn func(*roster.Roster, *memberlog.Se
 	})
 }
 
+// ErrNoSuchKind is Repost refusing a post whose kind it doesn't take.
+var ErrNoSuchKind = errors.New("node: no such post kind")
+
 // Repost appends a post TakeHeld handed over, with its kind, as Post would
 // (a blob's announcement stays one: its pieces are still in the store
 // unless the caller deleted them). Only memberlog.App and memberlog.Blob
 // are kinds it takes.
 func (n *Node) Repost(ctx context.Context, h Held) (queued bool, err error) {
 	if h.Kind != memberlog.App && h.Kind != memberlog.Blob {
-		return false, fmt.Errorf("node: no such post kind %d", h.Kind)
+		return false, fmt.Errorf("%w %d", ErrNoSuchKind, h.Kind)
 	}
 	if h.Kind == memberlog.Blob {
 		defer n.publish()() // announcing a blob: no eviction meanwhile, as PublishBlob

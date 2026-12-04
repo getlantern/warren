@@ -33,6 +33,9 @@ const (
 	recEntry = 'e' // a log entry, shown or held past what shows
 	recFork  = 'f' // one entry of a fork proof (two follow each other)
 	recHeld  = 'h' // a held post: its kind byte, then its body
+	// recRestoring marks a group restoring (node.Config.Restored) until
+	// the app ends it, so a restart before then restores too.
+	recRestoring = 'R'
 )
 
 // maxRecord bounds one record read back: an operation or an entry.
@@ -69,7 +72,7 @@ func newLogs(r *roster.Roster) (*memberlog.Set, error) {
 type snapshot []byte
 
 // takeSnapshot encodes r, logs and the held posts.
-func takeSnapshot(r *roster.Roster, logs *memberlog.Set, held []node.Held) (snapshot, error) {
+func takeSnapshot(r *roster.Roster, logs *memberlog.Set, held []node.Held, restoring bool) (snapshot, error) {
 	f, err := r.Fold()
 	if err != nil {
 		return nil, err
@@ -90,6 +93,9 @@ func takeSnapshot(r *roster.Roster, logs *memberlog.Set, held []node.Held) (snap
 	}
 	for _, h := range held {
 		s = appendRecord(s, recHeld, append([]byte{byte(h.Kind)}, h.Body...))
+	}
+	if restoring {
+		s = appendRecord(s, recRestoring, nil)
 	}
 	return s, nil
 }
@@ -127,7 +133,11 @@ func loadState(dir string) (me *keys.Identity, r *roster.Roster, logs *memberlog
 			if len(rec.body) < 1 {
 				return nil, nil, nil, nil, false, errBadState
 			}
-			held = append(held, node.Held{Kind: memberlog.Kind(rec.body[0]), Body: rec.body[1:]})
+			if k := memberlog.Kind(rec.body[0]); k == memberlog.App || k == memberlog.Blob { // others can't be posted: left out
+				held = append(held, node.Held{Kind: k, Body: rec.body[1:]})
+			}
+		case recRestoring:
+			ownDropped = true // restoring when saved: still, until the app ends it
 		}
 	}
 	if len(ops) == 0 {
