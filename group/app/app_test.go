@@ -111,7 +111,13 @@ func open(t *testing.T, dir string, seed netip.AddrPort) (*App, *recorder) {
 
 func eventually(t *testing.T, msg string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(20 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
+	eventuallyFor(t, 20*time.Second, msg, ok)
+}
+
+// eventuallyFor is eventually waiting up to d.
+func eventuallyFor(t *testing.T, d time.Duration, msg string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(d); !ok(); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal(msg)
 		}
@@ -245,7 +251,8 @@ func TestShareAndFetch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the joiner never heard of the shared file", func() bool {
+	// Learned at the joiner's next sync: within one sync interval (30s).
+	eventuallyFor(t, 40*time.Second, "the joiner never heard of the shared file", func() bool {
 		return brec.has(EventMessage, g.Me(), 0)
 	})
 	if err := gb.Fetch(ctx, g.Me(), fileID); err != nil {

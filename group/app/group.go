@@ -34,17 +34,14 @@ type Group struct {
 	r    *roster.Roster
 	logs *memberlog.Set
 
-	mu        sync.Mutex
-	seen      map[keys.PublicKey]uint64          // the last entry looked at, per author
-	unread    map[keys.PublicKey]map[uint64]bool // entries looked at that couldn't be opened yet (no key)
-	epochs    map[roster.ID]bool                 // epoch keys held when unread was last checked
-	roles     map[keys.PublicKey]roster.Role     // the members when last checked
-	rosterLen int                                // the roster's size when last checked
-	logsSeen  uint64                             // the logs' Changes when last checked
-	gen       uint64                             // bumped by every change to save
-	savedGen  uint64                             // the generation the last successful save covered
-	unsaved   bool                               // the node's Unsaved when last checked
-	saveMu    sync.Mutex                         // one save at a time
+	mu      sync.Mutex
+	seen    map[keys.PublicKey]uint64          // the last entry looked at, per author
+	unread  map[keys.PublicKey]map[uint64]bool // entries looked at that couldn't be opened yet (no key)
+	epochs  map[roster.ID]bool                 // epoch keys held when unread was last checked
+	roles   map[keys.PublicKey]roster.Role     // the members when last checked
+	saved   saveMark                           // the state the last successful save wrote
+	unsaved bool                               // the node's Unsaved when last checked
+	saveMu  sync.Mutex                         // one save at a time
 }
 
 // Member is one member of a group, as Members lists it.
@@ -135,7 +132,6 @@ func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node, ref *groupRe
 		g.id = hex.EncodeToString(id[:])
 		g.name = r.Op(id).Name
 		g.roles = rolesOf(r)
-		g.rosterLen = r.Len()
 		epochs := r.Keyring(me).Epochs
 		g.epochs = keySet(epochs)
 		for _, au := range logs.Authors() {
@@ -261,9 +257,6 @@ func (g *Group) EndRestore(ctx context.Context) error {
 // caller's context: what it signed is saved already (node.Config.Wrote);
 // this saves the rest, the restore's end included.
 func (g *Group) signed() {
-	g.mu.Lock()
-	g.gen++
-	g.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = g.changed(ctx) // a failed save is retried at the next tick
@@ -446,23 +439,27 @@ func (g *Group) run(ctx context.Context) {
 // if anything did, or an earlier save didn't cover everything.
 func (g *Group) changed(ctx context.Context) error {
 	var events []Event
-	err := g.n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+	var dirty bool
+	err := g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		if n := r.Len(); n != g.rosterLen {
-			g.rosterLen = n // an invite, a rekey, a deliver: saved, reported only if roles moved
-			g.gen++
-		}
-		if c := logs.Changes(); c != g.logsSeen {
-			g.logsSeen = c // a fork proof, an entry held past a gap: saved though nothing shows
-			g.gen++
-		}
+		dirty = markOf(r, logs, held, g.n.Restoring()) != g.saved
 		if roles := rolesOf(r); roles != nil && !maps.Equal(roles, g.roles) {
 			g.roles = roles
 			events = append(events, Event{Kind: EventMembers, Group: g.id})
 		}
 		for _, e := range logs.Withdrawn() {
 			events = append(events, Event{Kind: EventWithdrawn, Group: g.id, Author: hex.EncodeToString(e.Author[:]), Seq: e.Seq})
+			if !e.Withheld && g.seen[e.Author] >= e.Seq {
+				// Gone, not withheld: what shows from its number on (another
+				// entry there, a fork's head's chain) is news again.
+				g.seen[e.Author] = e.Seq - 1
+				for seq := range g.unread[e.Author] {
+					if seq >= e.Seq {
+						delete(g.unread[e.Author], seq)
+					}
+				}
+			}
 		}
 		epochs := r.Keyring(g.me).Epochs
 		report := func(au keys.PublicKey, seq uint64) {
@@ -503,9 +500,6 @@ func (g *Group) changed(ctx context.Context) error {
 			g.seen[au] = h.Seq // cut back (a removal, a fork): later ones count again as they show
 		}
 		g.epochs = keySet(epochs)
-		if len(events) > 0 {
-			g.gen++
-		}
 		return nil
 	})
 	if err != nil {
@@ -513,7 +507,6 @@ func (g *Group) changed(ctx context.Context) error {
 	}
 	unsaved := g.n.Unsaved() != nil // outside Do, which holds the node
 	g.mu.Lock()
-	dirty := g.gen != g.savedGen
 	if unsaved != g.unsaved {
 		g.unsaved = unsaved
 		if unsaved {
@@ -522,7 +515,7 @@ func (g *Group) changed(ctx context.Context) error {
 	}
 	g.mu.Unlock()
 	if dirty {
-		err = g.save(ctx) // marks only what its snapshot covered; a failure is retried at the next tick
+		err = g.save(ctx) // a failure is retried at the next tick
 	}
 	for _, e := range events {
 		g.app.emit(e)
@@ -548,13 +541,11 @@ func (g *Group) writeState(ctx context.Context) error {
 }
 
 // wrote writes the state file from the roster, logs and the node's held
-// posts, and marks saved the generation it covers. The group held: it is
-// node's Config.Wrote too, called when this device's log gains an entry.
+// posts, and records what it wrote. The group held: it is node's
+// Config.Wrote too, called when this device's log gains an entry, so the
+// save after a post finds nothing left to write.
 func (g *Group) wrote(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
-	restoring := g.n.Restoring() // under the group, as EndRestore clears it: consistent with gen
-	g.mu.Lock()
-	gen := g.gen // what this covers: changes after it aren't saved by it
-	g.mu.Unlock()
+	restoring := g.n.Restoring() // under the group, as EndRestore clears it
 	s, err := takeSnapshot(r, logs, held, restoring)
 	if err == nil {
 		err = s.write(g.dir)
@@ -562,17 +553,25 @@ func (g *Group) wrote(r *roster.Roster, logs *memberlog.Set, held []node.Held) e
 	if err != nil {
 		return err
 	}
-	g.markSaved(gen)
+	g.mu.Lock()
+	g.saved = markOf(r, logs, held, restoring)
+	g.mu.Unlock()
 	return nil
 }
 
-// markSaved records that a save covered every change up to gen.
-func (g *Group) markSaved(gen uint64) {
-	g.mu.Lock()
-	if gen > g.savedGen {
-		g.savedGen = gen
-	}
-	g.mu.Unlock()
+// saveMark is what a save wrote, in brief: the roster only grows, the
+// logs count every change (memberlog.Set.Changes), and the held queue
+// only gains posts at its end or loses them to the log, so a state that
+// differs from a saved one differs in one of these.
+type saveMark struct {
+	roster    int
+	logs      uint64
+	held      int
+	restoring bool
+}
+
+func markOf(r *roster.Roster, logs *memberlog.Set, held []node.Held, restoring bool) saveMark {
+	return saveMark{roster: r.Len(), logs: logs.Changes(), held: len(held), restoring: restoring}
 }
 
 // shutdown takes the group off the host, then saves it, with the posts

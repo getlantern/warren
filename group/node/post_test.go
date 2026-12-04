@@ -1035,3 +1035,23 @@ func TestUnsavedRunsNoSession(t *testing.T) {
 		t.Fatalf("once saved, the peer didn't get the entry: %v", err)
 	}
 }
+
+// TestDuplicateJoinSignsNothing: a second Join of a membership the host
+// runs is refused before its first refresh, so its held posts aren't
+// appended to its logs, nor saved through its Wrote.
+func TestDuplicateJoinSignsNothing(t *testing.T) {
+	x := newGroup(t)
+	h := host(t, network(t, 5))
+	x.join(t, h, x.m1, x.r)
+	logs := memberlogSet(t, x.r)
+	wrote := 0
+	_, err := h.Join(context.Background(), Config{Me: x.m1, Group: x.g, Roster: copyRoster(t, x.r), Logs: logs,
+		Held:  []Held{{Kind: memberlog.App, Body: []byte("held")}},
+		Wrote: func(*roster.Roster, *memberlog.Set, []Held) error { wrote++; return nil }})
+	if !errors.Is(err, ErrJoined) {
+		t.Fatalf("a second membership: %v", err)
+	}
+	if l := logs.Log(x.m1.Public()); wrote != 0 || (l != nil && len(l.Entries()) != 0) {
+		t.Fatalf("the refused join signed: %d saves", wrote)
+	}
+}

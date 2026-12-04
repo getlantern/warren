@@ -4,7 +4,7 @@ package app
 
 import "os"
 
-// syncDir makes a rename in dir durable.
+// syncDir makes a rename or a new link in dir durable.
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
@@ -16,3 +16,5 @@ func syncDir(dir string) error {
 	}
 	return err
 }
+
+func rename(from, to string) error { return os.Rename(from, to) }

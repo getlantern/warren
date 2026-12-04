@@ -71,6 +71,11 @@ type App struct {
 	stop context.CancelFunc
 	wg   sync.WaitGroup
 
+	// joinMu is held from choosing a join's identity until its join
+	// record is written, so joins by one link at once share an identity
+	// to retry with.
+	joinMu sync.Mutex
+
 	mu       sync.Mutex
 	groups   map[string]*Group // by ID
 	closed   bool
@@ -81,7 +86,7 @@ type App struct {
 // DHT, and starts every group kept there.
 func Open(ctx context.Context, cfg Config) (*App, error) {
 	cfg = cfg.withDefaults()
-	if err := os.MkdirAll(filepath.Join(cfg.Dir, groupsDir), 0o700); err != nil {
+	if err := mkdirDurable(filepath.Join(cfg.Dir, groupsDir)); err != nil {
 		return nil, fmt.Errorf("app: opening %s: %w", cfg.Dir, err)
 	}
 	h, err := node.NewHost(cfg.Endpoint)
@@ -199,15 +204,17 @@ func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.joinMu.Lock()
 	me, dir, err := a.joinIdentity(iv)
-	if err != nil {
-		return nil, err
+	var store *content.DirStore
+	if err == nil {
+		store, err = openGroupDir(dir, me)
 	}
-	store, err := openGroupDir(dir, me)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		err = writeAtomic(filepath.Join(dir, joinFile), iv.Key[:])
 	}
-	if err := writeAtomic(filepath.Join(dir, joinFile), iv.Key[:]); err != nil {
+	a.joinMu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	ref := &groupRef{dir: dir}

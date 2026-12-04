@@ -45,7 +45,7 @@ const maxRecord = 1 << 20
 
 // openGroupDir makes dir, saves the identity, and opens its content store.
 func openGroupDir(dir string, me *keys.Identity) (*content.DirStore, error) {
-	if err := os.MkdirAll(filepath.Join(dir, invitesDir), 0o700); err != nil {
+	if err := mkdirDurable(filepath.Join(dir, invitesDir)); err != nil {
 		return nil, err
 	}
 	seed := me.Seed()
@@ -248,6 +248,29 @@ func readRecords(path string) ([]record, error) {
 	return out, nil
 }
 
+// mkdirDurable makes path and any missing parents, syncing the directory
+// each new one was made in, so a power cut can't undo the links (and lose
+// a group's identity with its directory).
+func mkdirDurable(path string) error {
+	path = filepath.Clean(path)
+	if fi, err := os.Stat(path); err == nil {
+		if !fi.IsDir() {
+			return fmt.Errorf("app: %s isn't a directory", path)
+		}
+		return nil
+	}
+	parent := filepath.Dir(path)
+	if parent != path {
+		if err := mkdirDurable(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return syncDir(parent)
+}
+
 // writeAtomic writes data to path through a temporary file and a rename.
 func writeAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
@@ -268,7 +291,7 @@ func writeAtomic(path string, data []byte) error {
 		_ = os.Remove(f.Name())
 		return err
 	}
-	if err := os.Rename(f.Name(), path); err != nil {
+	if err := rename(f.Name(), path); err != nil {
 		_ = os.Remove(f.Name())
 		return err
 	}

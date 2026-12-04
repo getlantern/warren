@@ -569,14 +569,15 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 		}
 		n.queue = append(n.queue, &heldPost{kind: p.Kind, body: append([]byte(nil), p.Body...)})
 	}
+	n.cfg.Held = nil // copied: the caller's buffers aren't kept
 	n.synced = map[keys.PublicKey]bool{}
 	n.life, n.endLife = context.WithCancel(h.ctx)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})
 	}
-	n.mu.Lock()
-	n.refresh()
-	n.mu.Unlock()
+	// Registered before the first refresh, which may append held posts
+	// (and call Config.Wrote): a duplicate is refused before it signs
+	// anything. Not ready until Join ends, so nothing is routed to it.
 	h.mu.Lock()
 	for _, g := range h.groups {
 		if g.cfg.Roster.Group() == cfg.Roster.Group() && g.cfg.Me.Public() == cfg.Me.Public() {
@@ -587,6 +588,9 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	}
 	h.groups = append(h.groups, n)
 	h.mu.Unlock()
+	n.mu.Lock()
+	n.refresh()
+	n.mu.Unlock()
 	// A failed corrective rekey doesn't fail the join: the node stays
 	// Paused, and the next Tick tries again.
 	if _, err := n.tick(ctx); err != nil {

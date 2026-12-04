@@ -628,8 +628,12 @@ func (s *Set) Restore(e *Entry) (bool, error) {
 	if l.cutSeq > 0 && l.bySeq[l.cutSeq] != nil {
 		l.low = l.cutSeq
 		l.anchorDown(&s.gone)
+		l.retop(1, &s.gone) // low moved: what shows past a fork point depends on it
+		return true, nil
 	}
-	l.retop(1, &s.gone)
+	// low didn't move: only what follows e can change. Entries go back
+	// lowest first, so this extends the chain rather than rescanning it.
+	l.retop(e.Seq, &s.gone)
 	return true, nil
 }
 
