@@ -601,7 +601,10 @@ A device restored from a backup must not sign anything until it has fetched
 its own latest roster operations and log head from members; otherwise it
 reuses sequence numbers, which members take as proof its log forked. A
 device that can't reach a member waits (and the app is told) rather than
-signing.
+signing. The app says a node starts from a backup (`node.Config.Restored`):
+it then holds posts, refuses invites and joins, and defers a corrective
+rekey (`node.ErrRestoring`, `Node.Restoring`) until a session with a member
+completes.
 
 ## Open problems
 

@@ -131,6 +131,10 @@ var (
 	// its demotion) doesn't stall it: memberlog shows it withheld, and the
 	// chain goes on.
 	ErrHidden = errors.New("node: own log stalled behind entries that don't show")
+	// ErrRestoring means the node won't sign this yet: it was started from
+	// a backup (Config.Restored) and no session with a member has completed
+	// since (Restoring).
+	ErrRestoring = errors.New("node: restored from a backup, waiting to sync with a member")
 )
 
 // Host owns a warren endpoint and routes its listeners and connections to
@@ -270,6 +274,14 @@ type Config struct {
 	// SessionTimeout), should return when that ends, and nothing is
 	// committed once it has. A retry after a lost answer isn't put to it.
 	Approve func(context.Context, join.Request) bool
+	// Restored says the roster and logs come from a backup, possibly older
+	// than what this member has signed since (docs/groups-design.md,
+	// *Device restore*): until a session with a member completes, which
+	// brings its latest roster operations and log head, the node signs
+	// nothing (Restoring). Posts are held, invites and joins refused, and
+	// a corrective rekey waits; then it carries on, held posts first.
+	// Signing anything else through Do meanwhile is the caller's to avoid.
+	Restored bool
 	// Invites, if set, keeps the invites this node issues, so they are
 	// served again after a restart (pass them back as Issued): each is
 	// saved when issued, and again before a rejoin it answers with the
@@ -378,6 +390,9 @@ type Node struct {
 	// (roster.NeedsRekey): the current keys have reached a key that isn't
 	// a member, so the node publishes nothing until the rekey lands.
 	paused atomic.Bool
+	// restoring: started from a backup (Config.Restored), and no session
+	// with a member has completed since: the node signs nothing.
+	restoring atomic.Bool
 	// queue is the posts held while paused, in order. flushErr is the last
 	// flush's failure, nil once one succeeds. mu held.
 	queue    []*heldPost
@@ -524,6 +539,7 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	n := &Node{h: h, cfg: cfg, listening: map[listenKey]keys.Signer{}, invites: map[keys.PublicKey]*invite{},
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
+	n.restoring.Store(cfg.Restored) // before anything here signs: see Config.Restored
 	n.life, n.endLife = context.WithCancel(h.ctx)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})
@@ -850,7 +866,7 @@ func (n *Node) refresh() {
 	}
 	// A roster that won't fold pauses publishing too: fail closed.
 	n.paused.Store(err != nil || n.cfg.Roster.NeedsRekey(f))
-	if !n.paused.Load() && !n.left.Load() {
+	if !n.paused.Load() && !n.left.Load() && !n.restoring.Load() {
 		n.flush() // after Leave, held posts are the caller's (TakeHeld)
 	}
 	admit := map[keys.PublicKey]bool{}
@@ -1263,6 +1279,10 @@ func (n *Node) session(ctx context.Context, stream net.Conn, c *endpoint.Conn, c
 		n.smu.Lock()
 		n.seen[peer] = sighting{at: n.now(), g: g}
 		n.smu.Unlock()
+		// A completed sync brought this member's latest roster operations
+		// and log head, if the peer holds them: a restored node may sign
+		// again, and the refresh below flushes what it held.
+		n.restoring.Store(false)
 	}
 	n.refresh() // even a failed session may have kept a newcomer's add chain
 	return peer, err
