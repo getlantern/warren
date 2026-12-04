@@ -292,3 +292,132 @@ func TestDirStoreSparse(t *testing.T) {
 		t.Fatal("info")
 	}
 }
+
+// TestDirStoreKeepsUnreadable: a blob whose holdings can't be read is left
+// alone on opening (not listed, not deleted), and shows again once it can
+// be read.
+func TestDirStoreKeepsUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	have := filepath.Join(d.blobDir(b.ID), dirHaveFile)
+	if err := os.Chmod(have, 0); err != nil {
+		t.Fatal(err)
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Has(b.ID, 0) {
+		t.Fatal("an unreadable blob is listed")
+	}
+	if err := again.Put(b, 0, piece(b, 0, 2), nil); err == nil {
+		t.Fatal("a Put overwrote an unreadable blob's holdings")
+	}
+	if err := os.Chmod(have, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	third, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := third.Get(b.ID, 0); err != nil || !bytes.Equal(got, piece(b, 0, 1)) {
+		t.Fatalf("a blob once unreadable, readable again: %v", err)
+	}
+}
+
+// TestDirStoreRecoversReplacement: a Commit over a held blob interrupted
+// between its two renames loses nothing: with the old copy moved aside and
+// nothing in place, opening puts it back; with both, the old goes.
+func TestDirStoreRecoversReplacement(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	dst := d.blobDir(b.ID)
+	if err := os.Rename(dst, dst+oldSuffix); err != nil { // the crash: moved aside, nothing in place
+		t.Fatal(err)
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := again.Get(b.ID, 0); err != nil || !bytes.Equal(got, piece(b, 0, 1)) {
+		t.Fatalf("a blob moved aside by an interrupted commit: %v", err)
+	}
+	if err := os.MkdirAll(dst+oldSuffix, 0o700); err != nil { // the crash: both in place
+		t.Fatal(err)
+	}
+	if _, err := NewDirStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dst + oldSuffix); !os.IsNotExist(err) {
+		t.Fatal("a replaced copy survived opening")
+	}
+}
+
+// TestDirStoreRejectsConflict: a Put describing a held blob differently is
+// refused, and what's held stays, across reopening too.
+func TestDirStoreRejectsConflict(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	other := Blob{ID: b.ID, Size: 3 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(other, 2, piece(other, 2, 2), nil); err == nil {
+		t.Fatal("a conflicting description was taken")
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, ok := again.Info(b.ID); !ok || info != b || !again.Has(b.ID, 0) {
+		t.Fatalf("what's held after a refused conflict: %v %v", info, ok)
+	}
+}
+
+// TestDirStoreSealSizes: blobs of every shape seal, read back, and read
+// back again after reopening: empty, one short piece, one full piece, and
+// several.
+func TestDirStoreSealSizes(t *testing.T) {
+	for _, size := range []int{0, 10, MinPieceSize, 3*MinPieceSize + 1} {
+		dir := t.TempDir()
+		d, err := NewDirStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := random(t, size)
+		s, err := SealTo(d, bytes.NewReader(data), MinPieceSize)
+		if err != nil {
+			t.Fatalf("seal %d bytes: %v", size, err)
+		}
+		for _, store := range []func() *DirStore{func() *DirStore { return d }, func() *DirStore {
+			again, err := NewDirStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return again
+		}} {
+			var back bytes.Buffer
+			if err := Read(store(), s.Announce(nil), &back); err != nil || !bytes.Equal(back.Bytes(), data) {
+				t.Fatalf("read back %d bytes: %v", size, err)
+			}
+		}
+	}
+}

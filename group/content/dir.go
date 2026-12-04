@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -61,18 +62,51 @@ func NewDirStore(dir string) (*DirStore, error) {
 		return nil, fmt.Errorf("content: opening the store: %w", err)
 	}
 	s := &DirStore{root: dir, blobs: map[ID]*dirBlob{}}
-	// A blob directory holding no piece is what a crash left between
+	if err := s.recoverReplacements(); err != nil {
+		return nil, err
+	}
+	// A blob directory with no holdings file is what a crash left between
 	// making it and recording its first piece: nothing lists it, so
-	// nothing would ever delete it.
+	// nothing would ever delete it. One whose files can't be read is left
+	// alone (and not listed): its pieces may be intact.
 	for _, id := range s.blobIDs() {
-		if db := s.load(id); db == nil || len(db.held) == 0 {
-			delete(s.blobs, id)
+		if _, err := os.Stat(filepath.Join(s.blobDir(id), dirHaveFile)); errors.Is(err, os.ErrNotExist) {
 			if err := os.RemoveAll(s.blobDir(id)); err != nil {
 				return nil, fmt.Errorf("content: clearing an unfinished blob: %w", err)
 			}
 		}
 	}
 	return s, nil
+}
+
+// oldSuffix marks a blob directory a Commit moved aside to replace: kept
+// outside tmp until the replacement is in place, so a crash between the
+// two renames loses neither.
+const oldSuffix = ".old"
+
+// recoverReplacements finishes what an interrupted Commit left: a blob
+// directory moved aside with no replacement in place goes back; one whose
+// replacement is in place is removed.
+func (s *DirStore) recoverReplacements() error {
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name, ok := strings.CutSuffix(e.Name(), oldSuffix)
+		if !ok || !e.IsDir() {
+			continue
+		}
+		old, dst := filepath.Join(s.root, e.Name()), filepath.Join(s.root, name)
+		if _, err := os.Stat(dst); errors.Is(err, os.ErrNotExist) {
+			if err := os.Rename(old, dst); err != nil {
+				return fmt.Errorf("content: restoring a blob: %w", err)
+			}
+		} else if err := os.RemoveAll(old); err != nil {
+			return fmt.Errorf("content: clearing a replaced blob: %w", err)
+		}
+	}
+	return nil
 }
 
 // blobIDs lists the blob directories present.
@@ -116,8 +150,11 @@ func (s *DirStore) load(id ID) *dirBlob {
 		return nil
 	}
 	have, err := os.ReadFile(filepath.Join(dir, dirHaveFile))
-	if err != nil || len(have) != int(n+7)/8 {
-		have = make([]byte, (n+7)/8)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		have = make([]byte, (n+7)/8) // made, nothing recorded yet
+	case err != nil || len(have) != int(n+7)/8:
+		return nil // unreadable: not listed, and not overwritten (Put)
 	}
 	db := &dirBlob{info: b, n: n, have: have, held: map[uint32]struct{}{}}
 	for k, byt := range have { // once, at load: not on every call
@@ -162,7 +199,7 @@ func (db *dirBlob) has(i uint32) bool {
 func (s *DirStore) hold(db *dirBlob, i uint32) error {
 	have := append([]byte(nil), db.have...)
 	have[i/8] |= 1 << (i % 8)
-	if err := writeFileAtomic(filepath.Join(s.blobDir(db.info.ID), dirHaveFile), have); err != nil {
+	if err := s.writeAtomic(filepath.Join(s.blobDir(db.info.ID), dirHaveFile), have); err != nil {
 		return fmt.Errorf("content: recording piece %d: %w", i, err)
 	}
 	db.have = have
@@ -183,15 +220,26 @@ func (s *DirStore) Create() (BlobWriter, error) {
 func (s *DirStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	n, err := Pieces(b.Size, b.PieceSize)
+	if err != nil {
+		return err
+	}
+	if i >= n || len(piece) != PieceLen(b.Size, b.PieceSize, i) {
+		return fmt.Errorf("content: piece %d of %d doesn't fit blob %x", i, len(piece), b.ID[:4])
+	}
 	db := s.load(b.ID)
-	if db == nil || db.info != b {
-		var err error
+	switch {
+	case db == nil:
+		if _, err := os.Stat(s.blobDir(b.ID)); err == nil {
+			return fmt.Errorf("content: blob %x is held but can't be read", b.ID[:4])
+		}
 		if db, err = s.create(b); err != nil {
 			return fmt.Errorf("content: storing piece %d: %w", i, err)
 		}
-	}
-	if i >= db.n || len(piece) != PieceLen(b.Size, b.PieceSize, i) {
-		return fmt.Errorf("content: piece %d of %d doesn't fit blob %x", i, len(piece), b.ID[:4])
+	case db.info != b:
+		// One ID, two descriptions: what's held stays (transfer refuses a
+		// conflicting fetch the same way).
+		return fmt.Errorf("content: blob %x is held with another description", b.ID[:4])
 	}
 	dir := s.blobDir(b.ID)
 	f, err := os.OpenFile(filepath.Join(dir, dirDataFile), os.O_RDWR|os.O_CREATE, 0o600)
@@ -211,7 +259,7 @@ func (s *DirStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 		for _, h := range proof {
 			buf = append(buf, h[:]...)
 		}
-		if err := writeFileAtomic(pf, buf); err != nil {
+		if err := s.writeAtomic(pf, buf); err != nil {
 			return err
 		}
 	} else if err := os.Remove(pf); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -400,24 +448,25 @@ func (w *dirWriter) Commit(b Blob) error {
 	defer w.s.mu.Unlock()
 	delete(w.s.blobs, b.ID)
 	dst := w.s.blobDir(b.ID)
-	var old string
+	old := dst + oldSuffix
+	moved := false
 	if _, err := os.Stat(dst); err == nil { // a partial copy, replaced
-		if old, err = os.MkdirTemp(tmp, "old-*"); err != nil {
+		_ = os.RemoveAll(old) // a leftover from an earlier replacement
+		if err := os.Rename(dst, old); err != nil {
 			_ = os.RemoveAll(stage)
-			return err
+			return fmt.Errorf("content: replacing blob %x: %w", b.ID[:4], err)
 		}
-		if err := os.Rename(dst, filepath.Join(old, "blob")); err != nil {
-			_ = os.RemoveAll(stage)
-			_ = os.RemoveAll(old)
-			return err
-		}
+		moved = true
 	}
 	if err := os.Rename(stage, dst); err != nil {
 		_ = os.RemoveAll(stage)
+		if moved {
+			_ = os.Rename(old, dst) // the held copy back; else the next open restores it
+		}
 		return fmt.Errorf("content: committing blob %x: %w", b.ID[:4], err)
 	}
-	if old != "" {
-		_ = os.RemoveAll(old) // else the next open clears tmp
+	if moved {
+		_ = os.RemoveAll(old) // else the next open removes it
 	}
 	return nil
 }
@@ -436,10 +485,11 @@ func (w *dirWriter) cleanup() {
 	_ = os.Remove(w.f.Name())
 }
 
-// writeFileAtomic writes data to path through a temporary file and a
-// rename, so a crash leaves the old content or the new, not a mix.
-func writeFileAtomic(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+// writeAtomic writes data to path through a temporary file in tmp and a
+// rename, so a crash leaves the old content or the new, not a mix, and the
+// temporary file where the next open clears it.
+func (s *DirStore) writeAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Join(s.root, dirTmp), "write-*")
 	if err != nil {
 		return err
 	}
