@@ -99,9 +99,15 @@ type Hub struct {
 	mu       sync.Mutex
 	peers    map[Peer]*session
 	fetch    map[content.ID]*fetch
-	trees    treeCache
-	build    sync.Mutex // one tree rebuild at a time
-	put      sync.Mutex // a fetched piece's check-and-store, so one handler stores it
+	// lastPiece is when each peer last showed progress, of any blob: it
+	// delivered a good piece we asked for, or a busy spell began (its first
+	// request after none outstanding). Kept past its session, so a fetch
+	// removing a peer that left still sees it (peers are a bounded set, a
+	// group's members).
+	lastPiece map[Peer]time.Time
+	trees     treeCache
+	build     sync.Mutex // one tree rebuild at a time
+	put       sync.Mutex // a fetched piece's check-and-store, so one handler stores it
 	// bad is the held pieces known not to verify, left out of bitfields
 	// until repaired, so a peer is refused each at most once, and refused
 	// again without reading it. badMu, a leaf lock, guards it.
@@ -146,7 +152,7 @@ func New(cfg Config) *Hub {
 	if cfg.TreeCache == 0 {
 		cfg.TreeCache = 64
 	}
-	h := &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, bad: map[content.ID]map[uint32]bool{},
+	h := &Hub{cfg: cfg, peers: map[Peer]*session{}, fetch: map[content.ID]*fetch{}, lastPiece: map[Peer]time.Time{}, bad: map[content.ID]map[uint32]bool{},
 		trees: treeCache{max: cfg.TreeCache, trees: map[content.ID]*content.Tree{}, bad: map[content.ID]bool{}}}
 	h.off.Store(cfg.NoServe)
 	h.rate.set(cfg.Rate)
@@ -414,6 +420,22 @@ type serveReq struct {
 	i   uint32
 }
 
+// drop takes s, its peer's live session, off the hub: removed from every
+// fetch while it still stands, so their stall checks see what it had
+// outstanding (Share), then dropped, and the rest asked. mu held; it
+// returns the frames to send.
+func (h *Hub) drop(s *session) []out {
+	for _, ft := range h.fetch {
+		ft.f.RemovePeer(s.peer)
+	}
+	delete(h.peers, s.peer)
+	var msgs []out
+	for _, ft := range h.fetch {
+		msgs = append(msgs, h.pump(ft)...)
+	}
+	return msgs
+}
+
 // live reports whether s is still its peer's session. mu held.
 func (s *session) live() bool { return s.h.peers[s.peer] == s }
 
@@ -578,11 +600,7 @@ func (h *Hub) Serve(ctx context.Context, peer Peer, conn io.ReadWriteCloser) err
 	struck := s.struck
 	var msgs []out
 	if s.live() {
-		delete(h.peers, peer)
-		for _, ft := range h.fetch {
-			ft.f.RemovePeer(peer)
-			msgs = append(msgs, h.pump(ft)...)
-		}
+		msgs = h.drop(s)
 	}
 	h.send(msgs) // under mu: frames go in the order of the changes they carry
 	h.mu.Unlock()
@@ -847,6 +865,9 @@ func (s *session) piece(p piece) error {
 		s.forget(req, k)
 		retry, hasRetry = req, true
 	}
+	// Only a good piece we asked for counts as the peer's progress across
+	// fetches (lastPiece): a replay of one we hold doesn't.
+	settled := ok && (current || hasRetry)
 	if hasRetry && s.live() {
 		s.send(kindCancel, encodeReq(retry))
 	}
@@ -938,6 +959,9 @@ func (s *session) piece(p piece) error {
 				msgs = append(msgs, out{qs, kindCancel, encodeReq(req)})
 			}
 		}
+	}
+	if settled { // after Received checked this fetch's overdue requests
+		h.lastPiece[s.peer] = h.now()
 	}
 	// It also settles a retry this peer was asked while the piece was being
 	// stored, on this session or (if it was replaced) its replacement: the
@@ -1039,6 +1063,14 @@ func (h *Hub) pump(ft *fetch) []out {
 	for _, s := range h.peers {
 		picks := ft.f.NextUpTo(s.peer, sessionRequests-len(s.reqs))
 		cancel(s) // what expiry took back, before a retry takes its place
+		if len(s.reqs) == 0 && len(picks) > 0 {
+			// A busy spell begins: the peer's progress is measured from
+			// now until it delivers, so one sending its first piece isn't
+			// taken for stalled, and one that never does is, a window on.
+			if now := h.now(); now.After(h.lastPiece[s.peer]) {
+				h.lastPiece[s.peer] = now
+			}
+		}
 		for _, i := range picks {
 			k := reqKey{ft.blob.ID, i}
 			if old, ok := s.byPiece[k]; ok { // stale: retire it first
@@ -1437,6 +1469,15 @@ func (h *Hub) Fetch(ctx context.Context, b content.Blob) error {
 	}
 }
 
+// now is the swarm's clock (Config.Swarm.Now), so a session's last piece
+// is timed as its fetches' requests are.
+func (h *Hub) now() time.Time {
+	if h.cfg.Swarm.Now != nil {
+		return h.cfg.Swarm.Now()
+	}
+	return time.Now()
+}
+
 // newFetch begins fetching b, holding the pieces in have. mu held.
 func (h *Hub) newFetch(b content.Blob, n uint32, have *swarm.Bitfield) (*fetch, error) {
 	cfg := h.cfg.Swarm
@@ -1445,6 +1486,26 @@ func (h *Hub) newFetch(b content.Blob, n uint32, have *swarm.Bitfield) (*fetch, 
 	if err != nil {
 		return nil, err
 	}
+	// A peer serves every blob's requests from one queue: other fetches'
+	// requests are ahead of this one's, and their pieces show it isn't
+	// stalled. Called from f's methods, under mu like them.
+	f.Share(func(p Peer) (int64, uint32) {
+		s := h.peers[p]
+		if s == nil {
+			return 0, 0
+		}
+		var n int64
+		var largest uint32
+		for _, k := range s.reqs {
+			if k.id != b.ID {
+				if o := h.fetch[k.id]; o != nil {
+					n += int64(o.blob.PieceSize)
+					largest = max(largest, o.blob.PieceSize)
+				}
+			}
+		}
+		return n, largest
+	}, func(p Peer) time.Time { return h.lastPiece[p] })
 	ft := &fetch{blob: b, f: f, done: make(chan struct{})}
 	if f.Done() {
 		ft.finish(nil)

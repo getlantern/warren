@@ -2810,3 +2810,281 @@ func TestUnlistedBitfieldOfAnotherDescription(t *testing.T) {
 		cancel()
 	}
 }
+
+// TestFetchSharesPeerQueue: a fetch's requests to a peer that's
+// delivering have the time of other blobs' requests outstanding there,
+// which its one queue serves first; a peer's deliveries to another blob
+// show it isn't stalled, and the time of the last one is kept per peer, so
+// a fetch removing the peer after its session is gone still sees it (Hub.drop
+// removes it from fetches first; this checks the record outlives the
+// session); and one delivering nothing gets no extra time from requests it
+// holds elsewhere.
+func TestFetchSharesPeerQueue(t *testing.T) {
+	const piece = content.MaxPieceSize
+	now := time.Unix(1000, 0)
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	a := content.Blob{ID: content.ID{1}, Size: 8 * piece, PieceSize: piece}
+	b := content.Blob{ID: content.ID{2}, Size: 8 * piece, PieceSize: piece}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fa, err := h.newFetch(a, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[a.ID] = fa
+	s.reqs[1], s.reqs[2] = reqKey{a.ID, 0}, reqKey{a.ID, 1} // a's two pieces queued first
+	fetchB := func() *fetch {
+		t.Helper()
+		fb, err := h.newFetch(b, 8, swarm.NewBitfield(8))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fb.f.SetPeer(p, all); err != nil {
+			t.Fatal(err)
+		}
+		if len(fb.f.Next(p)) != 1 {
+			t.Fatal("b asked nothing")
+		}
+		return fb
+	}
+
+	start := now
+	h.lastPiece[p] = now // delivering a's pieces
+	fb := fetchB()
+	now = start.Add(15*time.Second + 64*time.Second + 10*time.Second) // past b's own piece time
+	h.lastPiece[p] = now.Add(-5 * time.Second)
+	fb.f.Next(p)
+	if len(fb.f.Cancels(p)) != 0 || fb.f.Strikes(p) != 0 {
+		t.Fatal("b's request queued behind a's went back or was struck")
+	}
+	// Its session gone, past b's request's time (15 + 3 pieces at MinRate),
+	// with a piece of a delivered 30s ago: removed unstruck.
+	delete(h.peers, p)
+	now = start.Add(15*time.Second + 3*64*time.Second + time.Second)
+	h.lastPiece[p] = now.Add(-30 * time.Second)
+	fb.f.RemovePeer(p)
+	if fb.f.Strikes(p) != 0 {
+		t.Fatal("a peer that left after delivering another blob's piece was struck")
+	}
+
+	// Delivering nothing: requests it holds elsewhere add no time.
+	h.peers[p] = s
+	delete(h.lastPiece, p)
+	start = now
+	fc := fetchB()
+	now = start.Add(15*time.Second + 64*time.Second + time.Second)
+	fc.f.Next(p)
+	if len(fc.f.Cancels(p)) != 1 || fc.f.Strikes(p) != 1 {
+		t.Fatalf("a silent peer's request: cancels/strikes after its own time, strikes %d", fc.f.Strikes(p))
+	}
+}
+
+// TestFetchSharesLargePieceTime: a fetch of small pieces at a peer serving
+// another blob's 4 MiB pieces gives it a large piece's time at MinRate
+// between deliveries, not its own pieces' time: it isn't struck while the
+// peer is mid-way through a large piece.
+func TestFetchSharesLargePieceTime(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	large := content.Blob{ID: content.ID{1}, Size: 8 * content.MaxPieceSize, PieceSize: content.MaxPieceSize}
+	small := content.Blob{ID: content.ID{2}, Size: 8 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fl, err := h.newFetch(large, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[large.ID] = fl
+	s.reqs[1] = reqKey{large.ID, 0} // a 4 MiB piece under way: 64s at MinRate
+	start := now
+	h.lastPiece[p] = start // its previous piece just arrived
+	now = start.Add(16 * time.Second)
+	fs, err := h.newFetch(small, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	fs.f.Next(p)
+	for _, at := range []time.Duration{32, 48, 62} { // past 15s and a 16 KiB piece's time
+		now = start.Add(at * time.Second)
+		fs.f.Next(p)
+		if fs.f.Strikes(p) != 0 || len(fs.f.Cancels(p)) != 0 {
+			t.Fatalf("at %ds, a peer mid-way through a 4 MiB piece elsewhere was struck or lost the request", at)
+		}
+	}
+}
+
+// TestFetchFreshPeerLargePiece: on a fresh session, a large piece asked
+// first (pump) starts the peer's progress clock, so a fetch of small pieces
+// begun while it's on its way isn't struck before the large piece's time
+// at MinRate; a peer that then delivers nothing is struck after it.
+func TestFetchFreshPeerLargePiece(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	large := content.Blob{ID: content.ID{1}, Size: 8 * content.MaxPieceSize, PieceSize: content.MaxPieceSize}
+	small := content.Blob{ID: content.ID{2}, Size: 8 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fl, err := h.newFetch(large, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[large.ID] = fl
+	if err := fl.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	start := now
+	if len(h.pump(fl)) == 0 || len(s.reqs) != 1 { // the first request: a busy spell begins
+		t.Fatal("the large piece wasn't asked")
+	}
+	now = start.Add(16 * time.Second)
+	fs, err := h.newFetch(small, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[small.ID] = fs
+	if err := fs.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	fs.f.Next(p)
+	for _, at := range []time.Duration{32, 48, 62, 78} { // within 15s + 64s of the spell's start
+		now = start.Add(at * time.Second)
+		fs.f.Next(p)
+		if fs.f.Strikes(p) != 0 {
+			t.Fatalf("at %ds, a fresh peer sending its first, large piece was struck", at)
+		}
+	}
+	now = start.Add(15*time.Second + 64*time.Second + 70*time.Second) // nothing delivered
+	fs.f.Next(p)
+	fl.f.Next(p)
+	if fs.f.Strikes(p)+fl.f.Strikes(p) == 0 {
+		t.Fatal("a peer that delivered nothing past its window wasn't struck")
+	}
+}
+
+// TestDropKeepsLargePieceTime: dropping a session removes its peer from
+// every fetch while the session's outstanding requests still count, so a
+// small-piece fetch's overdue request from a peer that delivered recently
+// and was mid-way through a 4 MiB piece elsewhere isn't struck.
+func TestDropKeepsLargePieceTime(t *testing.T) {
+	now := time.Unix(1000, 0)
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	large := content.Blob{ID: content.ID{1}, Size: 8 * content.MaxPieceSize, PieceSize: content.MaxPieceSize}
+	small := content.Blob{ID: content.ID{2}, Size: 8 * content.MinPieceSize, PieceSize: content.MinPieceSize}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fl, err := h.newFetch(large, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[large.ID] = fl
+	fs, err := h.newFetch(small, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[small.ID] = fs
+	if err := fs.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	start := now
+	fs.f.Next(p) // a small piece asked, with nothing outstanding elsewhere yet
+	s.reqs[1] = reqKey{large.ID, 0}
+	now = start.Add(40 * time.Second) // the small request is overdue (15s and 0.25s)
+	h.lastPiece[p] = now.Add(-30 * time.Second)
+	h.drop(s)
+	if fs.f.Strikes(p) != 0 {
+		t.Fatal("a peer dropped mid-way through a 4 MiB piece, 30s after a delivery, was struck")
+	}
+	if h.peers[p] != nil {
+		t.Fatal("the session wasn't dropped")
+	}
+}
+
+// TestSilentPeerLosesSharedTime: a request asked just after a fresh peer's
+// busy spell began gets the time of other blobs' requests queued ahead,
+// but once the peer has delivered nothing for its window that allowance is
+// gone: the request goes back at its own queue's time, struck.
+func TestSilentPeerLosesSharedTime(t *testing.T) {
+	const piece = content.MaxPieceSize
+	now := time.Unix(1000, 0)
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	x := content.Blob{ID: content.ID{1}, Size: 8 * piece, PieceSize: piece}
+	b := content.Blob{ID: content.ID{2}, Size: 8 * piece, PieceSize: piece}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fx, err := h.newFetch(x, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[x.ID] = fx
+	if err := fx.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	start := now
+	h.pump(fx) // the busy spell begins
+	for i := uint32(1); i < 8; i++ {
+		s.reqs[100+i] = reqKey{x.ID, i} // x's other pieces queued too
+	}
+	now = start.Add(time.Second)
+	fb, err := h.newFetch(b, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[b.ID] = fb
+	if err := fb.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	fb.f.Next(p) // its shared time: 15s and nine 4 MiB pieces at MinRate
+	now = start.Add(time.Second + 15*time.Second + 64*time.Second + time.Second) // past its own time and the window
+	fb.f.Next(p)
+	if len(fb.f.Cancels(p)) != 1 || fb.f.Strikes(p) != 1 {
+		t.Fatalf("a silent peer kept its shared time: strikes %d", fb.f.Strikes(p))
+	}
+}
