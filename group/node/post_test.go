@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/getlantern/warren/group/content"
 	"github.com/getlantern/warren/group/keys"
 	"github.com/getlantern/warren/group/memberlog"
 	"github.com/getlantern/warren/group/roster"
@@ -359,11 +360,11 @@ func TestPausedMemberTickDoesntWait(t *testing.T) {
 	}
 }
 
-// TestPostAfterEpochStopsCounting: posts flushed under an admin's
+// TestPostAfterEpochStopsCounting: a post flushed under an admin's
 // corrective rekey that then stops counting (the owner demoted the admin
-// concurrently) are still this member's, and memberlog hides them and
-// everything after. So later posts are refused (ErrHidden), not appended
-// hidden or at a number that would fork the log, and held ones stay held.
+// concurrently) is withheld, and the member's chain goes on past it: a post
+// while paused for the owner's rekey is held, then flushed under it, and
+// later posts append, with no fork.
 func TestPostAfterEpochStopsCounting(t *testing.T) {
 	x := newGroup(t)
 	a := x.admins(t)
@@ -404,12 +405,10 @@ func TestPostAfterEpochStopsCounting(t *testing.T) {
 	if !n.Paused() {
 		t.Fatal("the admin's rekey still counts")
 	}
-	if queued, err := n.Post(ctx, []byte("two")); !errors.Is(err, ErrHidden) || queued {
-		t.Fatalf("a post behind hidden entries: queued %v, %v", queued, err)
+	// Paused for the corrective rekey: a post is held, not refused.
+	if queued, err := n.Post(ctx, []byte("two")); err != nil || !queued {
+		t.Fatalf("a post while paused, behind a withheld entry: queued %v, %v", queued, err)
 	}
-	n.mu.Lock()
-	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("held")})
-	n.mu.Unlock()
 	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
 		_, err := (&roster.Writer{R: r, Me: x.owner}).Rekey()
 		return err
@@ -419,18 +418,89 @@ func TestPostAfterEpochStopsCounting(t *testing.T) {
 	if n.Paused() {
 		t.Fatal("still paused after the owner's rekey")
 	}
-	if queued, err := n.Post(ctx, []byte("three")); !errors.Is(err, ErrHidden) || queued {
+	if queued, err := n.Post(ctx, []byte("three")); err != nil || queued {
 		t.Fatalf("a post after the owner's rekey: queued %v, %v", queued, err)
 	}
+	// The chain went on past the withheld entry: one (withheld), two (the
+	// held post, flushed), three.
 	n.mu.Lock()
 	l := n.cfg.Logs.Log(x.m1.Public())
-	last, fork, ferr := l.Last(), l.Fork(), n.flushErr
+	es, fork, ferr := l.Entries(), l.Fork(), n.flushErr
 	n.mu.Unlock()
-	if last == nil || last.Seq != 1 || fork != nil || ferr != nil {
-		t.Fatalf("the member's own chain: last %v, fork %v, flush %v", last, fork != nil, ferr)
+	if len(es) != 3 || fork != nil || ferr != nil {
+		t.Fatalf("the member's own chain: %d entries, fork %v, flush %v", len(es), fork != nil, ferr)
 	}
-	if h := n.TakeHeld(); len(h) != 1 || string(h[0].Body) != "held" {
+	if !es[0].Withheld || es[1].Withheld || es[2].Withheld {
+		t.Fatalf("withheld: %v %v %v, want only the first", es[0].Withheld, es[1].Withheld, es[2].Withheld)
+	}
+	if h := n.TakeHeld(); len(h) != 0 {
 		t.Fatalf("held %q", h)
+	}
+}
+
+// TestWithheldAnnouncement: a blob announced under an admin's corrective
+// rekey that then stops counting is withheld, so Announcement doesn't find
+// it, though this member holds the epoch key; one announced after, under
+// the owner's rekey, is found.
+func TestWithheldAnnouncement(t *testing.T) {
+	x := newGroup(t)
+	a := x.admins(t)
+	if err := x.expose(x.r); err != nil {
+		t.Fatal(err)
+	}
+	f, err := x.r.Fold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.g = x.r.Keyring(x.owner).Secrets[f.Current]
+	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
+	ctx := context.Background()
+	announce := func(id content.ID) {
+		t.Helper()
+		b, err := (&content.Announcement{ID: id, Size: 1, PieceSize: content.MinPieceSize}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.post(ctx, memberlog.Blob, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stale *roster.Roster
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		stale = r.Clone()
+		_, err := (&roster.Writer{R: r, Me: a}).Rekey()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	early := content.ID{1}
+	announce(early) // under the admin's rekey
+	if _, err := n.Announcement(ctx, x.m1.Public(), early); err != nil {
+		t.Fatalf("the announcement before its epoch stopped counting: %v", err)
+	}
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		o, err := (&roster.Writer{R: stale, Me: x.owner}).SetRole(a.Public(), roster.Member)
+		if err != nil {
+			return err
+		}
+		_, err = r.Add(o)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Announcement(ctx, x.m1.Public(), early); !errors.Is(err, ErrNoAnnouncement) {
+		t.Fatalf("a withheld announcement: %v, want ErrNoAnnouncement", err)
+	}
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		_, err := (&roster.Writer{R: r, Me: x.owner}).Rekey()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	late := content.ID{2}
+	announce(late)
+	if _, err := n.Announcement(ctx, x.m1.Public(), late); err != nil {
+		t.Fatalf("an announcement past the withheld one: %v", err)
 	}
 }
 

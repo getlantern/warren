@@ -374,6 +374,15 @@ it holds the prefix still fills it in. Any member can serve
 another's log, so a member offline for a week catches up from whoever is
 around (unless a rekey happened meanwhile, see *Removal*).
 
+An entry encrypted under an epoch key whose operation stops counting (an
+admin's rekey racing its demotion, say) is **withheld**: members keep it
+in the chain, so the author's later entries still show, but its content
+isn't shown, and the app is told; if the operation counts again, it shows
+again. An entry naming an operation a member doesn't hold yet is refused,
+and sync sends it again once the roster brings the operation; one such
+entry already held (taken before, or anchoring a removed author's log)
+waits, with what follows it.
+
 **Removal and logs.** A removed member's log keeps the entries it wrote
 before removal. The `remove` operation records the head of that log the
 removing admin had seen (sequence number and entry hash), and members accept

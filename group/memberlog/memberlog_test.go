@@ -460,7 +460,9 @@ func TestRemovalThatStopsCounting(t *testing.T) {
 func TestEpochMustCount(t *testing.T) {
 	x := newFixture(t)
 	s := NewSet(x.r.Group())
-	// A rekey by a member doesn't count; an entry under it is refused.
+	// A rekey by a member doesn't count; an entry under it is taken,
+	// withheld, and one naming an operation the roster doesn't hold is
+	// refused.
 	rk := &roster.Op{Group: x.r.Group(), Kind: roster.Rekey, Parents: x.r.Heads(), CommitSecret: [32]byte{1}, CommitEpoch: [32]byte{2}}
 	for _, p := range rk.Parents {
 		rk.Lamport = max(rk.Lamport, x.r.Op(p).Lamport)
@@ -472,8 +474,15 @@ func TestEpochMustCount(t *testing.T) {
 	}
 	f := x.fold(t)
 	e, _ := Write(x.member, x.r.Group(), nil, rk.ID(), keys.EpochKey{3}, App, nil)
-	if _, err := add(s, e, f); !errors.Is(err, ErrUnknownEpoch) {
+	if _, err := add(s, e, f); err != nil {
 		t.Fatalf("an entry under a non-counting rekey: %v", err)
+	}
+	if es := s.Log(x.member.Public()).Entries(); len(es) != 1 || !es[0].Withheld {
+		t.Fatalf("an entry under a non-counting rekey isn't shown withheld: %v", es)
+	}
+	unknown, _ := Write(x.owner, x.r.Group(), nil, roster.ID{9}, keys.EpochKey{3}, App, nil)
+	if _, err := add(s, unknown, f); !errors.Is(err, ErrUnknownEpoch) {
+		t.Fatalf("an entry under an operation the roster doesn't hold: %v", err)
 	}
 }
 
@@ -794,9 +803,11 @@ func TestForkFoundAtCapacity(t *testing.T) {
 	}
 }
 
-// TestEpochThatStopsCountingHides: an entry under an epoch a later fold no
-// longer counts leaves view, with what follows it.
-func TestEpochThatStopsCountingHides(t *testing.T) {
+// TestEpochThatStopsCountingWithholds: entries under an epoch a later fold
+// no longer counts are withheld, reported withdrawn, and the chain goes on
+// past them: a later entry under a counting epoch shows. Back on a fold
+// where the epoch counts, they show again.
+func TestEpochThatStopsCountingWithholds(t *testing.T) {
 	x := newFixture(t)
 	f := x.fold(t)
 	stale := x.stalePair(t, f)
@@ -823,18 +834,40 @@ func TestEpochThatStopsCountingHides(t *testing.T) {
 	if _, err := x.r.Add(rm); err != nil {
 		t.Fatal(err)
 	}
-	update(t, s, x.fold(t))
-	if n := len(s.Log(x.owner.Public()).Entries()); n != 0 {
-		t.Fatalf("%d entries under a no-longer-counting epoch still show", n)
+	full := x.fold(t)
+	update(t, s, full)
+	es := s.Log(x.owner.Public()).Entries()
+	if len(es) != 2 || !es[0].Withheld || !es[1].Withheld {
+		t.Fatalf("entries under a no-longer-counting epoch: %d, not all withheld", len(es))
 	}
-	if n := len(s.Withdrawn()); n != 2 {
-		t.Fatalf("withdrew %d", n)
+	w := s.Withdrawn()
+	if len(w) != 2 || !w[0].Withheld || !w[1].Withheld {
+		t.Fatalf("withdrew %d", len(w))
+	}
+	ol := s.Log(x.owner.Public())
+	for name, e := range map[string]*Entry{"Entry": ol.Entry(1), "Head": ol.Head(), "Last": ol.Last(), "At": s.At(x.owner.Public(), 2)} {
+		if e == nil || !e.Withheld {
+			t.Fatalf("%s hands out a withheld entry unflagged", name)
+		}
+	}
+	// The author writes on, under the epoch that counts: it shows.
+	e3, _ := Write(x.owner, x.r.Group(), e2, x.r.Group(), x.r.Keyring(x.owner).Epochs[x.r.Group()], App, []byte("3"))
+	if _, err := s.Add(e3); err != nil {
+		t.Fatal(err)
+	}
+	es = s.Log(x.owner.Public()).Entries()
+	if len(es) != 3 || es[2].Withheld {
+		t.Fatalf("an entry past withheld ones: %d show", len(es))
 	}
 	// Back on the stale fold, where it counts, they show again.
 	update(t, s, sf)
-	if n := len(s.Log(x.owner.Public()).Entries()); n != 2 {
-		t.Fatalf("%d entries after the epoch counts again", n)
+	for _, e := range s.Log(x.owner.Public()).Entries()[:2] {
+		if e.Withheld {
+			t.Fatal("an entry is withheld after its epoch counts again")
+		}
 	}
+	checkCounts(t, s.Log(x.owner.Public()))
+	update(t, s, full)
 	checkCounts(t, s.Log(x.owner.Public()))
 }
 
@@ -931,8 +964,9 @@ func TestUpdateRefusesForeignFold(t *testing.T) {
 }
 
 // TestRemovedHeadUnderStaleEpoch: a removed author's recorded head under an
-// epoch that stopped counting still anchors the eligible entries below it,
-// so a fresh member shows what one that held them all along shows.
+// epoch that stopped counting anchors the entries below it and shows,
+// withheld, so a fresh member shows what one that held them all along
+// shows.
 func TestRemovedHeadUnderStaleEpoch(t *testing.T) {
 	x := newFixture(t)
 	es := x.chain(t, x.member, 2)
@@ -960,15 +994,16 @@ func TestRemovedHeadUnderStaleEpoch(t *testing.T) {
 		}
 	}
 	l := s.Log(x.member.Public())
-	if n := len(l.Entries()); n != 2 {
-		t.Fatalf("%d entries show, want the 2 under a counting epoch", n)
+	got := l.Entries()
+	if len(got) != 3 || got[0].Withheld || got[1].Withheld || !got[2].Withheld {
+		t.Fatalf("%d entries show, want 3 with the head withheld", len(got))
 	}
 	checkCounts(t, l)
 }
 
-// TestHidingKeepsBounds: entries a fold hides are held ahead within a live
-// log's bounds.
-func TestHidingKeepsBounds(t *testing.T) {
+// TestWithholdingKeepsChain: a long chain under an epoch that stops
+// counting stays visible, withheld, with nothing held ahead.
+func TestWithholdingKeepsChain(t *testing.T) {
 	x := newFixture(t)
 	f := x.fold(t)
 	stale := x.stalePair(t, f)
@@ -997,8 +1032,8 @@ func TestHidingKeepsBounds(t *testing.T) {
 	}
 	update(t, s, x.fold(t))
 	l := s.Log(x.owner.Public())
-	if l.top != 0 || l.ahead() > MaxAhead {
-		t.Fatalf("after the epoch stopped counting: top %d, %d bytes held ahead", l.top, l.ahead())
+	if l.top != 80 || l.ahead() != 0 || len(l.withheld) != 80 {
+		t.Fatalf("after the epoch stopped counting: top %d, %d withheld, %d bytes held ahead", l.top, len(l.withheld), l.ahead())
 	}
 	checkCounts(t, l)
 }
@@ -1042,7 +1077,12 @@ func TestLiftReportsOnlyWhatShowed(t *testing.T) {
 	x := newFixture(t)
 	es := x.chain(t, x.member, 3)
 	allowed := map[uint64]bool{1: true}
-	l := newLog(x.member.Public(), func(e *Entry) bool { return allowed[e.Seq] })
+	l := newLog(x.member.Public(), func(e *Entry) showing {
+		if allowed[e.Seq] {
+			return show
+		}
+		return wait
+	})
 	var gone []*Entry
 	for _, e := range es {
 		if _, err := l.add(e, &gone); err != nil {

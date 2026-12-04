@@ -1350,3 +1350,62 @@ func TestMirrorRefetchesDamaged(t *testing.T) {
 		t.Fatal("a blob with a piece known bad counts as whole")
 	}
 }
+
+// TestWithheldOwnBlobKept: a blob this member announced under an epoch
+// that then stops counting is still its own: past the budget, eviction
+// takes an unrelated blob and keeps it.
+func TestWithheldOwnBlobKept(t *testing.T) {
+	x := newGroup(t)
+	a := x.admins(t)
+	if err := x.expose(x.r); err != nil {
+		t.Fatal(err)
+	}
+	f, err := x.r.Fold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.g = x.r.Keyring(x.owner).Secrets[f.Current]
+	stored := int64(content.PieceLen(content.DefaultPieceSize, content.DefaultPieceSize, 0))
+	n := x.joinWith(t, host(t, network(t, 5)), x.m1, x.r, func(c *Config) { c.Budget = stored })
+	ctx := context.Background()
+	var stale *roster.Roster
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		stale = r.Clone()
+		_, err := (&roster.Writer{R: r, Me: a}).Rekey()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, own := publishData(t, n, content.DefaultPieceSize) // under the admin's rekey
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		o, err := (&roster.Writer{R: stale, Me: x.owner}).SetRole(a.Public(), roster.Member)
+		if err != nil {
+			return err
+		}
+		_, err = r.Add(o)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	other, err := content.SealTo(n.cfg.Store, bytes.NewReader(make([]byte, content.DefaultPieceSize)), content.DefaultPieceSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Tick(ctx); err != nil { // two blobs' worth held, one allowed
+		t.Fatal(err)
+	}
+	held := func(id content.ID) bool { _, ok := n.cfg.Store.Info(id); return ok }
+	if held(other.ID) || !held(own) {
+		t.Fatalf("eviction: unrelated held %v, own (withheld) held %v", held(other.ID), held(own))
+	}
+	// Eviction read the own log at the current fold: the announcement is
+	// withheld, and its withdrawal reported. (Read straight from the Set:
+	// no accessor that would update it first.)
+	n.mu.Lock()
+	es := n.cfg.Logs.Log(x.m1.Public()).Entries()
+	w := n.cfg.Logs.Withdrawn()
+	n.mu.Unlock()
+	if len(es) != 1 || !es[0].Withheld || len(w) != 1 || !w[0].Withheld {
+		t.Fatalf("after eviction, the own log wasn't brought to the fold: %d entries, %d withdrawn", len(es), len(w))
+	}
+}

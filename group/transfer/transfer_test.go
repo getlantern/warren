@@ -3081,7 +3081,7 @@ func TestSilentPeerLosesSharedTime(t *testing.T) {
 	if err := fb.f.SetPeer(p, all); err != nil {
 		t.Fatal(err)
 	}
-	fb.f.Next(p) // its shared time: 15s and nine 4 MiB pieces at MinRate
+	fb.f.Next(p)                                                                 // its shared time: 15s and nine 4 MiB pieces at MinRate
 	now = start.Add(time.Second + 15*time.Second + 64*time.Second + time.Second) // past its own time and the window
 	fb.f.Next(p)
 	if len(fb.f.Cancels(p)) != 1 || fb.f.Strikes(p) != 1 {

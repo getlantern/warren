@@ -194,9 +194,9 @@ func (n *Node) evict(ctx context.Context) error {
 	}
 	keep, err := n.ownBlobs(ctx)
 	if errors.Is(err, errOwnUnknown) {
-		// What's this member's can't all be told (a fork, or an epoch that
-		// stopped counting, hides part of its log): nothing goes until it
-		// can, since any blob might be its only copy of one it published.
+		// What's this member's can't all be told (a fork, or a gap, hides
+		// part of its log): nothing goes until it can, since any blob might
+		// be its only copy of one it published.
 		// Over budget for a while is the lesser harm, and the cause passes.
 		return nil
 	}
@@ -260,8 +260,9 @@ func (n *Node) evict(ctx context.Context) error {
 }
 
 // errOwnUnknown means ownBlobs can't tell everything this member
-// published: some of its own log is hidden (an epoch that stopped
-// counting, a fork) or can't be opened. Eviction then waits.
+// published: some of its own log is hidden (a fork, a gap) or can't be
+// opened. Eviction then waits. Withheld entries (an epoch that stopped
+// counting) are its own still, and open with the key it holds.
 var errOwnUnknown = errors.New("node: this member's own blobs can't all be told")
 
 // ownBlobs is the blobs this member announced, in its log or held to go
@@ -271,6 +272,15 @@ var errOwnUnknown = errors.New("node: this member's own blobs can't all be told"
 func (n *Node) ownBlobs(ctx context.Context) (map[content.ID]bool, error) {
 	own := map[content.ID]bool{}
 	err := n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		// The own log as the roster now shows it, as other readers see it
+		// (Announcement): a stale view could miss a change in what shows.
+		f, err := r.Fold()
+		if err != nil {
+			return errOwnUnknown
+		}
+		if err := n.updateLogs(r, logs, f); err != nil {
+			return err
+		}
 		for _, h := range n.queue {
 			if h.kind != memberlog.Blob {
 				continue

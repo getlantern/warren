@@ -162,8 +162,8 @@ func (n *Node) updateLogs(r *roster.Roster, logs *memberlog.Set, f *roster.Resul
 
 // ownLog reports why nothing appended to this member's own log now would
 // show: memberlog.ErrForked if it's forked, ErrHidden if it holds entries
-// past what shows (under an epoch that stopped counting, say, or past a
-// gap: an entry after the head would fork against them), or if it's short
+// past what shows (past a gap, say: an entry after the head would fork
+// against them), or if it's short
 // of entries it has held (a removal's cut dropped them, and the removal
 // stopped counting: peers may keep them); nil if something would. logs must
 // have been given the current fold. mu held.

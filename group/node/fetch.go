@@ -97,6 +97,9 @@ func (n *Node) Announcement(ctx context.Context, author keys.PublicKey, id conte
 			if e == nil {
 				return nil
 			}
+			if e.Withheld {
+				continue // its epoch stopped counting: not an announcement to act on
+			}
 			key, ok := epochs[e.Epoch]
 			if !ok {
 				continue
