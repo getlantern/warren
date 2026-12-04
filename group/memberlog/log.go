@@ -424,8 +424,9 @@ func NewSet(group roster.ID) *Set {
 func (s *Set) Log(author keys.PublicKey) *Log { return s.logs[author] }
 
 // Withdrawn returns, and forgets, the entries the app had been shown and
-// should withdraw: past a removal's cutoff, off its head's chain, or at or
-// past a fork point.
+// should withdraw: past a removal's cutoff, off its head's chain, at or
+// past a fork point, or withheld (flagged so) since its epoch stopped
+// counting.
 func (s *Set) Withdrawn() []*Entry {
 	g := make([]*Entry, len(s.gone))
 	for i, e := range s.gone {
@@ -446,9 +447,11 @@ func (s *Set) writer(author keys.PublicKey) bool {
 	return removed && s.lastRole[author] != roster.Mirror
 }
 
-// eligible reports whether e may show under the current fold: its author
-// may write, and its epoch counts. A fold that changes either hides e and
-// what follows it, and a later one can show them again.
+// eligible reports how e may show under the current fold: it shows if its
+// author may write and its epoch counts; it is withheld, the chain going on
+// past it, if its epoch's operation is held but doesn't count; otherwise
+// it waits, with what follows it (its author can't write, or its epoch's
+// operation isn't held). A later fold can change any of these.
 func (s *Set) eligible(e *Entry) showing {
 	switch {
 	case !s.writer(e.Author):

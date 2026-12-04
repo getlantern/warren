@@ -62,10 +62,12 @@ type Entry struct {
 	Nonce [chacha20poly1305.NonceSizeX]byte
 	Box   []byte // the sealed kind and body
 	Sig   []byte
-	// Withheld isn't part of the entry: a Log or Set sets it on the copies
-	// it hands out when the entry's epoch stopped counting (its rekey was
-	// dropped, say). The chain goes on past it, but its content isn't to be
-	// shown; it shows again if the epoch counts again.
+	// Withheld isn't part of the entry: the app's accessors (Log's Entries,
+	// Entry, Head and Last, Set's At, and Withdrawn for one that just became
+	// so) set it on the copies they hand out when the entry's epoch stopped
+	// counting (its rekey was dropped, say). The chain goes on past it, but
+	// its content isn't to be shown; it shows again if the epoch counts
+	// again. Copies for sync or proof (Serve, Fork) leave it false.
 	Withheld bool
 	id       ID
 }
