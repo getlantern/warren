@@ -332,10 +332,81 @@ func TestDirStoreKeepsUnreadable(t *testing.T) {
 	}
 }
 
-// TestDirStoreRecoversReplacement: a Commit over a held blob interrupted
-// between its two renames loses nothing: with the old copy moved aside and
-// nothing in place, opening puts it back; with both, the old goes.
-func TestDirStoreRecoversReplacement(t *testing.T) {
+// TestDirStoreSealFillsHeld: committing a blob already held in part
+// (fetched, say) fills in the missing pieces, keeping those held, and the
+// blob reads back whole, after reopening too.
+func TestDirStoreSealFillsHeld(t *testing.T) {
+	dir := t.TempDir()
+	data := random(t, 3*MinPieceSize+5)
+	scratch := NewMemStore() // to learn the blob's pieces
+	s, err := SealTo(scratch, bytes.NewReader(data), MinPieceSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: s.ID, Size: s.Size, PieceSize: s.PieceSize}
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, _ := scratch.Get(b.ID, 1)
+	if err := d.Put(b, 1, p1, []Hash{{9}}); err != nil { // fetched, with its proof
+		t.Fatal(err)
+	}
+	// The same blob committed whole (sealing gives a fresh key, so the
+	// same pieces come only from the same blob: written here directly).
+	w, err := d.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := Pieces(b.Size, b.PieceSize)
+	for i := range n {
+		p, _ := scratch.Get(b.ID, i)
+		if err := w.Put(i, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Commit(b); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := d.Proof(b.ID, 1); !ok || len(p) != 1 {
+		t.Fatal("filling in lost a held piece's proof")
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back bytes.Buffer
+	if err := Read(again, s.Announce(nil), &back); err != nil || !bytes.Equal(back.Bytes(), data) {
+		t.Fatalf("a blob filled in by sealing: %v", err)
+	}
+	if left, _ := os.ReadDir(filepath.Join(dir, dirTmp)); len(left) != 0 {
+		t.Fatalf("filling in left %d temporary files", len(left))
+	}
+}
+
+// TestDirStoreRetriesUnfinished: a blob directory a failed create left (no
+// description, nothing recorded) doesn't block storing the blob, on the
+// open store.
+func TestDirStoreRetriesUnfinished(t *testing.T) {
+	d, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: MinPieceSize, PieceSize: MinPieceSize}
+	if err := os.MkdirAll(filepath.Join(d.blobDir(b.ID), dirProofsDir), 0o700); err != nil { // as a failed create leaves it
+		t.Fatal(err)
+	}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatalf("storing after a failed create: %v", err)
+	}
+	if !d.Has(b.ID, 0) {
+		t.Fatal("not held")
+	}
+}
+
+// TestDirStoreKeepsMalformed: a blob whose holdings file is malformed is
+// left alone, unlisted, and refuses Puts rather than overwriting it.
+func TestDirStoreKeepsMalformed(t *testing.T) {
 	dir := t.TempDir()
 	d, err := NewDirStore(dir)
 	if err != nil {
@@ -345,25 +416,22 @@ func TestDirStoreRecoversReplacement(t *testing.T) {
 	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
 		t.Fatal(err)
 	}
-	dst := d.blobDir(b.ID)
-	if err := os.Rename(dst, dst+oldSuffix); err != nil { // the crash: moved aside, nothing in place
+	have := filepath.Join(d.blobDir(b.ID), dirHaveFile)
+	if err := os.WriteFile(have, []byte{1, 2, 3}, 0o600); err != nil { // the wrong length
 		t.Fatal(err)
 	}
 	again, err := NewDirStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := again.Get(b.ID, 0); err != nil || !bytes.Equal(got, piece(b, 0, 1)) {
-		t.Fatalf("a blob moved aside by an interrupted commit: %v", err)
+	if again.Has(b.ID, 0) || len(again.Blobs()) != 0 {
+		t.Fatal("a malformed blob is listed")
 	}
-	if err := os.MkdirAll(dst+oldSuffix, 0o700); err != nil { // the crash: both in place
-		t.Fatal(err)
+	if err := again.Put(b, 0, piece(b, 0, 2), nil); err == nil {
+		t.Fatal("a Put overwrote a malformed blob")
 	}
-	if _, err := NewDirStore(dir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(dst + oldSuffix); !os.IsNotExist(err) {
-		t.Fatal("a replaced copy survived opening")
+	if raw, _ := os.ReadFile(have); !bytes.Equal(raw, []byte{1, 2, 3}) {
+		t.Fatal("a malformed holdings file was changed")
 	}
 }
 
