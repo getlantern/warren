@@ -678,8 +678,9 @@ invites it issued, and its content (`content.DirStore`).
 Whatever this device signs is saved before any peer can read it: the
 node calls `node.Config.Wrote` with the group held whenever its own log
 gains an entry. If that save fails, the node signs nothing more
-(`node.ErrUnsaved`) until a retry succeeds, so a restart never forgets an
-entry a peer holds and signs another at its number. Posts held while
+(`node.ErrUnsaved`) and runs no session, either way, until a retry
+succeeds, so no peer holds an entry a restart would forget and sign
+again at its number. Posts held while
 publishing is paused are saved with the state and handed back to the
 node at the next start (`node.Config.Held`). A restore (`node.Config.Restored`)
 lasts across restarts until the app ends it, and the logs reload as they

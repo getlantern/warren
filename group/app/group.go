@@ -87,7 +87,7 @@ func (a *App) load(ctx context.Context, dir string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	ref := &groupRef{}
+	ref := &groupRef{dir: dir, restoring: ownDropped}
 	cfg := a.nodeConfig(dir, store, ref)
 	cfg.Me, cfg.Roster, cfg.Logs, cfg.Issued = me, r, logs, issued
 	cfg.Group, err = currentSecret(r, me)

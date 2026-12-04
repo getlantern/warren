@@ -297,9 +297,10 @@ type Config struct {
 	// may be), with the posts still held: before any session can read the
 	// entry, so an app can save it before a peer holds what a restart would
 	// forget. The call that appended it succeeds whatever Wrote returns,
-	// but after a failure the node signs no entry (ErrUnsaved, Unsaved)
-	// until Wrote succeeds: it's called again before each attempt, and at
-	// every refresh.
+	// but after a failure the node signs no entry (ErrUnsaved, Unsaved) and
+	// runs no session, either way (a peer would read the entry), until
+	// Wrote succeeds: it's called again before each attempt, before each
+	// session, and at every refresh.
 	Wrote func(r *roster.Roster, logs *memberlog.Set, held []Held) error
 	// Held is posts held for publishing before a restart (TakeHeld,
 	// DoHeld), oldest first: the node starts with them held, appended in
@@ -1285,6 +1286,12 @@ func (n *Node) begin() bool {
 		return false
 	}
 	n.mu.Lock() // held otherwise only by a refresh, briefly
+	if !n.saved(n.cfg.Roster, n.cfg.Logs) {
+		// What this member signed last isn't saved: no peer reads it until
+		// it is, or a restart could forget an entry a peer holds.
+		n.end()
+		return false
+	}
 	return true
 }
 

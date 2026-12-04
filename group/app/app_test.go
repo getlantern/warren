@@ -417,6 +417,11 @@ func TestHeldPostsReturn(t *testing.T) {
 	}
 	again, _ := open(t, dir, seed)
 	defer again.Close()
+	// Appended while the node started, before the app's first tick: saved
+	// already, as an entry rather than held.
+	if _, _, logs, held, _, err := loadState(gdir); err != nil || len(held) != 0 || len(logs.Log(g.me.Public()).Held()) != 1 {
+		t.Fatalf("held posts appended at start weren't saved at once: %d held, err %v", len(held), err)
+	}
 	g2 := again.Group(id)
 	if g2 == nil {
 		t.Fatal("the group isn't back")

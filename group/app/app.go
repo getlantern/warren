@@ -155,7 +155,7 @@ func (a *App) Create(ctx context.Context, name string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	ref := &groupRef{}
+	ref := &groupRef{dir: dir}
 	cfg := a.nodeConfig(dir, store, ref)
 	cfg.Me, cfg.Roster, cfg.Logs = me, r, logs
 	cfg.Group = r.Keyring(me).Secrets[r.Group()]
@@ -210,7 +210,7 @@ func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 	if err := writeAtomic(filepath.Join(dir, joinFile), iv.Key[:]); err != nil {
 		return nil, err
 	}
-	ref := &groupRef{}
+	ref := &groupRef{dir: dir}
 	n, err := a.host.JoinByInvite(ctx, iv, me, name, a.nodeConfig(dir, store, ref))
 	if err != nil {
 		return nil, err
@@ -343,15 +343,25 @@ func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Co
 }
 
 // groupRef is the Group a node's Config.Wrote saves, set once the Group
-// exists: the node starts first. Before then this device signs nothing
-// (posts come through the Group), so there's nothing to save.
-type groupRef struct{ g atomic.Pointer[Group] }
+// exists. The node starts first, and may append posts held before a
+// restart (Config.Held) while it does: those are saved to dir directly,
+// with the restore flag the node started with (only EndRestore, on the
+// running node, changes it).
+type groupRef struct {
+	g         atomic.Pointer[Group]
+	dir       string
+	restoring bool
+}
 
 func (r *groupRef) wrote(ro *roster.Roster, logs *memberlog.Set, held []node.Held) error {
 	if g := r.g.Load(); g != nil {
 		return g.wrote(ro, logs, held)
 	}
-	return nil
+	s, err := takeSnapshot(ro, logs, held, r.restoring)
+	if err != nil {
+		return err
+	}
+	return s.write(r.dir)
 }
 
 func (a *App) emit(e Event) {

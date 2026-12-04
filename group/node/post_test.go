@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -988,5 +989,49 @@ func TestConfigHeld(t *testing.T) {
 	})
 	if strings.Join(got, ",") != "one,two,three" {
 		t.Fatalf("appended %v", got)
+	}
+}
+
+// TestUnsavedRunsNoSession: while what a member signed isn't saved, it
+// runs no session either way, so no peer holds an entry a restart would
+// forget; once saved, the peer gets it.
+func TestUnsavedRunsNoSession(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var fail atomic.Bool
+	fail.Store(true)
+	a.mu.Lock()
+	a.cfg.Wrote = func(*roster.Roster, *memberlog.Set, []Held) error {
+		if fail.Load() {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	a.mu.Unlock()
+	if _, err := a.Post(ctx, []byte("unsaved")); err != nil {
+		t.Fatal(err)
+	}
+	has := func() bool {
+		var ok bool
+		_ = b.Do(ctx, func(_ *roster.Roster, logs *memberlog.Set) error {
+			l := logs.Log(x.m1.Public())
+			ok = l != nil && len(l.Entries()) == 1
+			return nil
+		})
+		return ok
+	}
+	if err := b.Call(ctx, x.m1.Public()); err == nil || has() {
+		t.Fatalf("a peer synced an unsaved entry (call %v)", err)
+	}
+	if err := a.Call(ctx, x.m2.Public()); !errors.Is(err, ErrBusy) || has() {
+		t.Fatalf("an unsaved member called out: %v", err)
+	}
+	fail.Store(false)
+	if err := b.Call(ctx, x.m1.Public()); err != nil || !has() {
+		t.Fatalf("once saved, the peer didn't get the entry: %v", err)
 	}
 }
