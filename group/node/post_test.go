@@ -719,10 +719,11 @@ func postAfterCut(t *testing.T, gap bool) {
 }
 
 // TestRestoredNodeWaitsToSign: a node restored from a backup taken before
-// its member wrote entries 2 and 3 signs nothing until a session with a
-// member completes: a post is held, an invite refused (ErrRestoring); then
-// the sync brings back entries 2 and 3, and the held post lands at 4, with
-// no fork. Unrestored, the same post would fork the log at 2.
+// its member wrote entries 2 and 3 signs nothing until the app ends the
+// restore: a post is held, an invite refused (ErrRestoring); a sync brings
+// back entries 2 and 3 and is listed (Synced) but doesn't end it; then
+// EndRestore lands the held post at 4, with no fork. Unrestored, the same
+// post would fork the log at 2.
 func TestRestoredNodeWaitsToSign(t *testing.T) {
 	seed := network(t, 10)
 	x := newGroup(t)
@@ -768,8 +769,25 @@ func TestRestoredNodeWaitsToSign(t *testing.T) {
 	if err := b.Call(ctx, x.owner.Public()); err != nil {
 		t.Fatal(err)
 	}
+	// A completed sync doesn't end it (the peer could have missed entries
+	// 2 and 3): it's listed for the app, which ends it.
+	if !b.Restoring() {
+		t.Fatal("a sync ended the restore")
+	}
+	if s := b.Synced(); len(s) != 1 || s[0] != x.owner.Public() {
+		t.Fatalf("synced %v, want the owner", s)
+	}
+	b.mu.Lock()
+	held := len(b.queue)
+	b.mu.Unlock()
+	if held != 1 {
+		t.Fatalf("%d held before EndRestore, want 1", held)
+	}
+	if err := b.EndRestore(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if b.Restoring() {
-		t.Fatal("still restoring after a completed session")
+		t.Fatal("still restoring after EndRestore")
 	}
 	b.mu.Lock()
 	l := b.cfg.Logs.Log(x.m1.Public())

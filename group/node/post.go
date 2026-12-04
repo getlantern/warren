@@ -17,11 +17,39 @@ import (
 func (n *Node) Paused() bool { return n.paused.Load() }
 
 // Restoring reports whether the node, started from a backup
-// (Config.Restored), is waiting to complete a session with a member before
-// it signs anything: posts are held meanwhile, and invites, joins and a
-// corrective rekey wait (ErrRestoring). An app tells its user it's waiting
-// to reach the group.
+// (Config.Restored), is waiting for the app to end the restore
+// (EndRestore) before it signs anything: posts are held meanwhile,
+// invites, joins and a corrective rekey wait (ErrRestoring), and nothing
+// is evicted. An app tells its user it's catching up with the group.
 func (n *Node) Restoring() bool { return n.restoring.Load() }
+
+// Synced is the members a session completed with while restoring, each of
+// which sent what it holds of this member's roster operations and log: the
+// app ends the restore (EndRestore) once it judges those enough, say the
+// owner, or a few members. One that missed this member's latest entries
+// can't tell, so a single sync may not be.
+func (n *Node) Synced() []keys.PublicKey {
+	n.smu.Lock()
+	defer n.smu.Unlock()
+	out := make([]keys.PublicKey, 0, len(n.synced))
+	for k := range n.synced {
+		out = append(out, k)
+	}
+	return out
+}
+
+// EndRestore ends a restore (Config.Restored): the node signs again, and
+// appends the posts it held, in order. It's a no-op on a node that isn't
+// restoring.
+func (n *Node) EndRestore(ctx context.Context) error {
+	if !n.restoring.Load() {
+		return nil
+	}
+	return n.Do(ctx, func(*roster.Roster, *memberlog.Set) error {
+		n.restoring.Store(false) // Do's refresh flushes the held posts
+		return nil
+	})
+}
 
 // Post appends an app entry, body, to this member's own log under the
 // current epoch key. While publishing is paused, the node is restoring

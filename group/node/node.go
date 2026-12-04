@@ -132,8 +132,8 @@ var (
 	// chain goes on.
 	ErrHidden = errors.New("node: own log stalled behind entries that don't show")
 	// ErrRestoring means the node won't sign this yet: it was started from
-	// a backup (Config.Restored) and no session with a member has completed
-	// since (Restoring).
+	// a backup (Config.Restored), and the app hasn't ended the restore
+	// (EndRestore).
 	ErrRestoring = errors.New("node: restored from a backup, waiting to sync with a member")
 )
 
@@ -276,11 +276,13 @@ type Config struct {
 	Approve func(context.Context, join.Request) bool
 	// Restored says the roster and logs come from a backup, possibly older
 	// than what this member has signed since (docs/groups-design.md,
-	// *Device restore*): until a session with a member completes, which
-	// brings its latest roster operations and log head, the node signs
-	// nothing (Restoring). Posts are held, invites and joins refused, and
-	// a corrective rekey waits; then it carries on, held posts first.
-	// Signing anything else through Do meanwhile is the caller's to avoid.
+	// *Device restore*): the node signs nothing (Restoring) until the app
+	// calls EndRestore, once it judges it has this member's latest roster
+	// operations and log head (from the members Synced lists; a member
+	// that missed them can't tell, so one sync may not be enough). Posts
+	// are held, invites and joins refused, a corrective rekey waits, and
+	// nothing is evicted; then it carries on, held posts first. Signing
+	// anything else through Do meanwhile is the caller's to avoid.
 	Restored bool
 	// Invites, if set, keeps the invites this node issues, so they are
 	// served again after a restart (pass them back as Issued): each is
@@ -390,9 +392,11 @@ type Node struct {
 	// (roster.NeedsRekey): the current keys have reached a key that isn't
 	// a member, so the node publishes nothing until the rekey lands.
 	paused atomic.Bool
-	// restoring: started from a backup (Config.Restored), and no session
-	// with a member has completed since: the node signs nothing.
+	// restoring: started from a backup (Config.Restored), and the app
+	// hasn't ended it (EndRestore): the node signs nothing. synced is the
+	// members a session completed with meanwhile (smu).
 	restoring atomic.Bool
+	synced    map[keys.PublicKey]bool
 	// queue is the posts held while paused, in order. flushErr is the last
 	// flush's failure, nil once one succeeds. mu held.
 	queue    []*heldPost
@@ -540,6 +544,7 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.restoring.Store(cfg.Restored) // before anything here signs: see Config.Restored
+	n.synced = map[keys.PublicKey]bool{}
 	n.life, n.endLife = context.WithCancel(h.ctx)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})
@@ -1278,11 +1283,10 @@ func (n *Node) session(ctx context.Context, stream net.Conn, c *endpoint.Conn, c
 	if err == nil {
 		n.smu.Lock()
 		n.seen[peer] = sighting{at: n.now(), g: g}
+		if n.restoring.Load() {
+			n.synced[peer] = true // for the app to judge the restore by (Synced)
+		}
 		n.smu.Unlock()
-		// A completed sync brought this member's latest roster operations
-		// and log head, if the peer holds them: a restored node may sign
-		// again, and the refresh below flushes what it held.
-		n.restoring.Store(false)
 	}
 	n.refresh() // even a failed session may have kept a newcomer's add chain
 	return peer, err

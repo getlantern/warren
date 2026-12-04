@@ -272,6 +272,11 @@ var errOwnUnknown = errors.New("node: this member's own blobs can't all be told"
 func (n *Node) ownBlobs(ctx context.Context) (map[content.ID]bool, error) {
 	own := map[content.ID]bool{}
 	err := n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		if n.restoring.Load() {
+			// Restored from a backup: the own log may lack announcements
+			// made since, of blobs the store holds.
+			return errOwnUnknown
+		}
 		// The own log as the roster now shows it, as other readers see it
 		// (Announcement): a stale view could miss a change in what shows.
 		f, err := r.Fold()
