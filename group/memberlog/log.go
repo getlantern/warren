@@ -58,6 +58,8 @@ type Log struct {
 	bySeq  map[uint64]*Entry
 	top    uint64 // the visible chain is 1..top
 	fork   *ForkProof
+	// changes counts what changes the log holds, shared with its Set.
+	changes *uint64
 	// held and shown are the box bytes of every held entry and of the
 	// visible ones, so what is held ahead of the chain costs nothing to
 	// read however far past the window it lies.
@@ -78,8 +80,8 @@ type Log struct {
 	peak uint64
 }
 
-func newLog(author keys.PublicKey, status func(*Entry) showing) *Log {
-	return &Log{author: author, bySeq: map[uint64]*Entry{}, status: status, withheld: map[uint64]bool{}}
+func newLog(author keys.PublicKey, status func(*Entry) showing, changes *uint64) *Log {
+	return &Log{author: author, bySeq: map[uint64]*Entry{}, status: status, withheld: map[uint64]bool{}, changes: changes}
 }
 
 // showing is how an entry may show under the roster.
@@ -269,6 +271,7 @@ func (l *Log) ahead() int { return l.held - l.shown }
 
 // put stores e.
 func (l *Log) put(e *Entry) {
+	*l.changes++
 	l.bySeq[e.Seq] = e
 	l.held += len(e.Box)
 	l.peak = max(l.peak, e.Seq)
@@ -277,6 +280,7 @@ func (l *Log) put(e *Entry) {
 // drop removes the entry at seq, reporting it in gone if it was visible.
 func (l *Log) drop(seq uint64, gone *[]*Entry) {
 	if e := l.bySeq[seq]; e != nil {
+		*l.changes++
 		if seq <= l.top {
 			*gone = append(*gone, e)
 			l.shown -= len(e.Box)
@@ -313,6 +317,7 @@ func (l *Log) add(e *Entry, gone *[]*Entry) (bool, error) {
 	}
 	if p != nil {
 		l.fork = p // every proof found here lies below the known point
+		*l.changes++
 		l.retop(l.top+1, gone)
 		l.trim() // what the fork hid is held ahead; the proof keeps its own
 		return false, ErrForked
@@ -425,7 +430,15 @@ type Set struct {
 	dropped  map[roster.ID]bool             // held key-making ops that don't count
 	lastRole map[keys.PublicKey]roster.Role // each key's last counting role
 	cutoffs  map[keys.PublicKey]cutoff      // each removed key's cutoff
+
+	// changes counts changes to what the logs hold (Changes).
+	changes uint64
 }
+
+// Changes counts changes to what the logs hold: entries stored or
+// dropped, visible or not, and fork proofs taken. A caller saving the logs
+// saves again when it moves, whether or not anything the app sees did.
+func (s *Set) Changes() uint64 { return s.changes }
 
 type cutoff struct {
 	seq  uint64
@@ -572,7 +585,7 @@ func (s *Set) Add(e *Entry) (bool, error) {
 	}
 	l := s.logs[e.Author]
 	if l == nil {
-		l = newLog(e.Author, s.eligible)
+		l = newLog(e.Author, s.eligible, &s.changes)
 		s.logs[e.Author] = l
 	}
 	s.apply(e.Author, l)
@@ -596,7 +609,7 @@ func (s *Set) Restore(e *Entry) (bool, error) {
 	}
 	l := s.logs[e.Author]
 	if l == nil {
-		l = newLog(e.Author, s.eligible)
+		l = newLog(e.Author, s.eligible, &s.changes)
 		s.logs[e.Author] = l
 	}
 	s.apply(e.Author, l)
@@ -627,11 +640,14 @@ func (s *Set) Restore(e *Entry) (bool, error) {
 func (s *Set) RestorePeak(author keys.PublicKey, peak uint64) {
 	l := s.logs[author]
 	if l == nil {
-		l = newLog(author, s.eligible)
+		l = newLog(author, s.eligible, &s.changes)
 		s.logs[author] = l
 	}
 	s.apply(author, l)
-	l.peak = max(l.peak, peak)
+	if peak > l.peak {
+		l.peak = peak
+		s.changes++
+	}
 }
 
 // AddFork takes a fork proof a peer holds: two entries the author signed
@@ -662,7 +678,9 @@ func (s *Set) addFork(p *ForkProof, local bool) (bool, error) {
 		// prove a fork whatever epoch they name, so a member receiving the
 		// proof after an epoch stopped counting agrees with one that held
 		// it before.
-		if err := s.admits(d); err != nil {
+		if err := s.admits(d); err != nil && (!local || !errors.Is(err, ErrNotWriter)) {
+			// A proof saved here stays though its author no longer writes
+			// (an admission a later fold voided): it may write again.
 			return false, err
 		}
 		es[i] = d
@@ -680,7 +698,7 @@ func (s *Set) addFork(p *ForkProof, local bool) (bool, error) {
 	}
 	l := s.logs[a.Author]
 	if l == nil {
-		l = newLog(a.Author, s.eligible)
+		l = newLog(a.Author, s.eligible, &s.changes)
 		s.logs[a.Author] = l
 	}
 	s.apply(a.Author, l)
@@ -688,6 +706,7 @@ func (s *Set) addFork(p *ForkProof, local bool) (bool, error) {
 		return false, nil
 	}
 	l.fork = &ForkProof{A: a, B: b}
+	*l.changes++
 	l.retop(l.top+1, &s.gone)
 	if !l.removed {
 		l.trim()

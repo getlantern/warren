@@ -40,10 +40,12 @@ type Group struct {
 	epochs    map[roster.ID]bool                 // epoch keys held when unread was last checked
 	roles     map[keys.PublicKey]roster.Role     // the members when last checked
 	rosterLen int                                // the roster's size when last checked
+	logsSeen  uint64                             // the logs' Changes when last checked
 	gen       uint64                             // bumped by every change to save
 	savedGen  uint64                             // the generation the last successful save covered
 	unposted  []node.Held                        // held posts from the last session not yet back in the node, in order
 	unsaved   error                              // why what this device signed last isn't on disk yet, or nil
+	failed    bool                               // a save failed under the node's lock: changed reports it
 	saveMu    sync.Mutex                         // one save at a time, in order
 }
 
@@ -87,7 +89,8 @@ func (a *App) load(ctx context.Context, dir string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := a.nodeConfig(dir, store)
+	ref := &groupRef{}
+	cfg := a.nodeConfig(dir, store, ref)
 	cfg.Me, cfg.Roster, cfg.Logs, cfg.Issued = me, r, logs, issued
 	cfg.Group, err = currentSecret(r, me)
 	if err != nil {
@@ -101,7 +104,7 @@ func (a *App) load(ctx context.Context, dir string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	g := a.newGroup(dir, me, n)
+	g := a.newGroup(dir, me, n, ref)
 	// Posts held when it last closed go back to the node at its first tick
 	// (repost), in order; saved as held meanwhile.
 	g.unposted = held
@@ -142,6 +145,10 @@ func (g *Group) repost(ctx context.Context) {
 		h := g.unposted[0]
 		g.mu.Unlock()
 		queued, err := g.n.Repost(ctx, h)
+		notSaved := errors.Is(err, node.ErrNotSaved) // appended: Wrote recorded why it isn't saved
+		if notSaved {
+			err = nil
+		}
 		if err != nil && !permanent(err) {
 			return // waits, and later ones behind it, to keep the order
 		}
@@ -155,15 +162,10 @@ func (g *Group) repost(ctx context.Context) {
 		if err == nil && !queued || err != nil {
 			// Appended (signed: saved before the next, so a crash can't
 			// sign it again at its number), or dropped.
-			s, gen, serr := g.snapshot(ctx)
-			if serr == nil {
-				serr = s.write(g.dir)
-			}
-			if serr != nil {
+			if serr := g.writeState(ctx); serr != nil {
 				saveErr = serr // the rest wait until it's saved
 				return
 			}
-			g.markSaved(gen)
 		}
 	}
 }
@@ -194,9 +196,10 @@ func currentSecret(r *roster.Roster, me *keys.Identity) (keys.Secret, error) {
 	return keys.Secret{}, errBadState
 }
 
-func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node) *Group {
+func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node, ref *groupRef) *Group {
 	g := &Group{app: a, dir: dir, me: me, n: n, seen: map[keys.PublicKey]uint64{},
 		unread: map[keys.PublicKey]map[uint64]bool{}}
+	defer ref.g.Store(g) // once its fields are set: Wrote reads them
 	_ = n.Do(context.Background(), func(r *roster.Roster, logs *memberlog.Set) error {
 		g.r, g.logs = r, logs
 		id := r.Group()
@@ -301,6 +304,9 @@ func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) 
 		return false, err
 	}
 	queued, err = g.n.Post(ctx, text)
+	if errors.Is(err, node.ErrNotSaved) {
+		queued, err = false, nil // appended; saving it is retried, and nothing more signed till then
+	}
 	if err == nil {
 		g.signed()
 	}
@@ -391,6 +397,9 @@ func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string,
 		return "", false, err
 	}
 	cid, queued, err := g.n.PublishBlob(ctx, r, meta)
+	if errors.Is(err, node.ErrNotSaved) {
+		queued, err = false, nil // announced; saving it is retried, and nothing more signed till then
+	}
 	if err != nil {
 		return "", false, err
 	}
@@ -572,6 +581,10 @@ func (g *Group) changed(ctx context.Context) error {
 			g.rosterLen = n // an invite, a rekey, a deliver: saved, reported only if roles moved
 			g.gen++
 		}
+		if c := logs.Changes(); c != g.logsSeen {
+			g.logsSeen = c // a fork proof, an entry held past a gap: saved though nothing shows
+			g.gen++
+		}
 		if roles := rolesOf(r); roles != nil && !maps.Equal(roles, g.roles) {
 			g.roles = roles
 			events = append(events, Event{Kind: EventMembers, Group: g.id})
@@ -632,6 +645,13 @@ func (g *Group) changed(ctx context.Context) error {
 	if dirty {
 		err = g.save(ctx) // marks only what its snapshot covered; a failure is retried at the next tick
 	}
+	g.mu.Lock()
+	failed := g.failed
+	g.failed = false
+	g.mu.Unlock()
+	if failed {
+		events = append(events, Event{Kind: EventSaveFailed, Group: g.id})
+	}
 	for _, e := range events {
 		g.app.emit(e)
 	}
@@ -642,34 +662,56 @@ func (g *Group) changed(ctx context.Context) error {
 func (g *Group) save(ctx context.Context) error {
 	g.saveMu.Lock()
 	defer g.saveMu.Unlock()
-	s, gen, err := g.snapshot(ctx)
-	if err != nil {
+	return g.writeState(ctx)
+}
+
+// writeState writes the group's state with the group held (DoHeld), as
+// node's Config.Wrote does: writes happen in the order of what they
+// saw, so an older state never replaces a newer one. saveMu held.
+func (g *Group) writeState(ctx context.Context) error {
+	var gen uint64
+	err := g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
+		var err error
+		gen, err = g.writeLocked(r, logs, held)
 		return err
-	}
-	if err := s.write(g.dir); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	g.markSaved(gen)
 	return nil
 }
 
-// snapshot encodes the group's state: the roster, logs and the node's held
-// posts read together (DoHeld), then the posts from the last session not
-// yet back in the node, which come after them. saveMu held.
-func (g *Group) snapshot(ctx context.Context) (snapshot, uint64, error) {
-	var s snapshot
-	var gen uint64
-	err := g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
-		restoring := g.n.Restoring() // under Do, as EndRestore clears it: consistent with gen below
+// writeLocked writes the state file from the roster, logs and the node's
+// held posts, then the posts from the last session not yet back in the
+// node, which come after them; it returns the generation it covers. The
+// group held.
+func (g *Group) writeLocked(r *roster.Roster, logs *memberlog.Set, held []node.Held) (uint64, error) {
+	restoring := g.n.Restoring() // under the group, as EndRestore clears it: consistent with gen
+	g.mu.Lock()
+	held = append(held, g.unposted...)
+	gen := g.gen // what this covers: changes after it aren't saved by it
+	g.mu.Unlock()
+	s, err := takeSnapshot(r, logs, held, restoring)
+	if err != nil {
+		return 0, err
+	}
+	return gen, s.write(g.dir)
+}
+
+// wrote is node's Config.Wrote: this device's log just gained an entry,
+// which is saved before any peer can read it. A failure is reported by
+// changed, outside the node's lock.
+func (g *Group) wrote(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
+	gen, err := g.writeLocked(r, logs, held)
+	if err != nil {
 		g.mu.Lock()
-		held = append(held, g.unposted...)
-		gen = g.gen // what this snapshot covers: changes after it aren't saved by it
+		g.unsaved, g.failed = err, true
 		g.mu.Unlock()
-		var err error
-		s, err = takeSnapshot(r, logs, held, restoring)
 		return err
-	})
-	return s, gen, err
+	}
+	g.markSaved(gen)
+	return nil
 }
 
 // markSaved records that a save covered every change up to gen, and so

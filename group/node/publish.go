@@ -40,6 +40,10 @@ func (n *Node) PublishBlob(ctx context.Context, r io.Reader, meta []byte) (id co
 	if err == nil {
 		queued, err = n.post(ctx, memberlog.Blob, body)
 	}
+	var notSaved error
+	if errors.Is(err, ErrNotSaved) {
+		notSaved, err = err, nil // announced: kept, and reported after
+	}
 	if err != nil {
 		// Unannounced, its key is gone with s. If it can't be deleted, its
 		// ID comes back with the error, for the caller to retry.
@@ -54,7 +58,7 @@ func (n *Node) PublishBlob(ctx context.Context, r io.Reader, meta []byte) (id co
 		// outlast the pause.
 		n.hub.Advertise(content.Blob{ID: s.ID, Size: s.Size, PieceSize: s.PieceSize})
 	}
-	return s.ID, queued, nil
+	return s.ID, queued, notSaved
 }
 
 // ctxReader reads from r until ctx ends.

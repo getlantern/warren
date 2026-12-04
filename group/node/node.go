@@ -291,6 +291,14 @@ type Config struct {
 	// and deleted once the node drops it (past its join.Invite.Deadline,
 	// or killed by a removal).
 	Invites InviteStore
+	// Wrote, if set, is called with the group held each time this member's
+	// log gains an entry (a post written, or a held post appended once it
+	// may be), with the posts still held: before any session can read the
+	// entry, so an app can save it before a peer holds what a restart would
+	// forget. A failure is returned by Post as ErrNotSaved (the entry was
+	// appended; PublishBlob returns the blob's ID with it, the blob kept),
+	// and stops appending held posts until a later one succeeds.
+	Wrote func(r *roster.Roster, logs *memberlog.Set, held []Held) error
 	// Issued is invites this node issued before a restart, as Invites
 	// saved them, to serve again: ones killed or past their deadline are
 	// dropped (and deleted from Invites) at once.

@@ -562,3 +562,41 @@ func TestSaveFailureStopsSigning(t *testing.T) {
 		t.Fatalf("%d messages, %v", len(msgs), err)
 	}
 }
+
+// TestSecondMembershipRefused: joining a group the App already runs, by
+// another invite, is refused, and the first membership stays.
+func TestSecondMembershipRefused(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := g.Invite(ctx, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := g.Invite(ctx, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bdir := t.TempDir()
+	b, _ := open(t, bdir, seed)
+	defer b.Close()
+	gb, err := b.Join(ctx, first, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Join(ctx, second, "Bob again"); !errors.Is(err, ErrAlreadyMember) {
+		t.Fatalf("a second membership: %v", err)
+	}
+	if got := b.Group(gb.ID()); got != gb || len(b.Groups()) != 1 {
+		t.Fatal("the first membership was replaced")
+	}
+	if dirs, err := os.ReadDir(filepath.Join(bdir, groupsDir)); err != nil || len(dirs) != 1 {
+		t.Fatalf("the second membership's directory stayed: %d, %v", len(dirs), err)
+	}
+}

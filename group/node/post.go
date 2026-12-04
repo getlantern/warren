@@ -107,7 +107,10 @@ func (n *Node) post(ctx context.Context, kind memberlog.Kind, body []byte) (queu
 			n.queue = append(n.queue, held)
 			return nil
 		}
-		return n.write(r, logs, f, key, kind, body)
+		if err := n.write(r, logs, f, key, kind, body); err != nil {
+			return err
+		}
+		return n.wrote(r, logs)
 	})
 	if err != nil || held == nil {
 		return false, err
@@ -157,11 +160,7 @@ func (n *Node) TakeHeld() []Held {
 // neither or both.
 func (n *Node) DoHeld(ctx context.Context, fn func(*roster.Roster, *memberlog.Set, []Held) error) error {
 	return n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
-		h := make([]Held, len(n.queue)) // mu held, as Do holds it
-		for i, p := range n.queue {
-			h[i] = Held{Kind: p.kind, Body: append([]byte(nil), p.body...)}
-		}
-		return fn(r, logs, h)
+		return fn(r, logs, n.heldCopy()) // mu held, as Do holds it
 	})
 }
 
@@ -277,8 +276,37 @@ func (n *Node) flush() {
 		n.queue[0].written = true
 		n.queue[0] = nil // so the backing array doesn't keep the body
 		n.queue = n.queue[1:]
+		if err := n.wrote(r, logs); err != nil {
+			n.flushErr = err // the rest wait until what's written is saved
+			return
+		}
 	}
 	n.flushErr = nil
+}
+
+// ErrNotSaved means Config.Wrote failed for an entry this member's log
+// gained: the entry was appended.
+var ErrNotSaved = errors.New("node: an entry was appended but not saved")
+
+// wrote calls Config.Wrote after this member's log gained an entry. mu
+// held.
+func (n *Node) wrote(r *roster.Roster, logs *memberlog.Set) error {
+	if n.cfg.Wrote == nil {
+		return nil
+	}
+	if err := n.cfg.Wrote(r, logs, n.heldCopy()); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotSaved, err)
+	}
+	return nil
+}
+
+// heldCopy is the held posts, copied. mu held.
+func (n *Node) heldCopy() []Held {
+	h := make([]Held, len(n.queue))
+	for i, p := range n.queue {
+		h[i] = Held{Kind: p.kind, Body: append([]byte(nil), p.body...)}
+	}
+	return h
 }
 
 // correct issues the corrective rekey a paused roster calls for, if n's

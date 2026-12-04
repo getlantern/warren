@@ -272,7 +272,7 @@ func writeAtomic(path string, data []byte) error {
 		_ = os.Remove(f.Name())
 		return err
 	}
-	return nil
+	return syncDir(filepath.Dir(path)) // the rename too, or a power cut can undo it
 }
 
 // inviteStore keeps the invites a node issues as files in dir, one an

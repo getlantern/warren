@@ -1,6 +1,7 @@
 package memberlog
 
 import (
+	"crypto/rand"
 	"errors"
 	"math"
 	"testing"
@@ -1094,7 +1095,7 @@ func TestLiftReportsOnlyWhatShowed(t *testing.T) {
 			return show
 		}
 		return wait
-	})
+	}, new(uint64))
 	var gone []*Entry
 	for _, e := range es {
 		if _, err := l.add(e, &gone); err != nil {
@@ -1372,5 +1373,56 @@ func TestRestoreRefusesPastCutoff(t *testing.T) {
 	}
 	if _, err := s.Restore(es[0]); err != nil || len(s.Log(x.member.Public()).Entries()) != 1 {
 		t.Fatalf("below the cutoff: %v", err)
+	}
+}
+
+// TestChangesCountsHiddenChanges: what the app doesn't see changing still
+// moves Changes: an entry held past a gap, and a fork proof for a log
+// showing nothing.
+func TestChangesCountsHiddenChanges(t *testing.T) {
+	x := newFixture(t)
+	es := x.chain(t, x.member, 3)
+	s := NewSet(x.r.Group())
+	update(t, s, x.fold(t))
+	c := s.Changes()
+	if _, err := s.Add(es[2]); err != nil { // past a gap: hidden
+		t.Fatal(err)
+	}
+	if s.Changes() == c || s.Log(x.member.Public()).Head() != nil {
+		t.Fatal("an entry held past a gap didn't count as a change")
+	}
+	ep, key := x.epoch(t, x.admin)
+	g := x.r.Group()
+	a1, _ := Write(x.admin, g, nil, ep, key, App, []byte("a1"))
+	b1, _ := Write(x.admin, g, nil, ep, key, App, []byte("b1"))
+	c = s.Changes()
+	if ok, err := s.AddFork(&ForkProof{A: a1, B: b1}); !ok || err != nil {
+		t.Fatalf("proof: %v %v", ok, err)
+	}
+	if s.Changes() == c {
+		t.Fatal("a fork proof didn't count as a change")
+	}
+}
+
+// TestRestoreForkOfNonWriter: a proof saved here goes back though its
+// author doesn't write under the fold now (an admission a later fold
+// voided), where a peer's would be refused.
+func TestRestoreForkOfNonWriter(t *testing.T) {
+	x := newFixture(t)
+	ep, key := x.epoch(t, x.admin)
+	g := x.r.Group()
+	stranger, err := keys.NewIdentity(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1, _ := Write(stranger, g, nil, ep, key, App, []byte("a1"))
+	b1, _ := Write(stranger, g, nil, ep, key, App, []byte("b1"))
+	s := NewSet(g)
+	update(t, s, x.fold(t))
+	if _, err := s.AddFork(&ForkProof{A: a1, B: b1}); !errors.Is(err, ErrNotWriter) {
+		t.Fatalf("a peer's proof for a non-writer: %v", err)
+	}
+	if ok, err := s.RestoreFork(&ForkProof{A: a1, B: b1}); !ok || err != nil {
+		t.Fatalf("a saved proof for a non-writer: %v %v", ok, err)
 	}
 }

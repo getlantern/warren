@@ -885,3 +885,50 @@ func TestDoHeld(t *testing.T) {
 		t.Fatal("DoHeld took the held post")
 	}
 }
+
+// TestWroteHook: Config.Wrote sees each entry this member's log gains,
+// held posts appended once they may be included, with the queue as it is
+// after; a failure is ErrNotSaved, and holds the posts behind it until a
+// later call succeeds.
+func TestWroteHook(t *testing.T) {
+	x := newGroup(t)
+	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
+	ctx := context.Background()
+	var calls, shown, held int
+	var fail error
+	n.mu.Lock()
+	n.cfg.Wrote = func(_ *roster.Roster, logs *memberlog.Set, h []Held) error {
+		calls++
+		shown, held = len(logs.Log(x.m1.Public()).Entries()), len(h)
+		return fail
+	}
+	n.mu.Unlock()
+	if _, err := n.Post(ctx, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || shown != 1 || held != 0 {
+		t.Fatalf("after a post: %d calls, %d shown, %d held", calls, shown, held)
+	}
+	fail = errors.New("disk full")
+	if _, err := n.Post(ctx, []byte("b")); !errors.Is(err, ErrNotSaved) {
+		t.Fatalf("a post Wrote failed: %v", err)
+	}
+	n.mu.Lock()
+	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("c")}, &heldPost{kind: memberlog.App, body: []byte("d")})
+	n.mu.Unlock()
+	_ = n.Do(ctx, func(*roster.Roster, *memberlog.Set) error { return nil }) // its refresh flushes
+	n.mu.Lock()
+	left := len(n.queue)
+	n.mu.Unlock()
+	if left != 1 || shown != 3 || held != 1 {
+		t.Fatalf("a failed Wrote didn't hold the rest: %d left, %d shown, %d held at the call", left, shown, held)
+	}
+	fail = nil
+	_ = n.Do(ctx, func(*roster.Roster, *memberlog.Set) error { return nil })
+	n.mu.Lock()
+	left = len(n.queue)
+	n.mu.Unlock()
+	if left != 0 || shown != 4 {
+		t.Fatalf("held posts stayed once Wrote worked: %d left, %d shown", left, shown)
+	}
+}

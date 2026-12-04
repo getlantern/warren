@@ -15,12 +15,14 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/warren/endpoint"
 	"github.com/getlantern/warren/group/content"
 	"github.com/getlantern/warren/group/join"
 	"github.com/getlantern/warren/group/keys"
+	"github.com/getlantern/warren/group/memberlog"
 	"github.com/getlantern/warren/group/node"
 	"github.com/getlantern/warren/group/roster"
 )
@@ -119,6 +121,7 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 			continue
 		}
 		if err := a.add(g); err != nil {
+			_ = g.n.Leave(ctx) // a second membership of a group already running: kept on disk, not run
 			a.loadErrs = append(a.loadErrs, err)
 		}
 	}
@@ -152,7 +155,8 @@ func (a *App) Create(ctx context.Context, name string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := a.nodeConfig(dir, store)
+	ref := &groupRef{}
+	cfg := a.nodeConfig(dir, store, ref)
 	cfg.Me, cfg.Roster, cfg.Logs = me, r, logs
 	cfg.Group = r.Keyring(me).Secrets[r.Group()]
 	n, err := a.host.Join(ctx, cfg)
@@ -160,23 +164,23 @@ func (a *App) Create(ctx context.Context, name string) (*Group, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	return a.started(ctx, dir, me, n, false)
+	return a.started(ctx, dir, me, n, ref, false)
 }
 
 // started saves a group just created or joined and runs it; if it can't
 // be saved, or the App is closing, the group is taken off the host and its
 // directory removed, unless keep: a join's identity may be a member now,
 // and only it can join again by the same invite.
-func (a *App) started(ctx context.Context, dir string, me *keys.Identity, n *node.Node, keep bool) (*Group, error) {
-	g := a.newGroup(dir, me, n)
+func (a *App) started(ctx context.Context, dir string, me *keys.Identity, n *node.Node, ref *groupRef, keep bool) (*Group, error) {
+	g := a.newGroup(dir, me, n, ref)
 	err := g.save(ctx)
 	if err == nil {
 		err = a.add(g)
 	}
 	if err != nil {
 		_ = n.Leave(context.Background())
-		if !keep {
-			_ = os.RemoveAll(dir)
+		if !keep || errors.Is(err, ErrAlreadyMember) {
+			_ = os.RemoveAll(dir) // a second membership isn't run: the first stays
 		}
 		return nil, err
 	}
@@ -206,11 +210,12 @@ func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 	if err := writeAtomic(filepath.Join(dir, joinFile), iv.Key[:]); err != nil {
 		return nil, err
 	}
-	n, err := a.host.JoinByInvite(ctx, iv, me, name, a.nodeConfig(dir, store))
+	ref := &groupRef{}
+	n, err := a.host.JoinByInvite(ctx, iv, me, name, a.nodeConfig(dir, store, ref))
 	if err != nil {
 		return nil, err
 	}
-	return a.started(ctx, dir, me, n, true)
+	return a.started(ctx, dir, me, n, ref, true)
 }
 
 // joinIdentity is the identity to join by invite iv with: the one an
@@ -297,6 +302,9 @@ func (a *App) add(g *Group) error {
 	if a.closed {
 		return ErrClosed
 	}
+	if a.groups[g.ID()] != nil {
+		return fmt.Errorf("%w: %s", ErrAlreadyMember, g.ID())
+	}
 	a.groups[g.ID()] = g
 	a.wg.Add(1)
 	go func() {
@@ -311,6 +319,11 @@ func (a *App) add(g *Group) error {
 // again by Join with the same link; the app may remove others.
 var ErrUnfinished = errors.New("app: group never finished being created or joined")
 
+// ErrAlreadyMember means a group was refused because the App already
+// runs it under another member key: joining a group it's in, by another
+// invite, say. The App runs one membership per group.
+var ErrAlreadyMember = errors.New("app: already a member of the group")
+
 // ErrClosed means the App was closed.
 var ErrClosed = errors.New("app: closed")
 
@@ -324,9 +337,21 @@ func (a *App) dirFor(me *keys.Identity) string {
 
 // nodeConfig is a node's configuration for the group kept in dir, with
 // its content in store and its invites saved beside it.
-func (a *App) nodeConfig(dir string, store content.Store) node.Config {
+func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Config {
 	return node.Config{CallTimeout: a.cfg.CallTimeout, SessionTimeout: a.cfg.SessionTimeout,
-		Store: store, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir)}}
+		Store: store, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir)}, Wrote: ref.wrote}
+}
+
+// groupRef is the Group a node's Config.Wrote saves, set once the Group
+// exists: the node starts first. Before then this device signs nothing
+// (posts come through the Group), so there's nothing to save.
+type groupRef struct{ g atomic.Pointer[Group] }
+
+func (r *groupRef) wrote(ro *roster.Roster, logs *memberlog.Set, held []node.Held) error {
+	if g := r.g.Load(); g != nil {
+		return g.wrote(ro, logs, held)
+	}
+	return nil
 }
 
 func (a *App) emit(e Event) {
