@@ -1,0 +1,262 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	crand "crypto/rand"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/getlantern/warren/dht"
+	"github.com/getlantern/warren/driver"
+	"github.com/getlantern/warren/endpoint"
+	"github.com/getlantern/warren/krpc"
+	"github.com/getlantern/warren/overlay"
+)
+
+var community = overlay.NewKey("fa")
+
+func dhtConfig(readOnly bool) dht.Config {
+	var id krpc.NodeID
+	_, _ = crand.Read(id[:])
+	return dht.Config{
+		ID:           community.Tag(krpc.SecureID(netip.MustParseAddr("127.0.0.1"), id)),
+		Community:    &community,
+		ReadOnly:     readOnly,
+		Unrestricted: true,
+		QueryTimeout: time.Second,
+	}
+}
+
+// network starts DHT routers on loopback and returns a seed address.
+func network(t *testing.T, size int) netip.AddrPort {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var nodes []*driver.Node
+	for i := range size {
+		n, err := driver.Listen("127.0.0.1:0", dhtConfig(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { n.Close() })
+		if i > 0 {
+			_, _ = n.Bootstrap(ctx, []netip.AddrPort{nodes[0].Addr()})
+		}
+		nodes = append(nodes, n)
+	}
+	for _, n := range nodes {
+		_, _ = n.Bootstrap(ctx, []netip.AddrPort{nodes[len(nodes)-1].Addr()})
+	}
+	return nodes[0].Addr()
+}
+
+// recorder collects an App's events.
+type recorder struct {
+	mu     sync.Mutex
+	events []Event
+}
+
+func (r *recorder) add(e Event) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, e)
+}
+
+func (r *recorder) has(kind, author string, seq uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range r.events {
+		if e.Kind == kind && (author == "" || e.Author == author) && (seq == 0 || e.Seq == seq) {
+			return true
+		}
+	}
+	return false
+}
+
+// open starts an App on dir against seed, recording its events.
+func open(t *testing.T, dir string, seed netip.AddrPort) (*App, *recorder) {
+	t.Helper()
+	rec := &recorder{}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	a, err := Open(ctx, Config{
+		Dir:      dir,
+		Endpoint: endpoint.Config{DHT: dhtConfig(true), DHTAddr: "127.0.0.1:0", DataIP: net.IPv4(127, 0, 0, 1)},
+		Seeds:    []netip.AddrPort{seed},
+		OnEvent:  rec.add,
+		Tick:     200 * time.Millisecond, Sync: time.Second, Directory: time.Hour,
+		CallTimeout: 3 * time.Second, SessionTimeout: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, rec
+}
+
+func eventually(t *testing.T, msg string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal(msg)
+		}
+	}
+}
+
+// TestCreateInviteJoin: a group founded on one App takes a second through
+// an invite link; a post from the joiner reaches the founder (an event and
+// a message), and both list the two members.
+func TestCreateInviteJoin(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, arec := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := g.Invite(ctx, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := open(t, t.TempDir(), seed)
+	defer b.Close()
+	gb, err := b.Join(ctx, link, "Bob")
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	if gb.ID() != g.ID() || gb.Name() != "family" {
+		t.Fatalf("joined %s %q, want %s %q", gb.ID(), gb.Name(), g.ID(), "family")
+	}
+	if _, err := gb.Post(ctx, []byte("hello from Bob")); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the founder never heard of the joiner's post", func() bool {
+		return arec.has(EventMessage, gb.Me(), 1)
+	})
+	msgs, err := g.Messages(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range msgs {
+		if m.Author == gb.Me() && string(m.Text) == "hello from Bob" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the founder's messages: %+v", msgs)
+	}
+	for _, grp := range []*Group{g, gb} {
+		members, err := grp.Members(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]string{}
+		for _, m := range members {
+			names[m.Key] = m.Name
+		}
+		if len(members) != 2 || names[gb.Me()] != "Bob" || names[g.Me()] != "Owner" {
+			t.Fatalf("members as %s sees them: %+v", grp.Me(), members)
+		}
+	}
+}
+
+// TestReopenKeepsState: an App closed and opened again on its directory
+// runs the same group, its posts kept, and posts on without forking its
+// log.
+func TestReopenKeepsState(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	a, _ := open(t, dir, seed)
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := g.ID()
+	if _, err := g.Post(ctx, []byte("before")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	again, _ := open(t, dir, seed)
+	defer again.Close()
+	g2 := again.Group(id)
+	if g2 == nil {
+		t.Fatalf("the group isn't back after reopening; have %d", len(again.Groups()))
+	}
+	if _, err := g2.Post(ctx, []byte("after")); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := g2.Messages(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || string(msgs[0].Text) != "before" || string(msgs[1].Text) != "after" || msgs[1].Seq != 2 {
+		t.Fatalf("messages after reopening: %+v", msgs)
+	}
+}
+
+// TestShareAndFetch: a file shared on one App is fetched and read back,
+// byte for byte, on another member's.
+func TestShareAndFetch(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := g.Invite(ctx, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, brec := open(t, t.TempDir(), seed)
+	defer b.Close()
+	gb, err := b.Join(ctx, link, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 300<<10)
+	_, _ = crand.Read(data)
+	fileID, _, err := g.Share(ctx, bytes.NewReader(data), []byte("photo.jpg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the joiner never heard of the shared file", func() bool {
+		return brec.has(EventMessage, g.Me(), 0)
+	})
+	if err := gb.Fetch(ctx, g.Me(), fileID); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	r, err := gb.Open(ctx, g.Me(), fileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got, err := io.ReadAll(r)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read back %d bytes, %v", len(got), err)
+	}
+	msgs, err := gb.Messages(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.File != nil && m.File.ID == fileID && string(m.File.Meta) == "photo.jpg" {
+			return
+		}
+	}
+	t.Fatalf("the joiner's messages don't list the file: %+v", msgs)
+}

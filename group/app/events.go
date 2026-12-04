@@ -1,0 +1,24 @@
+package app
+
+// Event kinds, as Event.Kind carries them: plain strings, so a binding can
+// pass them on as they are.
+const (
+	// EventMessage: a member's log has a new entry (Author, Seq): a post or
+	// a shared file. This device's own entries are reported too.
+	EventMessage = "message"
+	// EventMembers: the roster changed (a member added, removed, or its
+	// role changed).
+	EventMembers = "members"
+	// EventWithdrawn: an entry the app was shown should no longer be
+	// (Author, Seq): its author was removed past it, its log forked, or
+	// its epoch stopped counting (Message.Withheld).
+	EventWithdrawn = "withdrawn"
+)
+
+// Event is something that changed in a group.
+type Event struct {
+	Kind   string
+	Group  string // Group.ID
+	Author string // the entry's author, as Member.Key; for messages
+	Seq    uint64 // the entry's sequence number; for messages
+}

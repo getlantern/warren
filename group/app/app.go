@@ -1,0 +1,248 @@
+// Package app runs private groups for an application: it keeps each
+// group's state in a directory, runs its node (ticks, syncs with members,
+// the directory), and reports what changes. It is the layer an app (a
+// desktop tool, a mobile binding) builds on, over group/node.
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/getlantern/warren/endpoint"
+	"github.com/getlantern/warren/group/content"
+	"github.com/getlantern/warren/group/join"
+	"github.com/getlantern/warren/group/keys"
+	"github.com/getlantern/warren/group/node"
+	"github.com/getlantern/warren/group/roster"
+)
+
+// Config sets up an App.
+type Config struct {
+	// Dir holds every group's state; it is created if need be. One App
+	// must own it.
+	Dir string
+	// Endpoint configures the host's network endpoint (its DHT, its
+	// sockets).
+	Endpoint endpoint.Config
+	// Seeds are DHT nodes to bootstrap from (natprobe.DefaultBootstrap
+	// resolved, say); an invite's hints are tried as well when joining.
+	Seeds []netip.AddrPort
+	// OnEvent, if set, is told what changes (Event), from the App's own
+	// goroutines: it should return quickly.
+	OnEvent func(Event)
+	// Tick is how often each group's node is ticked and checked for
+	// changes (5s if zero); Sync how often it syncs with every member (30s
+	// if zero); Directory how often it writes its directory entry (10m if
+	// zero).
+	Tick, Sync, Directory time.Duration
+	// CallTimeout and SessionTimeout are each node's (node.Config).
+	CallTimeout, SessionTimeout time.Duration
+}
+
+func (c Config) withDefaults() Config {
+	if c.Tick == 0 {
+		c.Tick = 5 * time.Second
+	}
+	if c.Sync == 0 {
+		c.Sync = 30 * time.Second
+	}
+	if c.Directory == 0 {
+		c.Directory = 10 * time.Minute
+	}
+	return c
+}
+
+// App runs the groups kept in a directory on one host.
+type App struct {
+	cfg  Config
+	host *node.Host
+	ctx  context.Context
+	stop context.CancelFunc
+	wg   sync.WaitGroup
+
+	mu     sync.Mutex
+	groups map[string]*Group // by ID
+	closed bool
+}
+
+// Open starts an App on cfg.Dir: it brings up the host, bootstraps the
+// DHT, and starts every group kept there.
+func Open(ctx context.Context, cfg Config) (*App, error) {
+	cfg = cfg.withDefaults()
+	if err := os.MkdirAll(filepath.Join(cfg.Dir, groupsDir), 0o700); err != nil {
+		return nil, fmt.Errorf("app: opening %s: %w", cfg.Dir, err)
+	}
+	h, err := node.NewHost(cfg.Endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("app: starting the host: %w", err)
+	}
+	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}}
+	a.ctx, a.stop = context.WithCancel(context.Background())
+	if len(cfg.Seeds) > 0 {
+		if _, err := h.Endpoint().DHT().Bootstrap(ctx, cfg.Seeds); err != nil {
+			_ = h.Close()
+			return nil, fmt.Errorf("app: bootstrapping the DHT: %w", err)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(cfg.Dir, groupsDir))
+	if err != nil {
+		_ = h.Close()
+		return nil, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		g, err := a.load(ctx, filepath.Join(cfg.Dir, groupsDir, e.Name()))
+		if err != nil {
+			cerr := a.closeAll()
+			return nil, errors.Join(fmt.Errorf("app: loading group %s: %w", e.Name(), err), cerr)
+		}
+		a.add(g)
+	}
+	return a, nil
+}
+
+// Create founds a group named name, with this device as its owner.
+func (a *App) Create(ctx context.Context, name string) (*Group, error) {
+	me, err := keys.NewIdentity(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	r, err := roster.Found(me, name, 1)
+	if err != nil {
+		return nil, err
+	}
+	logs, err := newLogs(r)
+	if err != nil {
+		return nil, err
+	}
+	dir := a.dirFor(me)
+	store, err := openGroupDir(dir, me)
+	if err != nil {
+		return nil, err
+	}
+	cfg := a.nodeConfig(dir, store)
+	cfg.Me, cfg.Roster, cfg.Logs = me, r, logs
+	cfg.Group = r.Keyring(me).Secrets[r.Group()]
+	n, err := a.host.Join(ctx, cfg)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	g := a.newGroup(dir, me, n)
+	if err := g.save(ctx); err != nil {
+		return nil, err
+	}
+	a.add(g)
+	return g, nil
+}
+
+// Join joins the group an invite link is for, as a new member named name.
+func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
+	iv, err := join.ParseLink(link)
+	if err != nil {
+		return nil, err
+	}
+	me, err := keys.NewIdentity(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	dir := a.dirFor(me)
+	store, err := openGroupDir(dir, me)
+	if err != nil {
+		return nil, err
+	}
+	n, err := a.host.JoinByInvite(ctx, iv, me, name, a.nodeConfig(dir, store))
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	g := a.newGroup(dir, me, n)
+	if err := g.save(ctx); err != nil {
+		return nil, err
+	}
+	a.add(g)
+	return g, nil
+}
+
+// Groups lists the groups the App runs.
+func (a *App) Groups() []*Group {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]*Group, 0, len(a.groups))
+	for _, g := range a.groups {
+		out = append(out, g)
+	}
+	return out
+}
+
+// Group returns the group with ID id, or nil.
+func (a *App) Group(id string) *Group {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.groups[id]
+}
+
+// Close stops every group, saving its state, and the host.
+func (a *App) Close() error {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	a.mu.Unlock()
+	return a.closeAll()
+}
+
+func (a *App) closeAll() error {
+	a.stop()
+	a.wg.Wait()
+	var errs []error
+	for _, g := range a.Groups() {
+		errs = append(errs, g.shutdown())
+	}
+	errs = append(errs, a.host.Close())
+	return errors.Join(errs...)
+}
+
+func (a *App) add(g *Group) {
+	a.mu.Lock()
+	a.groups[g.ID()] = g
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		g.run(a.ctx)
+	}()
+}
+
+// dirFor is the directory a membership's state is kept in: named by this
+// device's member key for the group, which a joiner knows before it learns
+// the group's ID.
+func (a *App) dirFor(me *keys.Identity) string {
+	pub := me.Public()
+	return filepath.Join(a.cfg.Dir, groupsDir, hex.EncodeToString(pub[:]))
+}
+
+// nodeConfig is a node's configuration for the group kept in dir, with
+// its content in store and its invites saved beside it.
+func (a *App) nodeConfig(dir string, store content.Store) node.Config {
+	return node.Config{CallTimeout: a.cfg.CallTimeout, SessionTimeout: a.cfg.SessionTimeout,
+		Store: store, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir)}}
+}
+
+func (a *App) emit(e Event) {
+	if a.cfg.OnEvent != nil {
+		a.cfg.OnEvent(e)
+	}
+}
