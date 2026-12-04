@@ -117,6 +117,12 @@ var ErrHeldPending = errors.New("app: earlier posts are still held")
 // once any went back: the node holds or appends them from then on, and
 // saves include what it holds.
 func (g *Group) repost(ctx context.Context) {
+	dropped := 0
+	defer func() { // after saveMu is released: a handler may call back in (EndRestore saves)
+		for ; dropped > 0; dropped-- {
+			g.app.emit(Event{Kind: EventHeldDropped, Group: g.id})
+		}
+	}()
 	g.saveMu.Lock() // no save between a post going back and the list shrinking
 	defer g.saveMu.Unlock()
 	for {
@@ -136,7 +142,7 @@ func (g *Group) repost(ctx context.Context) {
 		g.gen++
 		g.mu.Unlock()
 		if err != nil {
-			g.app.emit(Event{Kind: EventHeldDropped, Group: g.id})
+			dropped++
 		}
 		if err == nil && !queued || err != nil {
 			// Appended (signed: saved before the next, so a crash can't
@@ -595,8 +601,8 @@ func (g *Group) save(ctx context.Context) error {
 func (g *Group) snapshot(ctx context.Context) (snapshot, uint64, error) {
 	var s snapshot
 	var gen uint64
-	restoring := g.n.Restoring()
 	err := g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
+		restoring := g.n.Restoring() // under Do, as EndRestore clears it: consistent with gen below
 		g.mu.Lock()
 		held = append(held, g.unposted...)
 		gen = g.gen // what this snapshot covers: changes after it aren't saved by it
