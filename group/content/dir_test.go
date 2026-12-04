@@ -69,8 +69,8 @@ func TestStoreContract(t *testing.T) {
 			if err := store.Put(b, 0, piece(b, 0, 7), []Hash{}); err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := store.Proof(b.ID, 0); ok {
-				t.Fatal("an empty proof reads back as one")
+			if p, ok := store.Proof(b.ID, 0); !ok || len(p) != 0 {
+				t.Fatalf("an empty proof (a one-piece blob's) read back as %v, %v: it isn't none", p, ok)
 			}
 			if err := store.Put(b, 3, piece(b, 3, 9), nil); err != nil {
 				t.Fatal(err)
@@ -353,8 +353,8 @@ func TestDirStoreKeepsUnreadable(t *testing.T) {
 }
 
 // TestDirStoreSealFillsHeld: committing a blob already held in part
-// (fetched, say) fills in the missing pieces, keeping those held, and the
-// blob reads back whole, after reopening too.
+// (fetched, say) replaces its pieces with the sealed ones (which need no
+// proof), and the blob reads back whole, after reopening too.
 func TestDirStoreSealFillsHeld(t *testing.T) {
 	dir := t.TempDir()
 	data := random(t, 3*MinPieceSize+5)
@@ -388,8 +388,8 @@ func TestDirStoreSealFillsHeld(t *testing.T) {
 	if err := w.Commit(b); err != nil {
 		t.Fatal(err)
 	}
-	if p, ok := d.Proof(b.ID, 1); !ok || len(p) != 1 {
-		t.Fatal("filling in lost a held piece's proof")
+	if _, ok := d.Proof(b.ID, 1); ok {
+		t.Fatal("a fetched piece kept its proof once replaced by the sealed one")
 	}
 	again, err := NewDirStore(dir)
 	if err != nil {
@@ -424,36 +424,6 @@ func TestDirStoreRetriesUnfinished(t *testing.T) {
 	}
 }
 
-// TestDirStoreKeepsMalformed: a blob whose description is malformed is
-// left alone, unlisted, and refuses Puts rather than overwriting it.
-func TestDirStoreKeepsMalformed(t *testing.T) {
-	dir := t.TempDir()
-	d, err := NewDirStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := Blob{ID: ID{7}, Size: MinPieceSize, PieceSize: MinPieceSize}
-	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
-		t.Fatal(err)
-	}
-	have := filepath.Join(d.blobDir(b.ID), dirInfoFile)
-	if err := os.WriteFile(have, []byte{1, 2, 3}, 0o600); err != nil { // the wrong length
-		t.Fatal(err)
-	}
-	again, err := NewDirStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again.Has(b.ID, 0) || len(again.Blobs()) != 0 {
-		t.Fatal("a malformed blob is listed")
-	}
-	if err := again.Put(b, 0, piece(b, 0, 2), nil); err == nil {
-		t.Fatal("a Put overwrote a malformed blob")
-	}
-	if raw, _ := os.ReadFile(have); !bytes.Equal(raw, []byte{1, 2, 3}) {
-		t.Fatal("a malformed description was changed")
-	}
-}
 
 // TestDirStoreRejectsConflict: a Put describing a held blob differently is
 // refused, and what's held stays, across reopening too.
@@ -700,5 +670,32 @@ func TestDirStoreCommitRepairs(t *testing.T) {
 	var back bytes.Buffer
 	if err := Read(d, s.Announce(nil), &back); err != nil || !bytes.Equal(back.Bytes(), data) {
 		t.Fatalf("a damaged piece after recommitting: %v", err)
+	}
+}
+
+// TestDirStoreRepairsDescription: a blob whose description is malformed
+// (cut short) takes the description a Put supplies, keeping its pieces.
+func TestDirStoreRepairsDescription(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.blobDir(b.ID), dirInfoFile), []byte{1, 2, 3, 4, 5}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := again.Put(b, 1, piece(b, 1, 2), nil); err != nil {
+		t.Fatalf("a Put over a malformed description: %v", err)
+	}
+	if got, err := again.Get(b.ID, 0); err != nil || !bytes.Equal(got, piece(b, 0, 1)) {
+		t.Fatalf("a piece kept through the repair: %v", err)
 	}
 }

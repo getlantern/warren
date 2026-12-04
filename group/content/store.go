@@ -79,7 +79,7 @@ func (s *MemStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 		s.blobs[b.ID] = mb
 	}
 	mb.pieces[i] = append([]byte(nil), piece...)
-	if len(proof) > 0 { // an empty proof is none, as DirStore keeps it
+	if proof != nil {
 		mb.proofs[i] = append([]Hash(nil), proof...)
 	} else {
 		delete(mb.proofs, i) // a proof stays with the piece it proves

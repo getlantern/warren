@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -44,7 +46,19 @@ func transient(err error) bool {
 // readFile reads a file opened to share deletion, so a rename over it, or
 // its removal, isn't refused while it's read.
 func readFile(path string) ([]byte, error) {
-	p, err := syscall.UTF16PtrFromString(path)
+	f, err := openShared(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+// openShared opens a file for reading, sharing deletion (os.Open doesn't),
+// and with the long-path prefix os adds for itself, so a path past
+// MAX_PATH opens as it does through os.
+func openShared(path string) (*os.File, error) {
+	p, err := syscall.UTF16PtrFromString(longPath(path))
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +68,18 @@ func readFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	f := os.NewFile(uintptr(h), path)
-	defer f.Close()
-	return io.ReadAll(f)
+	return os.NewFile(uintptr(h), path), nil
+}
+
+// longPath is path made absolute and prefixed \\?\ when it's past
+// MAX_PATH, as the os package does.
+func longPath(path string) string {
+	if len(path) < 248 || strings.HasPrefix(path, `\\`) {
+		return path
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	return `\\?\` + abs
 }

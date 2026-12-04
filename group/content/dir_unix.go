@@ -22,3 +22,5 @@ func rename(from, to string) error { return os.Rename(from, to) }
 func removeAll(path string) error { return os.RemoveAll(path) }
 
 func readFile(path string) ([]byte, error) { return os.ReadFile(path) }
+
+func openShared(path string) (*os.File, error) { return os.Open(path) }
