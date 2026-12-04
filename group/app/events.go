@@ -24,6 +24,6 @@ const (
 type Event struct {
 	Kind   string
 	Group  string // Group.ID
-	Author string // the entry's author, as Member.Key; for messages
-	Seq    uint64 // the entry's sequence number; for messages
+	Author string // the entry's author, as Member.Key; for EventMessage and EventWithdrawn
+	Seq    uint64 // the entry's sequence number; for EventMessage and EventWithdrawn
 }

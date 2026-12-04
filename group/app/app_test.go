@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,9 +67,16 @@ func network(t *testing.T, size int) netip.AddrPort {
 type recorder struct {
 	mu     sync.Mutex
 	events []Event
+	hook   func(Event) // called first, if set, outside mu
 }
 
 func (r *recorder) add(e Event) {
+	r.mu.Lock()
+	hook := r.hook
+	r.mu.Unlock()
+	if hook != nil {
+		hook(e)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.events = append(r.events, e)
@@ -477,6 +485,18 @@ func TestRestoringKept(t *testing.T) {
 	}
 	b, _ := open(t, dir, seed)
 	defer b.Close()
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		// Ended but not saved as ended: EndRestore says so, and calling it
+		// again once saving works saves it.
+		if err := os.Chmod(gdir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		err := b.Group(id).EndRestore(ctx)
+		_ = os.Chmod(gdir, 0o700)
+		if err == nil {
+			t.Fatal("EndRestore hid a failed save")
+		}
+	}
 	if err := b.Group(id).EndRestore(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -557,9 +577,7 @@ func TestSaveFailureStopsSigning(t *testing.T) {
 	if _, err := g.Post(ctx, []byte("signed, not saved")); err != nil {
 		t.Fatal(err)
 	}
-	if !rec.has(EventSaveFailed, "", 0) {
-		t.Fatal("no save-failed event")
-	}
+	eventually(t, "no save-failed event", func() bool { return rec.has(EventSaveFailed, "", 0) })
 	if _, err := g.Post(ctx, []byte("refused")); !errors.Is(err, ErrUnsaved) {
 		t.Fatalf("posted while unsaved: %v", err)
 	}
@@ -610,5 +628,54 @@ func TestSecondMembershipRefused(t *testing.T) {
 	}
 	if dirs, err := os.ReadDir(filepath.Join(bdir, groupsDir)); err != nil || len(dirs) != 1 {
 		t.Fatalf("the second membership's directory stayed: %d, %v", len(dirs), err)
+	}
+}
+
+// TestEventsInOrder: events reach OnEvent one at a time, in the order the
+// App saw them, and OnEvent may call back into the App.
+func TestEventsInOrder(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, rec := open(t, t.TempDir(), seed)
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inside, overlap atomic.Bool
+	rec.mu.Lock()
+	rec.hook = func(Event) {
+		if inside.Swap(true) {
+			overlap.Store(true)
+		}
+		if _, err := g.Messages(ctx); err != nil { // calling back in doesn't deadlock
+			t.Error(err)
+		}
+		inside.Store(false)
+	}
+	rec.mu.Unlock()
+	for i := 0; i < 5; i++ {
+		if _, err := g.Post(ctx, []byte{byte('a' + i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "not every post was reported", func() bool { return rec.has(EventMessage, g.Me(), 5) })
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if overlap.Load() {
+		t.Fatal("OnEvent ran concurrently")
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	var last uint64
+	for _, e := range rec.events {
+		if e.Kind != EventMessage {
+			continue
+		}
+		if e.Seq <= last {
+			t.Fatalf("messages out of order: %d after %d", e.Seq, last)
+		}
+		last = e.Seq
 	}
 }

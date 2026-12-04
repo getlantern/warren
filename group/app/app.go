@@ -38,8 +38,9 @@ type Config struct {
 	// Seeds are DHT nodes to bootstrap from (natprobe.DefaultBootstrap
 	// resolved, say); an invite's hints are tried as well when joining.
 	Seeds []netip.AddrPort
-	// OnEvent, if set, is told what changes (Event), from the App's own
-	// goroutines: it should return quickly.
+	// OnEvent, if set, is told what changes (Event), one event at a time
+	// and in the order the App saw them, from a goroutine of the App's own.
+	// It may call into the App (to read Messages, say), but not Close.
 	OnEvent func(Event)
 	// Tick is how often each group's node is ticked and checked for
 	// changes (5s if zero); Sync how often it syncs with every member (30s
@@ -80,6 +81,14 @@ type App struct {
 	groups   map[string]*Group // by ID
 	closed   bool
 	loadErrs []error
+
+	// Events wait in evQueue for dispatch to hand them to OnEvent, in
+	// order, outside every lock that collects them.
+	evMu     sync.Mutex
+	evCond   *sync.Cond
+	evQueue  []Event
+	evClosed bool
+	evDone   chan struct{}
 }
 
 // Open starts an App on cfg.Dir: it brings up the host, bootstraps the
@@ -104,7 +113,9 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 		_ = h.Close()
 		return nil, err
 	}
-	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}}
+	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}, evDone: make(chan struct{})}
+	a.evCond = sync.NewCond(&a.evMu)
+	go a.dispatch()
 	a.ctx, a.stop = context.WithCancel(context.Background())
 	for _, e := range entries {
 		dir := filepath.Join(cfg.Dir, groupsDir, e.Name())
@@ -299,6 +310,11 @@ func (a *App) closeAll() error {
 		errs = append(errs, g.shutdown())
 	}
 	errs = append(errs, a.host.Close())
+	a.evMu.Lock()
+	a.evClosed = true
+	a.evCond.Broadcast()
+	a.evMu.Unlock()
+	<-a.evDone // every event out before Close returns
 	return errors.Join(errs...)
 }
 
@@ -371,8 +387,35 @@ func (r *groupRef) wrote(ro *roster.Roster, logs *memberlog.Set, held []node.Hel
 	return s.write(r.dir)
 }
 
-func (a *App) emit(e Event) {
-	if a.cfg.OnEvent != nil {
-		a.cfg.OnEvent(e)
+// emit queues events for OnEvent, after any queued before.
+func (a *App) emit(events ...Event) {
+	if a.cfg.OnEvent == nil || len(events) == 0 {
+		return
+	}
+	a.evMu.Lock()
+	a.evQueue = append(a.evQueue, events...)
+	a.evCond.Signal()
+	a.evMu.Unlock()
+}
+
+// dispatch hands queued events to OnEvent, in order, until the App closes
+// and the queue is empty.
+func (a *App) dispatch() {
+	defer close(a.evDone)
+	for {
+		a.evMu.Lock()
+		for len(a.evQueue) == 0 && !a.evClosed {
+			a.evCond.Wait()
+		}
+		batch := a.evQueue
+		a.evQueue = nil
+		closed := a.evClosed
+		a.evMu.Unlock()
+		for _, e := range batch {
+			a.cfg.OnEvent(e)
+		}
+		if closed && len(batch) == 0 {
+			return
+		}
 	}
 }

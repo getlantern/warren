@@ -657,30 +657,40 @@ group's state in a directory, runs each group's node (ticks, syncs with
 members, writes the directory), and reports what changes.
 
 ```go
+// On the founder's device:
 a, err := app.Open(ctx, app.Config{Dir: dataDir, Endpoint: ep, Seeds: seeds, OnEvent: onEvent})
-g, err := a.Create(ctx, "family")            // founded here, this device the owner
-g, err := a.Join(ctx, link, "Alice")          // joined through an invite link
-link, err := g.Invite(ctx, uses, ttl)         // an owner's or admin's
-queued, err := g.Post(ctx, text)              // an app entry in this device's log
-id, queued, err := g.Share(ctx, file, meta)   // a blob, announced in the log; meta encrypted
-members, err := g.Members(ctx)                // names, roles, last seen
-msgs, err := g.Messages(ctx)                  // posts and shared files this device can open
-err = g.Fetch(ctx, author, id)                // a shared file, whole, from every holder
-r, err := g.Open(ctx, author, id)             // read as it's fetched
+g, err := a.Create(ctx, "family")             // founded here, this device the owner
+link, err := g.Invite(ctx, uses, ttl)          // an owner's or admin's; handed out of band
+
+// On a joiner's device, with the link it was handed:
+b, err := app.Open(ctx, app.Config{Dir: otherDir, Endpoint: ep2, Seeds: seeds, OnEvent: onEvent})
+gb, err := b.Join(ctx, link, "Alice")         // joined through the invite link
+
+// On either:
+queued, err := g.Post(ctx, text)               // an app entry in this device's log
+id, queued, err := g.Share(ctx, file, meta)    // a blob, announced in the log; meta encrypted
+members, err := g.Members(ctx)                 // names, roles, last seen
+msgs, err := g.Messages(ctx)                   // posts and shared files this device can open
+err = g.Fetch(ctx, author, id)                 // a shared file, whole, from every holder
+r, err := g.Open(ctx, author, id)              // read as it's fetched
+defer r.Close()                                // once Open succeeds
 ```
 
 Events (`app.Event`: a new message, a roster change, a withdrawn entry,
-a failed save) arrive through `Config.OnEvent`. Each group lives in a
+a failed save) arrive through `Config.OnEvent`, one at a time and in the
+order the App saw them. Each group lives in a
 directory named by this device's member key for it (known before a
 joiner learns the group's ID): its identity, its roster and logs, the
 invites it issued, and its content (`content.DirStore`).
 
-Whatever this device signs is saved before any peer can read it: the
-node calls `node.Config.Wrote` with the group held whenever its own log
-gains an entry. If that save fails, the node signs nothing more
-(`node.ErrUnsaved`) and runs no session, either way, until a retry
-succeeds, so no peer holds an entry a restart would forget and sign
-again at its number. Posts held while
+Every entry this device's own log gains is saved before any peer can
+read it: the node calls `node.Config.Wrote` with the group held when the
+log gains one. If that save fails, the node appends no further entry to
+its log (`node.ErrUnsaved`) and runs no session, either way, until a
+retry succeeds, so no peer holds a log entry a restart would forget and
+sign again at its number. Roster operations (an invite, say) aren't
+gated: re-signing one after a restart makes a different operation, not
+a fork. Posts held while
 publishing is paused are saved with the state and handed back to the
 node at the next start (`node.Config.Held`). A restore (`node.Config.Restored`)
 lasts across restarts until the app ends it, and the logs reload as they

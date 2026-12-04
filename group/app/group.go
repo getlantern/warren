@@ -228,7 +228,7 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) {
 	queued, err = g.n.Post(ctx, text)
 	if err == nil {
-		g.signed()
+		_ = g.signed() // the post itself is saved (Config.Wrote); the rest retries at the next tick
 	}
 	return queued, err
 }
@@ -245,21 +245,25 @@ func (g *Group) Restoring() bool { return g.n.Restoring() }
 // EndRestore lets the device sign again once the app judges it has caught
 // up with the group (node.Node.EndRestore).
 func (g *Group) EndRestore(ctx context.Context) error {
-	err := g.n.EndRestore(ctx)
-	if err == nil {
-		g.signed()
+	if err := g.n.EndRestore(ctx); err != nil {
+		return err
 	}
-	return err
+	if err := g.signed(); err != nil {
+		// Ended, but not saved as ended: retried at every tick, and by
+		// calling EndRestore again. A restart before then restores again.
+		return fmt.Errorf("app: the restore's end wasn't saved: %w", err)
+	}
+	return nil
 }
 
 // signed reports and saves what changed right after this device signed
 // something (a post, a shared file, the end of a restore), whatever the
 // caller's context: what it signed is saved already (node.Config.Wrote);
 // this saves the rest, the restore's end included.
-func (g *Group) signed() {
+func (g *Group) signed() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = g.changed(ctx) // a failed save is retried at the next tick
+	return g.changed(ctx) // a failed save is retried at the next tick
 }
 
 // Share seals r into the store and announces it in this device's log,
@@ -270,7 +274,7 @@ func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string,
 	if err != nil {
 		return "", false, err
 	}
-	g.signed()
+	_ = g.signed() // the announcement itself is saved (Config.Wrote); the rest retries at the next tick
 	return hex.EncodeToString(cid[:]), queued, nil
 }
 
@@ -500,6 +504,9 @@ func (g *Group) changed(ctx context.Context) error {
 			g.seen[au] = h.Seq // cut back (a removal, a fork): later ones count again as they show
 		}
 		g.epochs = keySet(epochs)
+		// Queued while collecting: a concurrent changed's events come
+		// before or after these, never among or ahead of them.
+		g.app.emit(events...)
 		return nil
 	})
 	if err != nil {
@@ -510,15 +517,12 @@ func (g *Group) changed(ctx context.Context) error {
 	if unsaved != g.unsaved {
 		g.unsaved = unsaved
 		if unsaved {
-			events = append(events, Event{Kind: EventSaveFailed, Group: g.id})
+			g.app.emit(Event{Kind: EventSaveFailed, Group: g.id})
 		}
 	}
 	g.mu.Unlock()
 	if dirty {
 		err = g.save(ctx) // a failure is retried at the next tick
-	}
-	for _, e := range events {
-		g.app.emit(e)
 	}
 	return err
 }
