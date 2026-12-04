@@ -751,3 +751,25 @@ func TestDirStoreProofShape(t *testing.T) {
 		t.Fatal("a proof from a cut-short piece file")
 	}
 }
+
+// TestDirStoreRereadsDescription: a description changed on disk since it
+// was read (another valid size) is caught by the next Put, which refuses
+// the mismatch rather than storing a piece that couldn't be read after
+// reopening.
+func TestDirStoreRereadsDescription(t *testing.T) {
+	d, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 2*MinPieceSize + 5, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	changed := Blob{ID: b.ID, Size: 2*MinPieceSize + 4, PieceSize: MinPieceSize}
+	if err := os.WriteFile(filepath.Join(d.blobDir(b.ID), dirInfoFile), encodeInfo(changed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Put(b, 2, piece(b, 2, 2), nil); err == nil {
+		t.Fatal("a Put stored into a blob whose description changed under it")
+	}
+}

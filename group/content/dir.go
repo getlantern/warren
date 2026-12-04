@@ -282,13 +282,11 @@ func (s *DirStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Read afresh before every write, not from the cache: a description
+	// changed or damaged since must be caught here (a mismatch is refused
+	// below, a damaged one dropped by create), not stored into.
+	delete(s.infos, b.ID)
 	held, ok := s.info(b.ID)
-	if ok && s.description(b.ID) != descGood {
-		// Damaged since it was read: dropped like an unfinished blob
-		// before anything more is stored into it (create clears it).
-		delete(s.infos, b.ID)
-		ok = false
-	}
 	created := false
 	switch {
 	case !ok:
@@ -533,11 +531,8 @@ func (w *dirWriter) Commit(b Blob) error {
 	}
 	w.s.mu.Lock()
 	defer w.s.mu.Unlock()
+	delete(w.s.infos, b.ID) // read afresh, as Put does
 	held, ok := w.s.info(b.ID)
-	if ok && w.s.description(b.ID) != descGood {
-		delete(w.s.infos, b.ID) // damaged since read: cleared below
-		ok = false
-	}
 	if !ok {
 		// None there, an unfinished create cleared, or held after all.
 		wasHeld, err := w.s.clearUnfinished(b)
