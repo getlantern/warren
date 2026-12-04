@@ -1281,3 +1281,25 @@ func TestLastFlagsHeldTail(t *testing.T) {
 		t.Fatalf("Last past the head: %v, want entry 2 flagged withheld", last)
 	}
 }
+
+// TestHeldIncludesAhead: Held lists every entry the log holds, those held
+// past what shows (behind a gap) included, in sequence order.
+func TestHeldIncludesAhead(t *testing.T) {
+	x := newFixture(t)
+	es := x.chain(t, x.member, 4)
+	s := NewSet(x.r.Group())
+	update(t, s, x.fold(t))
+	for _, e := range []*Entry{es[0], es[2], es[3]} { // a gap at 2
+		if _, err := s.Add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := s.Log(x.member.Public())
+	if len(l.Entries()) != 1 {
+		t.Fatalf("%d show, want 1 (before the gap)", len(l.Entries()))
+	}
+	held := l.Held()
+	if len(held) != 3 || held[0].Seq != 1 || held[1].Seq != 3 || held[2].Seq != 4 {
+		t.Fatalf("held %d entries", len(held))
+	}
+}

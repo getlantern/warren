@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -27,10 +29,16 @@ type Group struct {
 	id   string
 	name string
 
-	mu        sync.Mutex
-	seen      map[keys.PublicKey]uint64 // the last entry reported, per author
-	rosterLen int                       // the roster's size when last checked
-	saveMu    sync.Mutex                // one save at a time, in order
+	// r and logs are the node's roster and logs: read through its Do,
+	// and directly once it has left, to save them.
+	r    *roster.Roster
+	logs *memberlog.Set
+
+	mu     sync.Mutex
+	seen   map[keys.PublicKey]uint64      // the last entry reported, per author
+	roles  map[keys.PublicKey]roster.Role // the members when last checked
+	dirty  bool                           // changed since the last save that succeeded
+	saveMu sync.Mutex                     // one save at a time, in order
 }
 
 // Member is one member of a group, as Members lists it.
@@ -60,7 +68,7 @@ type File struct {
 
 // load starts the group kept in dir.
 func (a *App) load(ctx context.Context, dir string) (*Group, error) {
-	me, r, logs, err := loadState(dir)
+	me, r, logs, held, err := loadState(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +91,14 @@ func (a *App) load(ctx context.Context, dir string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.newGroup(dir, me, n), nil
+	g := a.newGroup(dir, me, n)
+	// Posts held when it last closed: appended now, or held again.
+	for _, h := range held {
+		if _, err := n.Repost(ctx, h); err != nil {
+			g.dirty = true // saved again, with what's held then
+		}
+	}
+	return g, nil
 }
 
 // currentSecret is the group secret me holds that the roster calls
@@ -108,10 +123,11 @@ func currentSecret(r *roster.Roster, me *keys.Identity) (keys.Secret, error) {
 func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node) *Group {
 	g := &Group{app: a, dir: dir, me: me, n: n, seen: map[keys.PublicKey]uint64{}}
 	_ = n.Do(context.Background(), func(r *roster.Roster, logs *memberlog.Set) error {
+		g.r, g.logs = r, logs
 		id := r.Group()
 		g.id = hex.EncodeToString(id[:])
 		g.name = r.Op(id).Name
-		g.rosterLen = r.Len()
+		g.roles = rolesOf(r)
 		for _, au := range logs.Authors() {
 			if h := logs.Log(au).Head(); h != nil {
 				g.seen[au] = h.Seq // what's held already isn't news
@@ -120,6 +136,15 @@ func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node) *Group {
 		return nil
 	})
 	return g
+}
+
+// rolesOf is r's members and roles, or nil if it won't fold.
+func rolesOf(r *roster.Roster) map[keys.PublicKey]roster.Role {
+	f, err := r.Fold()
+	if err != nil {
+		return nil
+	}
+	return maps.Clone(f.Roles)
 }
 
 // ID is the group's ID: the hash of its founding operation, hex.
@@ -141,8 +166,8 @@ func (g *Group) Node() *node.Node { return g.n }
 // its link, to hand out of band (a message, a QR code). Only an owner or
 // admin can.
 func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string, error) {
-	if uses <= 0 {
-		return "", errors.New("app: an invite needs at least one use")
+	if uses <= 0 || uses > math.MaxUint32 {
+		return "", fmt.Errorf("app: an invite takes 1 to %d uses, not %d", uint32(math.MaxUint32), uses)
 	}
 	is, err := g.n.Invite(ctx, uint32(uses), ttl, nil)
 	if is == nil {
@@ -159,9 +184,22 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) {
 	queued, err = g.n.Post(ctx, text)
 	if err == nil {
-		g.changed(ctx)
+		g.signed()
 	}
 	return queued, err
+}
+
+// signed saves the group right after this device signed something (a
+// post, a shared file), whatever the caller's context: a restart that
+// forgot an entry peers may hold would sign another at its number,
+// forking the log. A failed save is retried at every tick.
+func (g *Group) signed() {
+	g.mu.Lock()
+	g.dirty = true
+	g.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	g.changed(ctx)
 }
 
 // Share seals r into the store and announces it in this device's log,
@@ -172,7 +210,7 @@ func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string,
 	if err != nil {
 		return "", false, err
 	}
-	g.changed(ctx)
+	g.signed()
 	return hex.EncodeToString(cid[:]), queued, nil
 }
 
@@ -338,35 +376,52 @@ func (g *Group) run(ctx context.Context) {
 }
 
 // changed reports what changed since it last looked, and saves the state
-// if anything did.
+// if anything did, or an earlier save failed.
 func (g *Group) changed(ctx context.Context) {
 	var events []Event
 	err := g.n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		if n := r.Len(); n != g.rosterLen {
-			g.rosterLen = n
+		if roles := rolesOf(r); roles != nil && !maps.Equal(roles, g.roles) {
+			g.roles = roles
 			events = append(events, Event{Kind: EventMembers, Group: g.id})
 		}
 		for _, e := range logs.Withdrawn() {
 			events = append(events, Event{Kind: EventWithdrawn, Group: g.id, Author: hex.EncodeToString(e.Author[:]), Seq: e.Seq})
 		}
+		epochs := r.Keyring(g.me).Epochs
 		for _, au := range logs.Authors() {
-			h := logs.Log(au).Head()
+			l := logs.Log(au)
+			h := l.Head()
 			if h == nil {
+				g.seen[au] = 0 // cut back to nothing: what shows again is news again
 				continue
 			}
 			for seq := g.seen[au] + 1; seq <= h.Seq; seq++ {
-				events = append(events, Event{Kind: EventMessage, Group: g.id, Author: hex.EncodeToString(au[:]), Seq: seq})
+				if _, ok := message(l.Entry(seq), epochs); ok { // only what Messages lists
+					events = append(events, Event{Kind: EventMessage, Group: g.id, Author: hex.EncodeToString(au[:]), Seq: seq})
+				}
 			}
 			g.seen[au] = h.Seq // cut back (a removal, a fork): later ones count again as they show
 		}
+		if len(events) > 0 {
+			g.dirty = true
+		}
 		return nil
 	})
-	if err != nil || len(events) == 0 {
+	if err != nil {
 		return
 	}
-	_ = g.save(ctx)
+	g.mu.Lock()
+	dirty := g.dirty
+	g.mu.Unlock()
+	if dirty {
+		if err := g.save(ctx); err == nil {
+			g.mu.Lock()
+			g.dirty = false
+			g.mu.Unlock()
+		}
+	}
 	for _, e := range events {
 		g.app.emit(e)
 	}
@@ -379,7 +434,7 @@ func (g *Group) save(ctx context.Context) error {
 	var s snapshot
 	err := g.n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
 		var err error
-		s, err = takeSnapshot(r, logs)
+		s, err = takeSnapshot(r, logs, nil) // held posts are saved at shutdown
 		return err
 	})
 	if err != nil {
@@ -388,10 +443,21 @@ func (g *Group) save(ctx context.Context) error {
 	return s.write(g.dir)
 }
 
-// shutdown saves the group and takes it off the host.
+// shutdown takes the group off the host, then saves it, with the posts
+// still held: after Leave its roster and logs are this App's alone, so
+// nothing changes between the save and the end.
 func (g *Group) shutdown() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	serr := g.save(ctx)
-	return errors.Join(serr, g.n.Leave(ctx))
+	if err := g.n.Leave(ctx); err != nil && !errors.Is(err, node.ErrLeft) {
+		return errors.Join(err, g.save(ctx)) // still on the host: saved through it
+	}
+	held := g.n.TakeHeld()
+	g.saveMu.Lock()
+	defer g.saveMu.Unlock()
+	s, err := takeSnapshot(g.r, g.logs, held)
+	if err != nil {
+		return err
+	}
+	return s.write(g.dir)
 }

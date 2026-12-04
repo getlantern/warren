@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -259,4 +261,94 @@ func TestShareAndFetch(t *testing.T) {
 		}
 	}
 	t.Fatalf("the joiner's messages don't list the file: %+v", msgs)
+}
+
+// TestOpenSkipsBroken: a group whose state is damaged doesn't keep the
+// others from running (it's reported by LoadErrors), and a directory a
+// create or join left unfinished is skipped.
+func TestOpenSkipsBroken(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	a, _ := open(t, dir, seed)
+	good, err := a.Create(ctx, "good")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad, err := a.Create(ctx, "bad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodID, badDir := good.ID(), bad.dir
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, stateFile), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, groupsDir, "unfinished"), 0o700); err != nil { // a join killed midway
+		t.Fatal(err)
+	}
+	again, _ := open(t, dir, seed)
+	defer again.Close()
+	if again.Group(goodID) == nil || len(again.Groups()) != 1 {
+		t.Fatalf("running %d groups, want the good one", len(again.Groups()))
+	}
+	if errs := again.LoadErrors(); len(errs) != 1 {
+		t.Fatalf("load errors %v, want the damaged group's", errs)
+	}
+}
+
+// TestMemberEvents: issuing an invite isn't a membership change, and a
+// join is.
+func TestMemberEvents(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, arec := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := g.Invite(ctx, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond) // a couple of ticks
+	if arec.has(EventMembers, "", 0) {
+		t.Fatal("an invite was reported as a membership change")
+	}
+	b, _ := open(t, t.TempDir(), seed)
+	defer b.Close()
+	if _, err := b.Join(ctx, link, "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a join wasn't reported as a membership change", func() bool { return arec.has(EventMembers, "", 0) })
+}
+
+// TestPostSavedAtOnce: a post is on disk when Post returns, before any
+// Close, so a crash then can't make a restart sign another entry at its
+// number (forking the log).
+func TestPostSavedAtOnce(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Post(ctx, []byte("kept")); err != nil {
+		t.Fatal(err)
+	}
+	_, _, logs, _, err := loadState(g.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := logs.Log(g.me.Public()); l == nil || len(l.Held()) != 1 {
+		t.Fatal("a post isn't on disk when Post returns")
+	}
 }

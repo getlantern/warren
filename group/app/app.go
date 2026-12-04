@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -68,9 +69,10 @@ type App struct {
 	stop context.CancelFunc
 	wg   sync.WaitGroup
 
-	mu     sync.Mutex
-	groups map[string]*Group // by ID
-	closed bool
+	mu       sync.Mutex
+	groups   map[string]*Group // by ID
+	closed   bool
+	loadErrs []error
 }
 
 // Open starts an App on cfg.Dir: it brings up the host, bootstraps the
@@ -84,8 +86,6 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: starting the host: %w", err)
 	}
-	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}}
-	a.ctx, a.stop = context.WithCancel(context.Background())
 	if len(cfg.Seeds) > 0 {
 		if _, err := h.Endpoint().DHT().Bootstrap(ctx, cfg.Seeds); err != nil {
 			_ = h.Close()
@@ -97,18 +97,35 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 		_ = h.Close()
 		return nil, err
 	}
+	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}}
+	a.ctx, a.stop = context.WithCancel(context.Background())
 	for _, e := range entries {
+		dir := filepath.Join(cfg.Dir, groupsDir, e.Name())
 		if !e.IsDir() {
 			continue
 		}
-		g, err := a.load(ctx, filepath.Join(cfg.Dir, groupsDir, e.Name()))
-		if err != nil {
-			cerr := a.closeAll()
-			return nil, errors.Join(fmt.Errorf("app: loading group %s: %w", e.Name(), err), cerr)
+		if _, err := os.Stat(filepath.Join(dir, stateFile)); errors.Is(err, os.ErrNotExist) {
+			continue // a create or join that never finished: nothing to run
 		}
-		a.add(g)
+		g, err := a.load(ctx, dir)
+		if err != nil {
+			// One group that won't load doesn't keep the rest from running.
+			a.loadErrs = append(a.loadErrs, fmt.Errorf("app: loading group %s: %w", e.Name(), err))
+			continue
+		}
+		if err := a.add(g); err != nil {
+			a.loadErrs = append(a.loadErrs, err)
+		}
 	}
 	return a, nil
+}
+
+// LoadErrors lists the groups Open couldn't start, and why: their state is
+// kept, for a later Open to try again.
+func (a *App) LoadErrors() []error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.loadErrs)
 }
 
 // Create founds a group named name, with this device as its owner.
@@ -138,11 +155,23 @@ func (a *App) Create(ctx context.Context, name string) (*Group, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
+	return a.started(ctx, dir, me, n)
+}
+
+// started saves a group just created or joined and runs it; if it can't
+// be saved, or the App is closing, the group is taken off the host and its
+// directory removed.
+func (a *App) started(ctx context.Context, dir string, me *keys.Identity, n *node.Node) (*Group, error) {
 	g := a.newGroup(dir, me, n)
-	if err := g.save(ctx); err != nil {
+	err := g.save(ctx)
+	if err == nil {
+		err = a.add(g)
+	}
+	if err != nil {
+		_ = n.Leave(context.Background())
+		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	a.add(g)
 	return g, nil
 }
 
@@ -166,12 +195,7 @@ func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	g := a.newGroup(dir, me, n)
-	if err := g.save(ctx); err != nil {
-		return nil, err
-	}
-	a.add(g)
-	return g, nil
+	return a.started(ctx, dir, me, n)
 }
 
 // Groups lists the groups the App runs.
@@ -215,16 +239,24 @@ func (a *App) closeAll() error {
 	return errors.Join(errs...)
 }
 
-func (a *App) add(g *Group) {
+// add runs g, unless the App is closing.
+func (a *App) add(g *Group) error {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return ErrClosed
+	}
 	a.groups[g.ID()] = g
-	a.mu.Unlock()
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		g.run(a.ctx)
 	}()
+	return nil
 }
+
+// ErrClosed means the App was closed.
+var ErrClosed = errors.New("app: closed")
 
 // dirFor is the directory a membership's state is kept in: named by this
 // device's member key for the group, which a joiner knows before it learns

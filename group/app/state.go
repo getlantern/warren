@@ -13,6 +13,7 @@ import (
 	"github.com/getlantern/warren/group/join"
 	"github.com/getlantern/warren/group/keys"
 	"github.com/getlantern/warren/group/memberlog"
+	"github.com/getlantern/warren/group/node"
 	"github.com/getlantern/warren/group/roster"
 )
 
@@ -20,11 +21,18 @@ import (
 const (
 	groupsDir    = "groups"
 	identityFile = "identity" // the member key's seed: as secret as the key
-	rosterFile   = "roster"   // the roster's operations, in its total order
-	logsFile     = "logs"     // every visible log entry, author by author
-	forksFile    = "forks"    // fork proofs, two entries each
+	stateFile    = "state"    // the roster, logs, fork proofs and held posts, written whole
 	invitesDir   = "invites"  // invites this device issued (inviteStore)
 	storeDir     = "store"    // content (content.DirStore)
+)
+
+// Record kinds in the state file: each a kind byte, then a length-prefixed
+// body.
+const (
+	recOp    = 'r' // a roster operation, in the roster's total order
+	recEntry = 'e' // a log entry, shown or held past what shows
+	recFork  = 'f' // one entry of a fork proof (two follow each other)
+	recHeld  = 'h' // a held post: its kind byte, then its body
 )
 
 // maxRecord bounds one record read back: an operation or an entry.
@@ -55,80 +63,97 @@ func newLogs(r *roster.Roster) (*memberlog.Set, error) {
 	return logs, nil
 }
 
-// snapshot is a group's state encoded for its files: taken under the
-// node's Do, written outside it.
-type snapshot struct {
-	roster, logs, forks []byte
-}
+// snapshot is a group's state encoded for its file: taken under the
+// node's Do (or after Leave, when the roster and logs are the caller's),
+// written outside it.
+type snapshot []byte
 
-// takeSnapshot encodes r and logs. Do held.
-func takeSnapshot(r *roster.Roster, logs *memberlog.Set) (snapshot, error) {
+// takeSnapshot encodes r, logs and the held posts.
+func takeSnapshot(r *roster.Roster, logs *memberlog.Set, held []node.Held) (snapshot, error) {
 	f, err := r.Fold()
 	if err != nil {
-		return snapshot{}, err
+		return nil, err
 	}
-	var s snapshot
+	var s []byte
 	for _, o := range f.Order {
-		s.roster = appendRecord(s.roster, o.Encode())
+		s = appendRecord(s, recOp, o.Encode())
 	}
 	for _, a := range logs.Authors() {
 		l := logs.Log(a)
-		for _, e := range l.Entries() {
-			s.logs = appendRecord(s.logs, e.Encode())
+		for _, e := range l.Held() { // own entries past what shows too: forgetting them could fork the log
+			s = appendRecord(s, recEntry, e.Encode())
 		}
 		if p := l.Fork(); p != nil {
-			s.forks = appendRecord(s.forks, p.A.Encode())
-			s.forks = appendRecord(s.forks, p.B.Encode())
+			s = appendRecord(s, recFork, p.A.Encode())
+			s = appendRecord(s, recFork, p.B.Encode())
 		}
+	}
+	for _, h := range held {
+		s = appendRecord(s, recHeld, append([]byte{byte(h.Kind)}, h.Body...))
 	}
 	return s, nil
 }
 
-// write saves s in dir, each file replaced whole.
+// write saves s in dir, replacing the state file whole.
 func (s snapshot) write(dir string) error {
-	for name, data := range map[string][]byte{rosterFile: s.roster, logsFile: s.logs, forksFile: s.forks} {
-		if err := writeAtomic(filepath.Join(dir, name), data); err != nil {
-			return fmt.Errorf("app: saving %s: %w", name, err)
-		}
+	if err := writeAtomic(filepath.Join(dir, stateFile), s); err != nil {
+		return fmt.Errorf("app: saving the group: %w", err)
 	}
 	return nil
 }
 
-// loadState reads a group's identity, roster and logs back from dir.
-func loadState(dir string) (*keys.Identity, *roster.Roster, *memberlog.Set, error) {
+// loadState reads a group's identity, roster, logs and held posts back
+// from dir.
+func loadState(dir string) (*keys.Identity, *roster.Roster, *memberlog.Set, []node.Held, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, identityFile))
 	if err != nil || len(raw) != 32 {
-		return nil, nil, nil, fmt.Errorf("app: reading the identity: %w", errors.Join(err, errBadState))
+		return nil, nil, nil, nil, fmt.Errorf("app: reading the identity: %w", errors.Join(err, errBadState))
 	}
 	me := keys.IdentityFromSeed([32]byte(raw))
-	ops, err := readRecords(filepath.Join(dir, rosterFile))
-	if err != nil || len(ops) == 0 {
-		return nil, nil, nil, fmt.Errorf("app: reading the roster: %w", errors.Join(err, errBadState))
+	recs, err := readRecords(filepath.Join(dir, stateFile))
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("app: reading the state: %w", err)
+	}
+	var ops, entries, forks [][]byte
+	var held []node.Held
+	for _, rec := range recs {
+		switch rec.kind {
+		case recOp:
+			ops = append(ops, rec.body)
+		case recEntry:
+			entries = append(entries, rec.body)
+		case recFork:
+			forks = append(forks, rec.body)
+		case recHeld:
+			if len(rec.body) < 1 {
+				return nil, nil, nil, nil, errBadState
+			}
+			held = append(held, node.Held{Kind: memberlog.Kind(rec.body[0]), Body: rec.body[1:]})
+		}
+	}
+	if len(ops) == 0 {
+		return nil, nil, nil, nil, fmt.Errorf("app: reading the roster: %w", errBadState)
 	}
 	genesis, err := roster.Decode(ops[0])
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("app: reading the roster: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("app: reading the roster: %w", err)
 	}
 	r, err := roster.New(genesis)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	for _, b := range ops[1:] {
 		o, err := roster.Decode(b)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("app: reading the roster: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("app: reading the roster: %w", err)
 		}
 		if _, err := r.Add(o); err != nil {
-			return nil, nil, nil, fmt.Errorf("app: reading the roster: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("app: reading the roster: %w", err)
 		}
 	}
 	logs, err := newLogs(r)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-	entries, err := readRecords(filepath.Join(dir, logsFile))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
+		return nil, nil, nil, nil, err
 	}
 	// Author by author, bottom up; a removed author's log is taken from
 	// its recorded head down (memberlog.ErrOffChain), so what that refuses
@@ -137,63 +162,65 @@ func loadState(dir string) (*keys.Identity, *roster.Roster, *memberlog.Set, erro
 	for _, b := range entries {
 		e, err := memberlog.Decode(b)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
 		}
 		if _, err := logs.Add(e); errors.Is(err, memberlog.ErrOffChain) {
 			offChain = append(offChain, e)
 		} else if err != nil {
-			return nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
 		}
 	}
 	for i := len(offChain) - 1; i >= 0; i-- {
 		if _, err := logs.Add(offChain[i]); err != nil {
-			return nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
 		}
 	}
-	forks, err := readRecords(filepath.Join(dir, forksFile))
-	if err != nil || len(forks)%2 != 0 {
-		return nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", errors.Join(err, errBadState))
+	if len(forks)%2 != 0 {
+		return nil, nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", errBadState)
 	}
 	for i := 0; i < len(forks); i += 2 {
 		a, aerr := memberlog.Decode(forks[i])
 		b, berr := memberlog.Decode(forks[i+1])
 		if aerr != nil || berr != nil {
-			return nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", errors.Join(aerr, berr))
+			return nil, nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", errors.Join(aerr, berr))
 		}
 		if _, err := logs.AddFork(&memberlog.ForkProof{A: a, B: b}); err != nil {
-			return nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", err)
 		}
 	}
-	return me, r, logs, nil
+	return me, r, logs, held, nil
 }
 
 var errBadState = errors.New("app: group state missing or damaged")
 
-func appendRecord(b, rec []byte) []byte {
+func appendRecord(b []byte, kind byte, rec []byte) []byte {
+	b = append(b, kind)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(rec)))
 	return append(b, rec...)
 }
 
-// readRecords reads the records in path; a missing file has none.
-func readRecords(path string) ([][]byte, error) {
+type record struct {
+	kind byte
+	body []byte
+}
+
+// readRecords reads the records in path: none if it's missing.
+func readRecords(path string) ([]record, error) {
 	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, err
 	}
-	var out [][]byte
+	var out []record
 	for len(raw) > 0 {
-		if len(raw) < 4 {
+		if len(raw) < 5 {
 			return nil, io.ErrUnexpectedEOF
 		}
-		n := binary.BigEndian.Uint32(raw)
-		if n > maxRecord || int(n) > len(raw)-4 {
+		n := binary.BigEndian.Uint32(raw[1:])
+		if n > maxRecord || int(n) > len(raw)-5 {
 			return nil, io.ErrUnexpectedEOF
 		}
-		out = append(out, raw[4:4+n])
-		raw = raw[4+n:]
+		out = append(out, record{raw[0], raw[5 : 5+n]})
+		raw = raw[5+n:]
 	}
 	return out, nil
 }

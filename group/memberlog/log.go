@@ -177,6 +177,23 @@ func (l *Log) Last() *Entry {
 	return c
 }
 
+// Held returns copies of every entry the log holds, shown or not, in
+// sequence order: what a Set saved and restored needs (Add takes them back
+// as it took them, within Window of the chain), the author's own entries
+// held past what shows among them.
+func (l *Log) Held() []*Entry {
+	seqs := make([]uint64, 0, len(l.bySeq))
+	for seq := range l.bySeq {
+		seqs = append(seqs, seq)
+	}
+	slices.Sort(seqs)
+	out := make([]*Entry, 0, len(seqs))
+	for _, seq := range seqs {
+		out = append(out, l.bySeq[seq].clone())
+	}
+	return out
+}
+
 // Peak returns the highest sequence number the log has ever held, shown
 // or not, including entries since dropped (by a removal's cut, say). An
 // author whose Peak is past its Last has signed entries the log can't
