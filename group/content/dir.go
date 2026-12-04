@@ -26,8 +26,9 @@ import (
 // its pieces with the ones just sealed (which need no proof), repairing
 // any damage. Put replaces a held piece (a repair), so its caller verifies
 // what it puts. A blob whose description is damaged (only outside damage
-// can do that: it's written whole) is left alone and refused until it's
-// deleted.
+// can do that: it's written whole) is as good as gone, its pieces being of
+// no use without it: it's dropped like an unfinished one, and stored again
+// as it's fetched or sealed.
 //
 // Whether a piece is held is asked of its file every time (its header and
 // size, not its bytes), so nothing cached can go stale. A rename is
@@ -35,8 +36,9 @@ import (
 // power loss is best effort.
 //
 // One DirStore must own its directory. Opening it removes what an
-// interrupted write left: its temporary files, and blob directories with
-// no description, or a description and no piece file at all.
+// interrupted write or outside damage left: its temporary files, and blob
+// directories with no description, a damaged one, or no piece file at
+// all. One whose description can't be read for now is left alone.
 type DirStore struct {
 	root string
 
@@ -73,12 +75,12 @@ func NewDirStore(dir string) (*DirStore, error) {
 		return nil, fmt.Errorf("content: opening the store: %w", err)
 	}
 	for _, id := range ids {
-		// No description is a create that didn't finish, and a description
-		// with no piece file at all one whose first piece wasn't stored:
-		// nothing in either was reported stored. Anything else is left
-		// alone, unreadable or not: its pieces may be intact.
-		_, err := os.Stat(filepath.Join(s.blobDir(id), dirInfoFile))
-		if errors.Is(err, os.ErrNotExist) || (err == nil && s.noPieceFiles(id)) {
+		// No description is a create that didn't finish, a damaged one is
+		// as good as none, and a description with no piece file at all is
+		// one whose first piece wasn't stored. One whose description can't
+		// be read for now is left alone: its pieces may be intact.
+		st := s.description(id)
+		if st == descMissing || st == descDamaged || (st == descGood && s.noPieceFiles(id)) {
 			if err := removeAll(s.blobDir(id)); err != nil {
 				return nil, fmt.Errorf("content: clearing an unfinished blob: %w", err)
 			}
@@ -110,6 +112,31 @@ func (s *DirStore) blobDir(id ID) string { return filepath.Join(s.root, hex.Enco
 
 func (s *DirStore) pieceFile(id ID, i uint32) string {
 	return filepath.Join(s.blobDir(id), strconv.FormatUint(uint64(i), 10))
+}
+
+// The states a blob directory's description can be in.
+const (
+	descMissing    = iota // none: a create that didn't finish
+	descGood              // reads, and describes a valid blob
+	descDamaged           // reads, but isn't a valid description
+	descUnreadable        // can't be read for now
+)
+
+// description is the state of blob id's description.
+func (s *DirStore) description(id ID) int {
+	raw, err := os.ReadFile(filepath.Join(s.blobDir(id), dirInfoFile))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return descMissing
+	case err != nil:
+		return descUnreadable
+	case len(raw) != 12:
+		return descDamaged
+	}
+	if _, err := Pieces(binary.BigEndian.Uint64(raw), binary.BigEndian.Uint32(raw[8:])); err != nil {
+		return descDamaged
+	}
+	return descGood
 }
 
 // noPieceFiles reports whether blob id's directory lists no piece file,
@@ -296,24 +323,25 @@ func (s *DirStore) create(b Blob) (bool, error) {
 }
 
 // clearUnfinished readies blob b's directory: none there, it reports
-// false; one with no description (a create that didn't finish, so nothing
-// in it was reported stored) is removed; one whose description reads and
-// is b's is held, reporting true (a read that failed a moment ago); one
-// with another description, a damaged one, or one it can't read is
-// refused, its pieces left alone. mu held.
+// false; one with no description (a create that didn't finish) or a
+// damaged one (its pieces of no use without it) is removed; one whose
+// description is b's is held, reporting true (a read that failed a moment
+// ago); one with another description, or one it can't read for now, is
+// refused, left alone. mu held.
 func (s *DirStore) clearUnfinished(b Blob) (bool, error) {
 	dir := s.blobDir(b.ID)
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, dirInfoFile))
-	switch {
-	case errors.Is(err, os.ErrNotExist):
+	switch s.description(b.ID) {
+	case descMissing, descDamaged:
 		return false, removeAll(dir)
-	case err != nil:
-		return false, fmt.Errorf("content: blob %x is held but can't be read: %w", b.ID[:4], err)
-	case len(raw) != 12:
-		return false, fmt.Errorf("content: blob %x is held with a damaged description", b.ID[:4])
+	case descUnreadable:
+		return false, fmt.Errorf("content: blob %x is held but can't be read now", b.ID[:4])
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, dirInfoFile))
+	if err != nil {
+		return false, fmt.Errorf("content: blob %x is held but can't be read now: %w", b.ID[:4], err)
 	}
 	held := Blob{ID: b.ID, Size: binary.BigEndian.Uint64(raw), PieceSize: binary.BigEndian.Uint32(raw[8:])}
 	if held != b {

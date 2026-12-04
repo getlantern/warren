@@ -673,35 +673,31 @@ func TestDirStoreCommitRepairs(t *testing.T) {
 }
 
 // TestDirStoreDamagedDescription: a blob whose description is damaged
-// (cut short) is unlisted and refuses Puts, its pieces left untouched.
+// (cut short, or valid in length but not as a blob) is dropped on opening
+// like an unfinished one, and stores again from a Put.
 func TestDirStoreDamagedDescription(t *testing.T) {
-	dir := t.TempDir()
-	d, err := NewDirStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
-	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
-		t.Fatal(err)
-	}
-	info := filepath.Join(d.blobDir(b.ID), dirInfoFile)
-	if err := os.WriteFile(info, []byte{1, 2, 3, 4, 5}, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	again, err := NewDirStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again.Has(b.ID, 0) || len(again.Blobs()) != 0 {
-		t.Fatal("a blob with a damaged description is listed")
-	}
-	if err := again.Put(b, 1, piece(b, 1, 2), nil); err == nil {
-		t.Fatal("a Put went into a blob with a damaged description")
-	}
-	if raw, _ := os.ReadFile(info); !bytes.Equal(raw, []byte{1, 2, 3, 4, 5}) {
-		t.Fatal("a damaged description was changed")
-	}
-	if _, err := os.Stat(d.pieceFile(b.ID, 0)); err != nil {
-		t.Fatalf("a piece under a damaged description was removed: %v", err)
+	for _, damage := range [][]byte{{1, 2, 3, 4, 5}, make([]byte, 12)} { // short; piece size 0
+		dir := t.TempDir()
+		d, err := NewDirStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
+		if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d.blobDir(b.ID), dirInfoFile), damage, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		again, err := NewDirStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(d.blobDir(b.ID)); !os.IsNotExist(err) {
+			t.Fatalf("a blob with a damaged description survived opening: %v", err)
+		}
+		if err := again.Put(b, 1, piece(b, 1, 2), nil); err != nil || !again.Has(b.ID, 1) {
+			t.Fatalf("storing again after a damaged description: %v", err)
+		}
 	}
 }
