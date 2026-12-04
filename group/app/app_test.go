@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	crand "crypto/rand"
+	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/driver"
 	"github.com/getlantern/warren/endpoint"
+	"github.com/getlantern/warren/group/join"
 	"github.com/getlantern/warren/group/memberlog"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
@@ -92,7 +96,11 @@ func open(t *testing.T, dir string, seed netip.AddrPort) (*App, *recorder) {
 		Endpoint: endpoint.Config{DHT: dhtConfig(true), DHTAddr: "127.0.0.1:0", DataIP: net.IPv4(127, 0, 0, 1)},
 		Seeds:    []netip.AddrPort{seed},
 		OnEvent:  rec.add,
-		Tick:     200 * time.Millisecond, Sync: time.Second, Directory: time.Hour,
+		// Sync at most twice a minute: each sync is a new connection to every
+		// member, and an endpoint takes three a minute from one caller (and
+		// from one address: every host here is on 127.0.0.1), so faster syncs
+		// lock out the connections a test is waiting on.
+		Tick: 200 * time.Millisecond, Sync: 30 * time.Second, Directory: time.Hour,
 		CallTimeout: 3 * time.Second, SessionTimeout: 15 * time.Second,
 	})
 	if err != nil {
@@ -462,5 +470,95 @@ func TestRestoringKept(t *testing.T) {
 	}
 	if _, _, _, _, restoring, err := loadState(gdir); err != nil || restoring {
 		t.Fatalf("still saved restoring after EndRestore (err %v)", err)
+	}
+}
+
+// TestJoinRetryKeepsIdentity: a join that fails leaves its identity, and
+// joining again by the same link joins as that member; another link gets
+// a new one.
+func TestJoinRetryKeepsIdentity(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := g.Invite(ctx, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bdir := t.TempDir()
+	b, _ := open(t, bdir, seed)
+	defer b.Close()
+	dead, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := b.Join(dead, link, "Bob"); err == nil {
+		t.Fatal("a join with its context ended went through")
+	}
+	dirs, err := os.ReadDir(filepath.Join(bdir, groupsDir))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("a failed join's identity wasn't kept: %d dirs, %v", len(dirs), err)
+	}
+	gb, err := b.Join(ctx, link, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gb.Me() != dirs[0].Name() {
+		t.Fatal("the retry joined with a new identity")
+	}
+	other, err := g.Invite(ctx, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iv, err := join.ParseLink(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me, _, err := b.joinIdentity(iv)
+	if err != nil || hex.EncodeToString(func() []byte { k := me.Public(); return k[:] }()) == gb.Me() {
+		t.Fatalf("another link reused a finished join's identity (%v)", err)
+	}
+}
+
+// TestSaveFailureStopsSigning: when what was just signed can't be saved,
+// the app hears of it and nothing more is signed until a save succeeds.
+func TestSaveFailureStopsSigning(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs directory permissions to bite")
+	}
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, rec := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(g.dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(g.dir, 0o700)
+	if _, err := g.Post(ctx, []byte("signed, not saved")); err != nil {
+		t.Fatal(err)
+	}
+	if !rec.has(EventSaveFailed, "", 0) {
+		t.Fatal("no save-failed event")
+	}
+	if _, err := g.Post(ctx, []byte("refused")); !errors.Is(err, ErrUnsaved) {
+		t.Fatalf("posted while unsaved: %v", err)
+	}
+	if err := os.Chmod(g.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Post(ctx, []byte("after")); err != nil {
+		t.Fatalf("still refused once saving works: %v", err)
+	}
+	msgs, err := g.Messages(ctx)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("%d messages, %v", len(msgs), err)
 	}
 }
