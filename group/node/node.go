@@ -134,7 +134,7 @@ var (
 	// ErrRestoring means the node won't sign this yet: it was started from
 	// a backup (Config.Restored), and the app hasn't ended the restore
 	// (EndRestore).
-	ErrRestoring = errors.New("node: restored from a backup, waiting to sync with a member")
+	ErrRestoring = errors.New("node: restored from a backup, signing waits for EndRestore")
 )
 
 // Host owns a warren endpoint and routes its listeners and connections to
