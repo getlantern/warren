@@ -150,6 +150,20 @@ func (n *Node) TakeHeld() []Held {
 	return h
 }
 
+// DoHeld is Do with a copy of the posts held for publishing too, as they
+// are while fn runs: what an app saving the group's state (the roster, the
+// logs and what's held, together) reads in one go, so a post can't be in
+// neither or both.
+func (n *Node) DoHeld(ctx context.Context, fn func(*roster.Roster, *memberlog.Set, []Held) error) error {
+	return n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		h := make([]Held, len(n.queue)) // mu held, as Do holds it
+		for i, p := range n.queue {
+			h[i] = Held{Kind: p.kind, Body: append([]byte(nil), p.body...)}
+		}
+		return fn(r, logs, h)
+	})
+}
+
 // Repost appends a post TakeHeld handed over, with its kind, as Post would
 // (a blob's announcement stays one: its pieces are still in the store
 // unless the caller deleted them). Only memberlog.App and memberlog.Blob

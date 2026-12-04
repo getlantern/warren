@@ -104,18 +104,17 @@ func (s snapshot) write(dir string) error {
 
 // loadState reads a group's identity, roster, logs and held posts back
 // from dir.
-func loadState(dir string) (*keys.Identity, *roster.Roster, *memberlog.Set, []node.Held, error) {
+func loadState(dir string) (me *keys.Identity, r *roster.Roster, logs *memberlog.Set, held []node.Held, ownDropped bool, err error) {
 	raw, err := os.ReadFile(filepath.Join(dir, identityFile))
 	if err != nil || len(raw) != 32 {
-		return nil, nil, nil, nil, fmt.Errorf("app: reading the identity: %w", errors.Join(err, errBadState))
+		return nil, nil, nil, nil, false, fmt.Errorf("app: reading the identity: %w", errors.Join(err, errBadState))
 	}
-	me := keys.IdentityFromSeed([32]byte(raw))
+	me = keys.IdentityFromSeed([32]byte(raw))
 	recs, err := readRecords(filepath.Join(dir, stateFile))
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("app: reading the state: %w", err)
+		return nil, nil, nil, nil, false, fmt.Errorf("app: reading the state: %w", err)
 	}
 	var ops, entries, forks [][]byte
-	var held []node.Held
 	for _, rec := range recs {
 		switch rec.kind {
 		case recOp:
@@ -126,34 +125,34 @@ func loadState(dir string) (*keys.Identity, *roster.Roster, *memberlog.Set, []no
 			forks = append(forks, rec.body)
 		case recHeld:
 			if len(rec.body) < 1 {
-				return nil, nil, nil, nil, errBadState
+				return nil, nil, nil, nil, false, errBadState
 			}
 			held = append(held, node.Held{Kind: memberlog.Kind(rec.body[0]), Body: rec.body[1:]})
 		}
 	}
 	if len(ops) == 0 {
-		return nil, nil, nil, nil, fmt.Errorf("app: reading the roster: %w", errBadState)
+		return nil, nil, nil, nil, false, fmt.Errorf("app: reading the roster: %w", errBadState)
 	}
 	genesis, err := roster.Decode(ops[0])
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("app: reading the roster: %w", err)
+		return nil, nil, nil, nil, false, fmt.Errorf("app: reading the roster: %w", err)
 	}
-	r, err := roster.New(genesis)
+	r, err = roster.New(genesis)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, false, err
 	}
 	for _, b := range ops[1:] {
 		o, err := roster.Decode(b)
 		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("app: reading the roster: %w", err)
+			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the roster: %w", err)
 		}
 		if _, err := r.Add(o); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("app: reading the roster: %w", err)
+			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the roster: %w", err)
 		}
 	}
-	logs, err := newLogs(r)
+	logs, err = newLogs(r)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, false, err
 	}
 	// Author by author, bottom up; a removed author's log is taken from
 	// its recorded head down (memberlog.ErrOffChain), so what that refuses
@@ -162,7 +161,7 @@ func loadState(dir string) (*keys.Identity, *roster.Roster, *memberlog.Set, []no
 	for _, b := range entries {
 		e, err := memberlog.Decode(b)
 		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
+			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the logs: %w", err)
 		}
 		_, err = logs.Add(e)
 		switch {
@@ -171,28 +170,36 @@ func loadState(dir string) (*keys.Identity, *roster.Roster, *memberlog.Set, []no
 		case errors.Is(err, memberlog.ErrNotWriter), errors.Is(err, memberlog.ErrUnknownEpoch),
 			errors.Is(err, memberlog.ErrTooFar), errors.Is(err, memberlog.ErrPastCutoff):
 			// Held once but not taken now (its author since made a mirror,
-			// say): left out, as a peer's sync would leave it.
+			// say): left out, as a peer's sync would leave it. One of this
+			// device's own is reported, so it starts restoring.
+			if e.Author == me.Public() {
+				ownDropped = true
+			}
 		case err != nil:
-			return nil, nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
+			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the logs: %w", err)
 		}
 	}
 	for i := len(offChain) - 1; i >= 0; i-- {
-		_, _ = logs.Add(offChain[i]) // what the head's chain doesn't reach is left out
+		// What the head's chain doesn't reach is left out; anything else is
+		// damage.
+		if _, err := logs.Add(offChain[i]); err != nil && !errors.Is(err, memberlog.ErrOffChain) && !errors.Is(err, memberlog.ErrPastCutoff) {
+			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the logs: %w", err)
+		}
 	}
 	if len(forks)%2 != 0 {
-		return nil, nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", errBadState)
+		return nil, nil, nil, nil, false, fmt.Errorf("app: reading the fork proofs: %w", errBadState)
 	}
 	for i := 0; i < len(forks); i += 2 {
 		a, aerr := memberlog.Decode(forks[i])
 		b, berr := memberlog.Decode(forks[i+1])
 		if aerr != nil || berr != nil {
-			return nil, nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", errors.Join(aerr, berr))
+			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the fork proofs: %w", errors.Join(aerr, berr))
 		}
 		if _, err := logs.AddFork(&memberlog.ForkProof{A: a, B: b}); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", err)
+			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the fork proofs: %w", err)
 		}
 	}
-	return me, r, logs, held, nil
+	return me, r, logs, held, ownDropped, nil
 }
 
 var errBadState = errors.New("app: group state missing or damaged")

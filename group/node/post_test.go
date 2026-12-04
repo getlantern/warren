@@ -855,3 +855,33 @@ func TestRestoredNodeDefersSigning(t *testing.T) {
 		t.Fatal("a restoring admin's node wrote the corrective rekey")
 	}
 }
+
+// TestDoHeld: DoHeld hands fn the posts held for publishing as they are,
+// without taking them.
+func TestDoHeld(t *testing.T) {
+	x := newGroup(t)
+	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
+	ctx := context.Background()
+	n.mu.Lock()
+	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("held")})
+	n.mu.Unlock()
+	var got []Held
+	if err := n.DoHeld(ctx, func(_ *roster.Roster, _ *memberlog.Set, h []Held) error {
+		got = h
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || string(got[0].Body) != "held" {
+		t.Fatalf("held %v", got)
+	}
+	// Not taken: Do's refresh flushes it (the node isn't paused) or it
+	// stays held, but it isn't lost.
+	n.mu.Lock()
+	written := n.cfg.Logs.Log(x.m1.Public()) != nil && len(n.cfg.Logs.Log(x.m1.Public()).Entries()) == 1
+	held := len(n.queue)
+	n.mu.Unlock()
+	if !written && held != 1 {
+		t.Fatal("DoHeld took the held post")
+	}
+}

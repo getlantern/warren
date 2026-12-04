@@ -38,11 +38,12 @@ type Group struct {
 	mu        sync.Mutex
 	seen      map[keys.PublicKey]uint64          // the last entry looked at, per author
 	unread    map[keys.PublicKey]map[uint64]bool // entries looked at that couldn't be opened yet (no key)
+	epochs    int                                // epoch keys held when unread was last checked
 	roles     map[keys.PublicKey]roster.Role     // the members when last checked
 	rosterLen int                                // the roster's size when last checked
 	gen       uint64                             // bumped by every change to save
 	savedGen  uint64                             // the generation the last successful save covered
-	unposted  []node.Held                        // held posts Repost refused at load: kept, retried
+	unposted  []node.Held                        // held posts from the last session not yet back in the node, in order
 	saveMu    sync.Mutex                         // one save at a time, in order
 }
 
@@ -73,7 +74,7 @@ type File struct {
 
 // load starts the group kept in dir.
 func (a *App) load(ctx context.Context, dir string) (*Group, error) {
-	me, r, logs, held, err := loadState(dir)
+	me, r, logs, held, ownDropped, err := loadState(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -92,43 +93,52 @@ func (a *App) load(ctx context.Context, dir string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Own entries the reload couldn't take back (this member since made a
+	// mirror, say) are ones peers may hold: until the app judges it has
+	// caught up (EndRestore), signing at their numbers could fork the log.
+	cfg.Restored = ownDropped
 	n, err := a.host.Join(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 	g := a.newGroup(dir, me, n)
-	// Posts held when it last closed: appended (and saved at once, as any
-	// post), or kept to try again; none is dropped.
+	// Posts held when it last closed go back to the node at its first tick
+	// (repost), in order; saved as held meanwhile.
 	g.unposted = held
-	g.repost(ctx)
 	return g, nil
 }
 
-// repost tries the held posts Repost refused before, keeping those it
-// refuses again, and saves at once if any was appended.
+// ErrHeldPending means a post was refused because posts held from the last
+// session haven't gone back to the node yet: taking it first would put it
+// ahead of them. They're retried at every tick.
+var ErrHeldPending = errors.New("app: earlier posts are still held")
+
+// repost gives the posts held from the last session back to the node, in
+// order, stopping at the first it refuses (to keep the order), and saves
+// once any went back: the node holds or appends them from then on, and
+// saves include what it holds.
 func (g *Group) repost(ctx context.Context) {
+	g.saveMu.Lock() // no save between a post going back and the list shrinking
+	defer g.saveMu.Unlock()
 	g.mu.Lock()
-	held := g.unposted
-	g.unposted = nil
+	held := slices.Clone(g.unposted)
 	g.mu.Unlock()
-	if len(held) == 0 {
-		return
-	}
-	var kept []node.Held
-	posted := false
+	done := 0
 	for _, h := range held {
 		if _, err := g.n.Repost(ctx, h); err != nil {
-			kept = append(kept, h)
-		} else {
-			posted = true
+			break
 		}
+		done++
+	}
+	if done == 0 {
+		return
 	}
 	g.mu.Lock()
-	g.unposted = append(kept, g.unposted...)
+	g.unposted = g.unposted[done:]
 	g.gen++
 	g.mu.Unlock()
-	if posted {
-		g.signed()
+	if s, err := g.snapshot(ctx); err == nil && s.write(g.dir) == nil {
+		g.markSaved()
 	}
 }
 
@@ -161,9 +171,22 @@ func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node) *Group {
 		g.name = r.Op(id).Name
 		g.roles = rolesOf(r)
 		g.rosterLen = r.Len()
+		epochs := r.Keyring(me).Epochs
+		g.epochs = len(epochs)
 		for _, au := range logs.Authors() {
-			if h := logs.Log(au).Head(); h != nil {
-				g.seen[au] = h.Seq // what's held already isn't news
+			l := logs.Log(au)
+			h := l.Head()
+			if h == nil {
+				continue
+			}
+			g.seen[au] = h.Seq // what's held already isn't news, unless it can't be opened yet
+			for seq := uint64(1); seq <= h.Seq; seq++ {
+				if _, ok := message(l.Entry(seq), epochs); !ok {
+					if g.unread[au] == nil {
+						g.unread[au] = map[uint64]bool{}
+					}
+					g.unread[au][seq] = true
+				}
 			}
 		}
 		return nil
@@ -215,11 +238,37 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 // Post appends a post to this device's log. queued reports it's held
 // rather than sent yet (publishing is paused while keys are corrected).
 func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) {
+	if g.pending() {
+		return false, ErrHeldPending
+	}
 	queued, err = g.n.Post(ctx, text)
 	if err == nil {
 		g.signed()
 	}
 	return queued, err
+}
+
+// pending reports whether posts from the last session are still to go
+// back to the node.
+func (g *Group) pending() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.unposted) > 0
+}
+
+// Restoring reports whether the group waits for EndRestore before this
+// device signs anything: its saved state may be older than what it signed
+// (node.Config.Restored).
+func (g *Group) Restoring() bool { return g.n.Restoring() }
+
+// EndRestore lets the device sign again once the app judges it has caught
+// up with the group (node.Node.EndRestore).
+func (g *Group) EndRestore(ctx context.Context) error {
+	err := g.n.EndRestore(ctx)
+	if err == nil {
+		g.signed()
+	}
+	return err
 }
 
 // signed saves the group right after this device signed something (a
@@ -239,6 +288,9 @@ func (g *Group) signed() {
 // with meta (a file name and type, say: members see it), returning the
 // file's ID.
 func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string, queued bool, err error) {
+	if g.pending() {
+		return "", false, ErrHeldPending
+	}
 	cid, queued, err := g.n.PublishBlob(ctx, r, meta)
 	if err != nil {
 		return "", false, err
@@ -440,8 +492,11 @@ func (g *Group) changed(ctx context.Context) {
 				continue
 			}
 			// Entries looked at before without their key: news once it's
-			// held (a deliver came).
+			// held (a deliver came), so looked at again only then.
 			for seq := range g.unread[au] {
+				if len(epochs) == g.epochs && seq <= h.Seq {
+					break
+				}
 				if seq > h.Seq {
 					delete(g.unread[au], seq)
 				} else if _, ok := message(l.Entry(seq), epochs); ok {
@@ -461,6 +516,7 @@ func (g *Group) changed(ctx context.Context) {
 			}
 			g.seen[au] = h.Seq // cut back (a removal, a fork): later ones count again as they show
 		}
+		g.epochs = len(epochs)
 		if len(events) > 0 {
 			g.gen++
 		}
@@ -490,19 +546,34 @@ func (g *Group) changed(ctx context.Context) {
 func (g *Group) save(ctx context.Context) error {
 	g.saveMu.Lock()
 	defer g.saveMu.Unlock()
-	g.mu.Lock()
-	unposted := slices.Clone(g.unposted)
-	g.mu.Unlock()
-	var s snapshot
-	err := g.n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
-		var err error
-		s, err = takeSnapshot(r, logs, unposted) // the node's held posts are saved at shutdown
-		return err
-	})
+	s, err := g.snapshot(ctx)
 	if err != nil {
 		return err
 	}
 	return s.write(g.dir)
+}
+
+// snapshot encodes the group's state: the roster, logs and the node's held
+// posts read together (DoHeld), then the posts from the last session not
+// yet back in the node, which come after them. saveMu held.
+func (g *Group) snapshot(ctx context.Context) (snapshot, error) {
+	var s snapshot
+	err := g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
+		g.mu.Lock()
+		held = append(held, g.unposted...)
+		g.mu.Unlock()
+		var err error
+		s, err = takeSnapshot(r, logs, held)
+		return err
+	})
+	return s, err
+}
+
+// markSaved records that a save covered every change so far.
+func (g *Group) markSaved() {
+	g.mu.Lock()
+	g.savedGen = g.gen
+	g.mu.Unlock()
 }
 
 // shutdown takes the group off the host, then saves it, with the posts
@@ -516,13 +587,15 @@ func (g *Group) shutdown() error {
 		// (this one ran out), the held posts taken along.
 		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer scancel()
+		taken := g.n.TakeHeld() // older than those not yet back in the node
 		g.mu.Lock()
-		g.unposted = append(g.unposted, g.n.TakeHeld()...)
+		g.unposted = append(taken, g.unposted...)
 		g.mu.Unlock()
 		return errors.Join(err, g.save(sctx))
 	}
+	taken := g.n.TakeHeld() // older than those not yet back in the node
 	g.mu.Lock()
-	held := append(slices.Clone(g.unposted), g.n.TakeHeld()...)
+	held := append(taken, g.unposted...)
 	g.mu.Unlock()
 	g.saveMu.Lock()
 	defer g.saveMu.Unlock()

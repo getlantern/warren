@@ -261,9 +261,9 @@ func (a *App) add(g *Group) error {
 }
 
 // ErrUnfinished means a group's directory holds an identity but no
-// state: a create or join stopped before it was saved. If a join went
-// through, the member can rejoin with that identity.
-var ErrUnfinished = errors.New("app: group never finished joining")
+// state: a create or join stopped before it was saved. Its directory is
+// left for the app to remove (or, if a join went through, to rejoin from).
+var ErrUnfinished = errors.New("app: group never finished being created or joined")
 
 // ErrClosed means the App was closed.
 var ErrClosed = errors.New("app: closed")

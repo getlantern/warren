@@ -16,6 +16,7 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/driver"
 	"github.com/getlantern/warren/endpoint"
+	"github.com/getlantern/warren/group/memberlog"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
 )
@@ -344,7 +345,7 @@ func TestPostSavedAtOnce(t *testing.T) {
 	if _, err := g.Post(ctx, []byte("kept")); err != nil {
 		t.Fatal(err)
 	}
-	_, _, logs, _, err := loadState(g.dir)
+	_, _, logs, _, _, err := loadState(g.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +367,7 @@ func TestInviteSaved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, r0, _, _, err := loadState(g.dir)
+	_, r0, _, _, _, err := loadState(g.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +375,49 @@ func TestInviteSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "the invite never reached disk", func() bool {
-		_, r, _, _, err := loadState(g.dir)
+		_, r, _, _, _, err := loadState(g.dir)
 		return err == nil && r.Len() > r0.Len()
+	})
+}
+
+// TestHeldPostsReturn: a post saved held (closed while it couldn't be
+// appended) goes back to the node when the group runs again and is
+// appended, then isn't saved as held any more.
+func TestHeldPostsReturn(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	a, _ := open(t, dir, seed)
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, gdir := g.ID(), g.dir
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// As if it closed with a post held.
+	raw, err := os.ReadFile(filepath.Join(gdir, stateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = appendRecord(raw, recHeld, append([]byte{byte(memberlog.App)}, "held text"...))
+	if err := os.WriteFile(filepath.Join(gdir, stateFile), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := open(t, dir, seed)
+	defer again.Close()
+	g2 := again.Group(id)
+	if g2 == nil {
+		t.Fatal("the group isn't back")
+	}
+	eventually(t, "the held post was never appended", func() bool {
+		msgs, err := g2.Messages(ctx)
+		return err == nil && len(msgs) == 1 && string(msgs[0].Text) == "held text"
+	})
+	eventually(t, "the appended post is still saved as held", func() bool {
+		_, _, _, held, _, err := loadState(gdir)
+		return err == nil && len(held) == 0
 	})
 }
