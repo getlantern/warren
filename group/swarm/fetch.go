@@ -145,7 +145,11 @@ type Fetch[P comparable] struct {
 type peer struct {
 	has *Bitfield
 	out map[uint32]time.Time // pieces requested, and when
-	due map[uint32]time.Time // when each is overdue (ask)
+	due map[uint32]time.Time // when each is overdue by its own queue (ask)
+	// shared is when each is overdue counting other fetches' requests
+	// queued ahead at the peer too (Share): it holds only while the peer
+	// is delivering.
+	shared map[uint32]time.Time
 	// sets counts its bitfields (SetPeer), and outSet is the count when
 	// each outstanding piece was asked: a NotHave for one a newer bitfield
 	// retracted is no disown (it stopped serving it, say).
@@ -178,14 +182,16 @@ func (f *Fetch[P]) ask(p P, pr *peer, i uint32) {
 	// send it and those already outstanding, ahead of it, this fetch's and
 	// others' sharing the peer's queue (Share): fixed now, so serving
 	// others first doesn't hold it off.
-	ahead := int64(len(pr.out)+1) * int64(f.cfg.PieceSize)
+	own := int64(len(pr.out)+1) * int64(f.cfg.PieceSize)
+	pr.due[i] = now.Add(f.cfg.RequestTimeout + f.rateTime(own))
+	pr.shared[i] = pr.due[i]
 	if f.others != nil && f.progressing(p, pr, now) {
-		// Only while it's delivering: a peer that isn't can't stretch its
-		// deadlines with requests it holds elsewhere.
+		// Only while it's delivering: overdue holds a request to its own
+		// queue's time again once the peer stops, so one that isn't can't
+		// stretch its deadlines with requests it holds elsewhere.
 		n, _ := f.others(p)
-		ahead += n
+		pr.shared[i] = now.Add(f.cfg.RequestTimeout + f.rateTime(own+n))
 	}
-	pr.due[i] = now.Add(f.cfg.RequestTimeout + f.rateTime(ahead))
 	pr.out[i] = now
 	pr.outSet[i] = pr.sets
 	f.asked[i]++
@@ -198,6 +204,7 @@ func (f *Fetch[P]) drop(pr *peer, i uint32) {
 	delete(pr.out, i)
 	delete(pr.outSet, i)
 	delete(pr.due, i)
+	delete(pr.shared, i)
 	f.asked[i]--
 	if len(pr.out) == 0 {
 		pr.busy += f.cfg.Now().Sub(pr.busySince)
@@ -252,7 +259,7 @@ func (f *Fetch[P]) SetPeer(p P, has *Bitfield) error {
 	}
 	pr := f.peers[p]
 	if pr == nil {
-		pr = &peer{out: map[uint32]time.Time{}, due: map[uint32]time.Time{}, outSet: map[uint32]uint64{}, disowned: map[uint32]bool{}}
+		pr = &peer{out: map[uint32]time.Time{}, due: map[uint32]time.Time{}, shared: map[uint32]time.Time{}, outSet: map[uint32]uint64{}, disowned: map[uint32]bool{}}
 		f.peers[p] = pr
 	} else {
 		f.count(pr.has, -1)
@@ -506,8 +513,9 @@ func (f *Fetch[P]) Share(others func(P) (bytes int64, largest uint32), lastFrom 
 func (f *Fetch[P]) overdue(p P, pr *peer) bool {
 	now := f.cfg.Now()
 	fresh := false // a request asked after the last stall was charged
+	progressing := f.progressing(p, pr, now)
 	for i, due := range pr.due {
-		if due.Before(now) {
+		if due.Before(now) && (!progressing || pr.shared[i].Before(now)) {
 			at := pr.out[i]
 			f.drop(pr, i)
 			f.expired[p] = append(f.expired[p], i)
@@ -516,7 +524,7 @@ func (f *Fetch[P]) overdue(p P, pr *peer) bool {
 			}
 		}
 	}
-	if fresh && !f.progressing(p, pr, now) {
+	if fresh && !progressing {
 		f.strikes[p]++
 		pr.chargedAt = now
 	}

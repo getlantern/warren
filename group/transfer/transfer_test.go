@@ -3037,3 +3037,54 @@ func TestDropKeepsLargePieceTime(t *testing.T) {
 		t.Fatal("the session wasn't dropped")
 	}
 }
+
+// TestSilentPeerLosesSharedTime: a request asked just after a fresh peer's
+// busy spell began gets the time of other blobs' requests queued ahead,
+// but once the peer has delivered nothing for its window that allowance is
+// gone: the request goes back at its own queue's time, struck.
+func TestSilentPeerLosesSharedTime(t *testing.T) {
+	const piece = content.MaxPieceSize
+	now := time.Unix(1000, 0)
+	h := hub(content.NewMemStore(), Config{Swarm: swarm.Config{RequestTimeout: 15 * time.Second,
+		MinRate: 64 << 10, MinDepth: 1, MaxDepth: 1, Now: func() time.Time { return now }}})
+	x := content.Blob{ID: content.ID{1}, Size: 8 * piece, PieceSize: piece}
+	b := content.Blob{ID: content.ID{2}, Size: 8 * piece, PieceSize: piece}
+	var p Peer
+	p[0] = 9
+	s := &session{peer: p, reqs: map[uint32]reqKey{}, byPiece: map[reqKey]uint32{}}
+	all := swarm.NewBitfield(8)
+	for i := range uint32(8) {
+		all.Set(i)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peers[p] = s
+	fx, err := h.newFetch(x, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[x.ID] = fx
+	if err := fx.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	start := now
+	h.pump(fx) // the busy spell begins
+	for i := uint32(1); i < 8; i++ {
+		s.reqs[100+i] = reqKey{x.ID, i} // x's other pieces queued too
+	}
+	now = start.Add(time.Second)
+	fb, err := h.newFetch(b, 8, swarm.NewBitfield(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fetch[b.ID] = fb
+	if err := fb.f.SetPeer(p, all); err != nil {
+		t.Fatal(err)
+	}
+	fb.f.Next(p) // its shared time: 15s and nine 4 MiB pieces at MinRate
+	now = start.Add(time.Second + 15*time.Second + 64*time.Second + time.Second) // past its own time and the window
+	fb.f.Next(p)
+	if len(fb.f.Cancels(p)) != 1 || fb.f.Strikes(p) != 1 {
+		t.Fatalf("a silent peer kept its shared time: strikes %d", fb.f.Strikes(p))
+	}
+}
