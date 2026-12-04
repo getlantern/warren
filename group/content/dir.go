@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -147,7 +148,7 @@ func (s *DirStore) noPieceFiles(id ID) bool {
 		return false
 	}
 	for _, e := range entries {
-		if _, err := strconv.ParseUint(e.Name(), 10, 32); err == nil {
+		if _, err := strconv.ParseUint(e.Name(), 10, 32); err == nil && !e.IsDir() {
 			return false
 		}
 	}
@@ -282,6 +283,12 @@ func (s *DirStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	held, ok := s.info(b.ID)
+	if ok && s.description(b.ID) != descGood {
+		// Damaged since it was read: dropped like an unfinished blob
+		// before anything more is stored into it (create clears it).
+		delete(s.infos, b.ID)
+		ok = false
+	}
 	created := false
 	switch {
 	case !ok:
@@ -371,15 +378,37 @@ func (s *DirStore) Has(id ID, i uint32) bool {
 	return ok && s.pieceWhole(b, i)
 }
 
-// Proof returns piece i's stored proof.
+// Proof returns piece i's stored proof, reading only its header and
+// hashes (the file's size checks the piece's shape).
 func (s *DirStore) Proof(id ID, i uint32) ([]Hash, bool) {
 	b, ok := s.described(id)
 	if !ok {
 		return nil, false
 	}
-	_, proof, ok := s.readPiece(b, i)
-	if !ok || proof == nil { // stored without one
+	n, _ := Pieces(b.Size, b.PieceSize)
+	if i >= n {
 		return nil, false
+	}
+	f, err := openShared(s.pieceFile(id, i))
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	var hdr [1]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil || hdr[0] == noProof {
+		return nil, false // unreadable, or stored without one
+	}
+	fi, err := f.Stat()
+	if err != nil || fi.Size() != int64(1+int(hdr[0])*len(Hash{})+PieceLen(b.Size, b.PieceSize, i)) {
+		return nil, false
+	}
+	raw := make([]byte, int(hdr[0])*len(Hash{}))
+	if _, err := io.ReadFull(f, raw); err != nil {
+		return nil, false
+	}
+	proof := make([]Hash, hdr[0]) // empty, not nil, for an empty proof
+	for k := range proof {
+		copy(proof[k][:], raw[k*len(Hash{}):])
 	}
 	return proof, true
 }
@@ -505,6 +534,10 @@ func (w *dirWriter) Commit(b Blob) error {
 	w.s.mu.Lock()
 	defer w.s.mu.Unlock()
 	held, ok := w.s.info(b.ID)
+	if ok && w.s.description(b.ID) != descGood {
+		delete(w.s.infos, b.ID) // damaged since read: cleared below
+		ok = false
+	}
 	if !ok {
 		// None there, an unfinished create cleared, or held after all.
 		wasHeld, err := w.s.clearUnfinished(b)

@@ -701,3 +701,53 @@ func TestDirStoreDamagedDescription(t *testing.T) {
 		}
 	}
 }
+
+// TestDirStoreRevalidatesDescription: a description damaged after it was
+// read doesn't let a Put store into the blob as if it were sound: the blob
+// is dropped first, so the new piece is what survives reopening.
+func TestDirStoreRevalidatesDescription(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.blobDir(b.ID), dirInfoFile), []byte{1}, 0o600); err != nil { // damaged while open
+		t.Fatal(err)
+	}
+	if err := d.Put(b, 1, piece(b, 1, 2), nil); err != nil {
+		t.Fatal(err)
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Has(b.ID, 1) {
+		t.Fatal("a piece acknowledged after the damage was lost on reopening")
+	}
+}
+
+// TestDirStoreProofShape: Proof reads a piece's proof without its
+// ciphertext, and a file whose size doesn't fit its header has none.
+func TestDirStoreProofShape(t *testing.T) {
+	d, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 1, piece(b, 1, 1), []Hash{{4}, {5}}); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := d.Proof(b.ID, 1); !ok || len(p) != 2 || p[1] != (Hash{5}) {
+		t.Fatalf("proof %v %v", p, ok)
+	}
+	if err := os.Truncate(d.pieceFile(b.ID, 1), 1+2*32+10); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.Proof(b.ID, 1); ok {
+		t.Fatal("a proof from a cut-short piece file")
+	}
+}

@@ -75,11 +75,11 @@ func openShared(path string) (*os.File, error) {
 // past MAX_PATH, as the os package does: \\?\ for a drive path, \\?\UNC\
 // for a network one.
 func longPath(path string) string {
-	if len(path) < 248 || strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
 		return path
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
+	abs, err := filepath.Abs(path) // a short relative path can be long once absolute
+	if err != nil || len(abs) < 248 {
 		return path
 	}
 	if rest, ok := strings.CutPrefix(abs, `\\`); ok {
