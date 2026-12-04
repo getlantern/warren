@@ -22,6 +22,7 @@ const (
 	groupsDir    = "groups"
 	identityFile = "identity" // the member key's seed: as secret as the key
 	stateFile    = "state"    // the roster, logs, fork proofs and held posts, written whole
+	joinFile     = "join"     // the invite key a join used, so a retry joins as the same member
 	invitesDir   = "invites"  // invites this device issued (inviteStore)
 	storeDir     = "store"    // content (content.DirStore)
 )
@@ -33,6 +34,7 @@ const (
 	recEntry = 'e' // a log entry, shown or held past what shows
 	recFork  = 'f' // one entry of a fork proof (two follow each other)
 	recHeld  = 'h' // a held post: its kind byte, then its body
+	recPeak  = 'p' // an author's high-water mark (memberlog.Log.Peak): its key, then the seq
 	// recRestoring marks a group restoring (node.Config.Restored) until
 	// the app ends it, so a restart before then restores too.
 	recRestoring = 'R'
@@ -90,6 +92,9 @@ func takeSnapshot(r *roster.Roster, logs *memberlog.Set, held []node.Held, resto
 			s = appendRecord(s, recFork, p.A.Encode())
 			s = appendRecord(s, recFork, p.B.Encode())
 		}
+		if pk := l.Peak(); pk > 0 { // entries held once, dropped since or not: never signed again
+			s = appendRecord(s, recPeak, binary.BigEndian.AppendUint64(append([]byte(nil), a[:]...), pk))
+		}
 	}
 	for _, h := range held {
 		s = appendRecord(s, recHeld, append([]byte{byte(h.Kind)}, h.Body...))
@@ -120,7 +125,7 @@ func loadState(dir string) (me *keys.Identity, r *roster.Roster, logs *memberlog
 	if err != nil {
 		return nil, nil, nil, nil, false, fmt.Errorf("app: reading the state: %w", err)
 	}
-	var ops, entries, forks [][]byte
+	var ops, entries, forks, peaks [][]byte
 	for _, rec := range recs {
 		switch rec.kind {
 		case recOp:
@@ -129,6 +134,11 @@ func loadState(dir string) (me *keys.Identity, r *roster.Roster, logs *memberlog
 			entries = append(entries, rec.body)
 		case recFork:
 			forks = append(forks, rec.body)
+		case recPeak:
+			if len(rec.body) != len(keys.PublicKey{})+8 {
+				return nil, nil, nil, nil, false, errBadState
+			}
+			peaks = append(peaks, rec.body)
 		case recHeld:
 			if len(rec.body) < 1 {
 				return nil, nil, nil, nil, false, errBadState
@@ -164,19 +174,15 @@ func loadState(dir string) (me *keys.Identity, r *roster.Roster, logs *memberlog
 	if err != nil {
 		return nil, nil, nil, nil, false, err
 	}
-	// Author by author, bottom up; a removed author's log is taken from
-	// its recorded head down (memberlog.ErrOffChain), so what that refuses
-	// is added again top down.
-	var offChain []*memberlog.Entry
+	// Author by author, bottom up, as the logs held them (memberlog
+	// Restore: a removed author's entries held before its removal stay).
 	for _, b := range entries {
 		e, err := memberlog.Decode(b)
 		if err != nil {
 			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the logs: %w", err)
 		}
-		_, err = logs.Add(e)
+		_, err = logs.Restore(e)
 		switch {
-		case errors.Is(err, memberlog.ErrOffChain):
-			offChain = append(offChain, e)
 		case errors.Is(err, memberlog.ErrNotWriter), errors.Is(err, memberlog.ErrUnknownEpoch),
 			errors.Is(err, memberlog.ErrTooFar), errors.Is(err, memberlog.ErrPastCutoff):
 			// Held once but not taken now (its author since made a mirror,
@@ -189,12 +195,8 @@ func loadState(dir string) (me *keys.Identity, r *roster.Roster, logs *memberlog
 			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the logs: %w", err)
 		}
 	}
-	for i := len(offChain) - 1; i >= 0; i-- {
-		// What the head's chain doesn't reach is left out; anything else is
-		// damage.
-		if _, err := logs.Add(offChain[i]); err != nil && !errors.Is(err, memberlog.ErrOffChain) && !errors.Is(err, memberlog.ErrPastCutoff) {
-			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the logs: %w", err)
-		}
+	for _, b := range peaks {
+		logs.RestorePeak(keys.PublicKey(b[:len(keys.PublicKey{})]), binary.BigEndian.Uint64(b[len(keys.PublicKey{}):]))
 	}
 	if len(forks)%2 != 0 {
 		return nil, nil, nil, nil, false, fmt.Errorf("app: reading the fork proofs: %w", errBadState)
@@ -205,7 +207,7 @@ func loadState(dir string) (me *keys.Identity, r *roster.Roster, logs *memberlog
 		if aerr != nil || berr != nil {
 			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the fork proofs: %w", errors.Join(aerr, berr))
 		}
-		if _, err := logs.AddFork(&memberlog.ForkProof{A: a, B: b}); err != nil {
+		if _, err := logs.RestoreFork(&memberlog.ForkProof{A: a, B: b}); err != nil {
 			return nil, nil, nil, nil, false, fmt.Errorf("app: reading the fork proofs: %w", err)
 		}
 	}

@@ -160,13 +160,14 @@ func (a *App) Create(ctx context.Context, name string) (*Group, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	return a.started(ctx, dir, me, n)
+	return a.started(ctx, dir, me, n, false)
 }
 
 // started saves a group just created or joined and runs it; if it can't
 // be saved, or the App is closing, the group is taken off the host and its
-// directory removed.
-func (a *App) started(ctx context.Context, dir string, me *keys.Identity, n *node.Node) (*Group, error) {
+// directory removed, unless keep: a join's identity may be a member now,
+// and only it can join again by the same invite.
+func (a *App) started(ctx context.Context, dir string, me *keys.Identity, n *node.Node, keep bool) (*Group, error) {
 	g := a.newGroup(dir, me, n)
 	err := g.save(ctx)
 	if err == nil {
@@ -174,33 +175,78 @@ func (a *App) started(ctx context.Context, dir string, me *keys.Identity, n *nod
 	}
 	if err != nil {
 		_ = n.Leave(context.Background())
-		_ = os.RemoveAll(dir)
+		if !keep {
+			_ = os.RemoveAll(dir)
+		}
 		return nil, err
 	}
 	return g, nil
 }
 
 // Join joins the group an invite link is for, as a new member named name.
+//
+// A join that fails may still have gone through (the admin added this
+// device, spending a use, and its answer was lost), so its identity is
+// kept: calling Join again with the same link joins as the same member,
+// which the admin admits again, rather than as a new one the spent invite
+// might refuse. Open reports such a directory as ErrUnfinished.
 func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 	iv, err := join.ParseLink(link)
 	if err != nil {
 		return nil, err
 	}
-	me, err := keys.NewIdentity(rand.Reader)
+	me, dir, err := a.joinIdentity(iv)
 	if err != nil {
 		return nil, err
 	}
-	dir := a.dirFor(me)
 	store, err := openGroupDir(dir, me)
 	if err != nil {
 		return nil, err
 	}
-	n, err := a.host.JoinByInvite(ctx, iv, me, name, a.nodeConfig(dir, store))
-	if err != nil {
-		_ = os.RemoveAll(dir)
+	if err := writeAtomic(filepath.Join(dir, joinFile), iv.Key[:]); err != nil {
 		return nil, err
 	}
-	return a.started(ctx, dir, me, n)
+	n, err := a.host.JoinByInvite(ctx, iv, me, name, a.nodeConfig(dir, store))
+	if err != nil {
+		return nil, err
+	}
+	return a.started(ctx, dir, me, n, true)
+}
+
+// joinIdentity is the identity to join by invite iv with: the one an
+// earlier join by it left unfinished, or a new one.
+func (a *App) joinIdentity(iv join.Invite) (*keys.Identity, string, error) {
+	root := filepath.Join(a.cfg.Dir, groupsDir)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, e := range entries {
+		dir := filepath.Join(root, e.Name())
+		if !e.IsDir() {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, stateFile)); !errors.Is(err, os.ErrNotExist) {
+			continue // finished (or unreadable): not a join to retry
+		}
+		key, err := os.ReadFile(filepath.Join(dir, joinFile))
+		if err != nil || string(key) != string(iv.Key[:]) {
+			continue
+		}
+		seed, err := os.ReadFile(filepath.Join(dir, identityFile))
+		if err != nil || len(seed) != 32 {
+			continue
+		}
+		me := keys.IdentityFromSeed([32]byte(seed))
+		if a.dirFor(me) == dir {
+			return me, dir, nil
+		}
+	}
+	me, err := keys.NewIdentity(rand.Reader)
+	if err != nil {
+		return nil, "", err
+	}
+	return me, a.dirFor(me), nil
 }
 
 // Groups lists the groups the App runs.
@@ -261,8 +307,8 @@ func (a *App) add(g *Group) error {
 }
 
 // ErrUnfinished means a group's directory holds an identity but no
-// state: a create or join stopped before it was saved. Its directory is
-// left for the app to remove (or, if a join went through, to rejoin from).
+// state: a create or join stopped before it was saved. A join's is used
+// again by Join with the same link; the app may remove others.
 var ErrUnfinished = errors.New("app: group never finished being created or joined")
 
 // ErrClosed means the App was closed.

@@ -351,6 +351,13 @@ func TestLaggingMemberKeepsEntries(t *testing.T) {
 	if len(s.Withdrawn()) != 0 || len(l.Entries()) != 2 {
 		t.Fatalf("a lagging member lost entries on the head's chain: %d left", len(l.Entries()))
 	}
+	back := restored(t, s, f) // a restart before the head arrives shows them too
+	if bl := back.Log(x.member.Public()); len(bl.Entries()) != 2 {
+		t.Fatalf("restored, a lagging member lost entries: %d left", len(bl.Entries()))
+	}
+	if _, err := back.Add(es[2]); err != nil || len(back.Log(x.member.Public()).Entries()) != 3 {
+		t.Fatalf("restored, the head didn't anchor the held chain: %v", err)
+	}
 	if _, err := add(s, es[2], f); err != nil {
 		t.Fatal(err)
 	}
@@ -680,10 +687,15 @@ func TestForkSurvivesLiftedRemoval(t *testing.T) {
 	if l := s.Log(x.member.Public()); !l.removed || l.cutSeq != 2 {
 		t.Fatal("setup: the stale fold should cut the log")
 	}
+	back := restored(t, s, sf) // a restart while cut keeps the proof too
 	if _, err := x.r.Add(rm); err != nil {
 		t.Fatal(err)
 	}
 	update(t, s, x.fold(t))
+	update(t, back, x.fold(t))
+	if l := back.Log(x.member.Public()); l.removed || l.Fork() == nil || len(l.Entries()) != 1 {
+		t.Fatalf("restored, after a lifted removal: removed %v, fork %v, %d visible", l.removed, l.Fork() != nil, len(l.Entries()))
+	}
 	l := s.Log(x.member.Public())
 	if l.removed || l.Fork() == nil || len(l.Entries()) != 1 || len(s.Withdrawn()) != 0 {
 		t.Fatalf("after a lifted removal: removed %v, fork %v, %d visible", l.removed, l.Fork() != nil, len(l.Entries()))
@@ -1301,5 +1313,64 @@ func TestHeldIncludesAhead(t *testing.T) {
 	held := l.Held()
 	if len(held) != 3 || held[0].Seq != 1 || held[1].Seq != 3 || held[2].Seq != 4 {
 		t.Fatalf("held %d entries", len(held))
+	}
+}
+
+// restored is s as a restart would rebuild it from what it held: each
+// author's held entries, fork proof and high-water mark.
+func restored(t *testing.T, s *Set, f *roster.Result) *Set {
+	t.Helper()
+	back := NewSet(s.group)
+	update(t, back, f)
+	for _, a := range s.Authors() {
+		l := s.Log(a)
+		for _, e := range l.Held() {
+			if _, err := back.Restore(e); err != nil {
+				t.Fatalf("restoring entry %d: %v", e.Seq, err)
+			}
+		}
+		if p := l.Fork(); p != nil {
+			if _, err := back.RestoreFork(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		back.RestorePeak(a, l.Peak())
+	}
+	return back
+}
+
+// TestRestoreKeepsPeak: a log restored without the entries a cut dropped
+// keeps their high-water mark, so its owner still can't sign at their
+// numbers.
+func TestRestoreKeepsPeak(t *testing.T) {
+	x := newFixture(t)
+	es := x.chain(t, x.member, 3)
+	s := NewSet(x.r.Group())
+	f := x.fold(t)
+	update(t, s, f)
+	if _, err := s.Restore(es[0]); err != nil {
+		t.Fatal(err)
+	}
+	s.RestorePeak(x.member.Public(), 3)
+	if l := s.Log(x.member.Public()); l.Peak() != 3 || len(l.Entries()) != 1 {
+		t.Fatalf("peak %d, %d shown", l.Peak(), len(l.Entries()))
+	}
+}
+
+// TestRestoreRefusesPastCutoff: Restore keeps only what cut keeps: nothing
+// past a removed author's cutoff, nor another entry at it.
+func TestRestoreRefusesPastCutoff(t *testing.T) {
+	x := newFixture(t)
+	es := x.chain(t, x.member, 3)
+	if _, err := (&roster.Writer{R: x.r, Me: x.admin}).Remove(x.member.Public(), 2, es[1].ID()); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSet(x.r.Group())
+	update(t, s, x.fold(t))
+	if _, err := s.Restore(es[2]); !errors.Is(err, ErrPastCutoff) {
+		t.Fatalf("past the cutoff: %v", err)
+	}
+	if _, err := s.Restore(es[0]); err != nil || len(s.Log(x.member.Public()).Entries()) != 1 {
+		t.Fatalf("below the cutoff: %v", err)
 	}
 }

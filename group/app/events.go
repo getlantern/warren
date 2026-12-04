@@ -18,6 +18,10 @@ const (
 	// appended (this member's log forked, it may no longer post) and was
 	// dropped.
 	EventHeldDropped = "held-dropped"
+	// EventSaveFailed: what this device just signed couldn't be saved (the
+	// disk is full, say). Nothing more is signed (ErrUnsaved) until a save,
+	// retried at every tick, succeeds.
+	EventSaveFailed = "save-failed"
 )
 
 // Event is something that changed in a group.

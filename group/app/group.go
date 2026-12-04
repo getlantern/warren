@@ -43,6 +43,7 @@ type Group struct {
 	gen       uint64                             // bumped by every change to save
 	savedGen  uint64                             // the generation the last successful save covered
 	unposted  []node.Held                        // held posts from the last session not yet back in the node, in order
+	unsaved   error                              // why what this device signed last isn't on disk yet, or nil
 	saveMu    sync.Mutex                         // one save at a time, in order
 }
 
@@ -117,10 +118,17 @@ var ErrHeldPending = errors.New("app: earlier posts are still held")
 // once any went back: the node holds or appends them from then on, and
 // saves include what it holds.
 func (g *Group) repost(ctx context.Context) {
+	if !g.pending() || g.canSign(ctx) != nil { // canSign saves: before saveMu
+		return
+	}
 	dropped := 0
+	var saveErr error
 	defer func() { // after saveMu is released: a handler may call back in (EndRestore saves)
 		for ; dropped > 0; dropped-- {
 			g.app.emit(Event{Kind: EventHeldDropped, Group: g.id})
+		}
+		if saveErr != nil {
+			g.failedSave(saveErr)
 		}
 	}()
 	g.saveMu.Lock() // no save between a post going back and the list shrinking
@@ -147,9 +155,15 @@ func (g *Group) repost(ctx context.Context) {
 		if err == nil && !queued || err != nil {
 			// Appended (signed: saved before the next, so a crash can't
 			// sign it again at its number), or dropped.
-			if s, gen, serr := g.snapshot(ctx); serr == nil && s.write(g.dir) == nil {
-				g.markSaved(gen)
+			s, gen, serr := g.snapshot(ctx)
+			if serr == nil {
+				serr = s.write(g.dir)
 			}
+			if serr != nil {
+				saveErr = serr // the rest wait until it's saved
+				return
+			}
+			g.markSaved(gen)
 		}
 	}
 }
@@ -273,7 +287,7 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 	}
 	// A listener that failed is retried at the next tick: the invite is
 	// recorded and held, so the link stands.
-	g.changed(ctx)
+	_ = g.changed(ctx) // an invite isn't signed by this member's log: a failed save is retried at the next tick
 	return is.Invite.Link(), nil
 }
 
@@ -282,6 +296,9 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) {
 	if g.pending() {
 		return false, ErrHeldPending
+	}
+	if err := g.canSign(ctx); err != nil {
+		return false, err
 	}
 	queued, err = g.n.Post(ctx, text)
 	if err == nil {
@@ -306,6 +323,9 @@ func (g *Group) Restoring() bool { return g.n.Restoring() }
 // EndRestore lets the device sign again once the app judges it has caught
 // up with the group (node.Node.EndRestore).
 func (g *Group) EndRestore(ctx context.Context) error {
+	if err := g.canSign(ctx); err != nil {
+		return err
+	}
 	err := g.n.EndRestore(ctx)
 	if err == nil {
 		g.signed()
@@ -316,15 +336,49 @@ func (g *Group) EndRestore(ctx context.Context) error {
 // signed saves the group right after this device signed something (a
 // post, a shared file), whatever the caller's context: a restart that
 // forgot an entry peers may hold would sign another at its number,
-// forking the log. A failed save is retried at every tick.
+// forking the log. If the save fails, EventSaveFailed reports it, and
+// nothing more is signed (ErrUnsaved) until a save succeeds: a failed
+// save is retried at every tick, and before each signing.
 func (g *Group) signed() {
 	g.mu.Lock()
 	g.gen++
 	g.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	g.changed(ctx)
+	if err := g.changed(ctx); err != nil {
+		g.failedSave(err)
+	}
 }
+
+// failedSave records that what this device signed isn't on disk, and
+// reports it.
+func (g *Group) failedSave(err error) {
+	g.mu.Lock()
+	g.unsaved = err
+	g.mu.Unlock()
+	g.app.emit(Event{Kind: EventSaveFailed, Group: g.id})
+}
+
+// canSign refuses to sign more while what this device signed last isn't
+// on disk, unless a save now succeeds.
+func (g *Group) canSign(ctx context.Context) error {
+	g.mu.Lock()
+	unsaved := g.unsaved
+	g.mu.Unlock()
+	if unsaved == nil {
+		return nil
+	}
+	if err := g.save(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrUnsaved, err)
+	}
+	return nil
+}
+
+// ErrUnsaved means nothing was signed because what this device signed
+// before isn't saved yet (the disk is full, say): a restart would forget
+// it and could sign another entry at its number. Saving is retried at
+// every tick.
+var ErrUnsaved = errors.New("app: what was signed before isn't saved yet")
 
 // Share seals r into the store and announces it in this device's log,
 // with meta (a file name and type, say: members see it), returning the
@@ -332,6 +386,9 @@ func (g *Group) signed() {
 func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string, queued bool, err error) {
 	if g.pending() {
 		return "", false, ErrHeldPending
+	}
+	if err := g.canSign(ctx); err != nil {
+		return "", false, err
 	}
 	cid, queued, err := g.n.PublishBlob(ctx, r, meta)
 	if err != nil {
@@ -500,13 +557,13 @@ func (g *Group) run(ctx context.Context) {
 			cancel()
 		}
 		g.repost(ctx)
-		g.changed(ctx)
+		_ = g.changed(ctx) // a failed save is retried at the next tick
 	}
 }
 
 // changed reports what changed since it last looked, and saves the state
 // if anything did, or an earlier save didn't cover everything.
-func (g *Group) changed(ctx context.Context) {
+func (g *Group) changed(ctx context.Context) error {
 	var events []Event
 	err := g.n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
 		g.mu.Lock()
@@ -567,17 +624,18 @@ func (g *Group) changed(ctx context.Context) {
 		return nil
 	})
 	if err != nil {
-		return
+		return err
 	}
 	g.mu.Lock()
 	dirty := g.gen != g.savedGen
 	g.mu.Unlock()
 	if dirty {
-		_ = g.save(ctx) // marks only what its snapshot covered; a failure is retried at the next tick
+		err = g.save(ctx) // marks only what its snapshot covered; a failure is retried at the next tick
 	}
 	for _, e := range events {
 		g.app.emit(e)
 	}
+	return err
 }
 
 // save writes the group's state to its directory.
@@ -614,9 +672,11 @@ func (g *Group) snapshot(ctx context.Context) (snapshot, uint64, error) {
 	return s, gen, err
 }
 
-// markSaved records that a save covered every change up to gen.
+// markSaved records that a save covered every change up to gen, and so
+// everything signed before it.
 func (g *Group) markSaved(gen uint64) {
 	g.mu.Lock()
+	g.unsaved = nil
 	if gen > g.savedGen {
 		g.savedGen = gen
 	}

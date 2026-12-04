@@ -579,6 +579,61 @@ func (s *Set) Add(e *Entry) (bool, error) {
 	return l.add(e, &s.gone)
 }
 
+// Restore takes back an entry from this member's own saved state, which
+// holds what the log held: like Add, except that a removed author's entry
+// at or below its cutoff is taken whether or not the recorded head's chain
+// reaches it yet. Add refuses those (ErrOffChain) from peers, but one
+// saved here was held before the removal, and cut keeps those, so a
+// member that restarts shows what it showed before. Entries go back
+// author by author, lowest first.
+func (s *Set) Restore(e *Entry) (bool, error) {
+	e, err := Decode(e.Encode())
+	if err != nil {
+		return false, err
+	}
+	if err := s.check(e); err != nil {
+		return false, err
+	}
+	l := s.logs[e.Author]
+	if l == nil {
+		l = newLog(e.Author, s.eligible)
+		s.logs[e.Author] = l
+	}
+	s.apply(e.Author, l)
+	if !l.removed {
+		return l.add(e, &s.gone)
+	}
+	if e.Seq > l.cutSeq || (e.Seq == l.cutSeq && e.id != l.cutHead) {
+		return false, ErrPastCutoff
+	}
+	if l.bySeq[e.Seq] != nil {
+		return false, nil
+	}
+	l.put(e)
+	// As cut anchors what it keeps: from the recorded head down, if held.
+	l.low = l.cutSeq + 1
+	if l.cutSeq > 0 && l.bySeq[l.cutSeq] != nil {
+		l.low = l.cutSeq
+		l.anchorDown(&s.gone)
+	}
+	l.retop(1, &s.gone)
+	return true, nil
+}
+
+// RestorePeak raises author's high-water mark (Log.Peak) to peak, from
+// this member's own saved state: entries it held may have been dropped
+// since (a cut a later fold lifted), and a log that forgot them would let
+// its owner sign another entry at their numbers.
+func (s *Set) RestorePeak(author keys.PublicKey, peak uint64) {
+	l := s.logs[author]
+	if l == nil {
+		l = newLog(author, s.eligible)
+		s.logs[author] = l
+	}
+	s.apply(author, l)
+	l.peak = max(l.peak, peak)
+}
+
 // AddFork takes a fork proof a peer holds: two entries the author signed
 // that can't both be on one chain. Neither is stored, so taking a proof
 // never shows an entry, and it needs no room in the log's window. A proof
@@ -588,7 +643,15 @@ func (s *Set) Add(e *Entry) (bool, error) {
 // after its removal, which members never store (see addRemoved), so a
 // proof from a peer can't be told from one made to hide its log. A proof
 // a member held from before the removal stays (see cut).
-func (s *Set) AddFork(p *ForkProof) (bool, error) {
+func (s *Set) AddFork(p *ForkProof) (bool, error) { return s.addFork(p, false) }
+
+// RestoreFork takes back a fork proof from this member's own saved state.
+// Unlike AddFork it keeps a removed author's proof: one saved here was
+// held before the removal (AddFork refuses them after), and cut keeps
+// those, so a member that restarts agrees with one that didn't.
+func (s *Set) RestoreFork(p *ForkProof) (bool, error) { return s.addFork(p, true) }
+
+func (s *Set) addFork(p *ForkProof, local bool) (bool, error) {
 	var es [2]*Entry
 	for i, e := range []*Entry{p.A, p.B} {
 		d, err := Decode(e.Encode())
@@ -612,7 +675,7 @@ func (s *Set) AddFork(p *ForkProof) (bool, error) {
 		(a.Seq != b.Seq && (b.Seq != a.Seq+1 || b.Prev == a.id)) {
 		return false, ErrMalformed // not a fork
 	}
-	if _, removed := s.cutoffs[a.Author]; removed {
+	if _, removed := s.cutoffs[a.Author]; removed && !local {
 		return false, nil
 	}
 	l := s.logs[a.Author]
