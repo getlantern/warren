@@ -62,6 +62,9 @@ func TestStoreContract(t *testing.T) {
 			if _, ok := store.Proof(b.ID, 3); ok {
 				t.Fatal("a replaced piece kept its old proof")
 			}
+			if got, err := store.Get(b.ID, 3); err != nil || !bytes.Equal(got, piece(b, 3, 9)) {
+				t.Fatalf("a replaced piece's new bytes: %v", err)
+			}
 			got := store.Pieces(b.ID)
 			slices.Sort(got)
 			if !slices.Equal(got, []uint32{1, 3}) {
@@ -487,5 +490,60 @@ func TestDirStoreSealSizes(t *testing.T) {
 				t.Fatalf("read back %d bytes: %v", size, err)
 			}
 		}
+	}
+}
+
+// TestDirStoreDamagedProof: a piece whose stored proof is damaged is
+// dropped rather than trusted as one stored without a proof, so it's
+// fetched again.
+func TestDirStoreDamagedProof(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 1, piece(b, 1, 1), []Hash{{4}}); err != nil {
+		t.Fatal(err)
+	}
+	pf := filepath.Join(d.blobDir(b.ID), dirProofsDir, "1")
+	if err := os.WriteFile(pf, []byte("not a whole hash"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.Proof(b.ID, 1); ok {
+		t.Fatal("a damaged proof read back")
+	}
+	if d.Has(b.ID, 1) {
+		t.Fatal("a piece with a damaged proof is still held")
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Has(b.ID, 1) {
+		t.Fatal("a piece dropped for its damaged proof is held after reopening")
+	}
+}
+
+// TestDirStoreReplacedReopens: a replaced piece's new bytes are what a
+// reopened store holds.
+func TestDirStoreReplacedReopens(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: MinPieceSize, PieceSize: MinPieceSize}
+	for _, fill := range []byte{1, 2} {
+		if err := d.Put(b, 0, piece(b, 0, fill), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := again.Get(b.ID, 0); err != nil || !bytes.Equal(got, piece(b, 0, 2)) {
+		t.Fatalf("a replaced piece after reopening: %v", err)
 	}
 }

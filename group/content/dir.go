@@ -26,8 +26,10 @@ import (
 // what an interrupted write left: its temporary files, and any blob
 // directory with no holdings file (made, nothing recorded yet). A blob
 // directory it can't read is left alone, unlisted. Content is addressed by
-// its ID, so a blob is never replaced: a seal or a fetch only fills in
-// pieces not yet held, which can only be the same ones.
+// its ID, so a Commit over a held blob only fills in the pieces missing;
+// Put replaces a held piece (a repair), so its caller verifies what it
+// puts. Every write is synced before it's reported done, so a crash or a
+// power loss leaves what was reported stored.
 type DirStore struct {
 	root string
 
@@ -166,12 +168,27 @@ func (s *DirStore) create(b Blob) (*dirBlob, error) {
 	var info [12]byte
 	binary.BigEndian.PutUint64(info[:], b.Size)
 	binary.BigEndian.PutUint32(info[8:], b.PieceSize)
-	if err := os.WriteFile(filepath.Join(dir, dirInfoFile), info[:], 0o600); err != nil {
+	// Whole or not at all, so a failed write leaves an unfinished create
+	// the next Put clears.
+	if err := s.writeAtomic(filepath.Join(dir, dirInfoFile), info[:]); err != nil {
+		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	db := &dirBlob{info: b, n: n, have: make([]byte, (n+7)/8), held: map[uint32]struct{}{}}
 	s.blobs[b.ID] = db
 	return db, nil
+}
+
+// unhold records piece i no longer held. mu held.
+func (s *DirStore) unhold(db *dirBlob, i uint32) error {
+	have := append([]byte(nil), db.have...)
+	have[i/8] &^= 1 << (i % 8)
+	if err := s.writeAtomic(filepath.Join(s.blobDir(db.info.ID), dirHaveFile), have); err != nil {
+		return err
+	}
+	db.have = have
+	delete(db.held, i)
+	return nil
 }
 
 func (db *dirBlob) has(i uint32) bool {
@@ -232,6 +249,9 @@ func (s *DirStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 		return err
 	}
 	_, werr := f.WriteAt(piece, int64(i)*stride(b))
+	if werr == nil {
+		werr = f.Sync() // before it's recorded held
+	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}
@@ -297,8 +317,16 @@ func (s *DirStore) Proof(id ID, i uint32) ([]Hash, bool) {
 	if db == nil || !db.has(i) {
 		return nil, false
 	}
-	raw, err := os.ReadFile(filepath.Join(s.blobDir(id), dirProofsDir, strconv.FormatUint(uint64(i), 10)))
+	pf := filepath.Join(s.blobDir(id), dirProofsDir, strconv.FormatUint(uint64(i), 10))
+	raw, err := os.ReadFile(pf)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false // stored without one (sealed here)
+	}
 	if err != nil || len(raw)%len(Hash{}) != 0 {
+		// Damaged: a piece whose proof is lost can't be trusted as one
+		// stored without, so it's dropped, to be fetched again.
+		_ = s.unhold(db, i)
+		_ = os.Remove(pf)
 		return nil, false
 	}
 	out := make([]Hash, len(raw)/len(Hash{}))
@@ -354,15 +382,16 @@ func (s *DirStore) Delete(id ID) error {
 	if err := os.RemoveAll(s.blobDir(id)); err != nil {
 		return fmt.Errorf("content: deleting blob %x: %w", id[:4], err)
 	}
-	return nil
+	return syncDir(s.root)
 }
 
 type dirWriter struct {
-	s    *DirStore
-	f    *os.File
-	n    uint32 // pieces written
-	full int    // the first piece's length: every one but the last is that long
-	done bool
+	s       *DirStore
+	f       *os.File
+	n       uint32 // pieces written
+	full    int    // the first piece's length: every one but the last is that long
+	done    bool
+	cleaned bool // its temporary file is gone
 }
 
 func (w *dirWriter) Put(i uint32, piece []byte) error {
@@ -388,19 +417,19 @@ func (w *dirWriter) Commit(b Blob) error {
 	w.done = true
 	n, err := Pieces(b.Size, b.PieceSize)
 	if err != nil {
-		w.cleanup()
+		_ = w.cleanup()
 		return err
 	}
 	if w.n != n || (n > 1 && int64(w.full) != stride(b)) {
-		w.cleanup()
+		_ = w.cleanup()
 		return fmt.Errorf("content: sealed %d pieces, blob has %d", w.n, n)
 	}
 	if err := w.f.Sync(); err != nil {
-		w.cleanup()
+		_ = w.cleanup()
 		return err
 	}
 	if err := w.f.Close(); err != nil {
-		w.cleanup()
+		_ = w.cleanup()
 		return err
 	}
 	w.s.mu.Lock()
@@ -408,14 +437,14 @@ func (w *dirWriter) Commit(b Blob) error {
 	if db := w.s.load(b.ID); db != nil {
 		// Held in part already (fetched, say): same ID, same pieces, so
 		// only the missing ones are copied in.
-		defer w.cleanup()
+		defer func() { _ = w.cleanup() }()
 		if db.info != b {
 			return fmt.Errorf("content: blob %x is held with another description", b.ID[:4])
 		}
 		return w.fill(db)
 	}
 	if err := w.s.clearUnfinished(b.ID); err != nil {
-		w.cleanup()
+		_ = w.cleanup()
 		return err
 	}
 	// New: the whole blob directory is made in tmp and moved into place in
@@ -423,7 +452,7 @@ func (w *dirWriter) Commit(b Blob) error {
 	// in place and complete: never data without its holdings.
 	stage, err := os.MkdirTemp(filepath.Join(w.s.root, dirTmp), "blob-*")
 	if err != nil {
-		w.cleanup()
+		_ = w.cleanup()
 		return err
 	}
 	have := make([]byte, (n+7)/8)
@@ -435,11 +464,17 @@ func (w *dirWriter) Commit(b Blob) error {
 	binary.BigEndian.PutUint32(info[8:], b.PieceSize)
 	err = errors.Join(
 		os.Rename(w.f.Name(), filepath.Join(stage, dirDataFile)),
-		os.WriteFile(filepath.Join(stage, dirInfoFile), info[:], 0o600),
-		os.WriteFile(filepath.Join(stage, dirHaveFile), have, 0o600),
+		writeSynced(filepath.Join(stage, dirInfoFile), info[:]),
+		writeSynced(filepath.Join(stage, dirHaveFile), have),
 		os.Mkdir(filepath.Join(stage, dirProofsDir), 0o700))
 	if err == nil {
+		err = syncDir(stage)
+	}
+	if err == nil {
 		err = os.Rename(stage, w.s.blobDir(b.ID))
+	}
+	if err == nil {
+		err = syncDir(w.s.root)
 	}
 	if err != nil {
 		_ = os.RemoveAll(stage)
@@ -499,17 +534,22 @@ func (w *dirWriter) fill(db *dirBlob) error {
 }
 
 func (w *dirWriter) Abort() error {
-	if w.done {
+	if w.done && w.cleaned {
 		return nil
 	}
 	w.done = true
-	w.cleanup()
-	return nil
+	return w.cleanup()
 }
 
-func (w *dirWriter) cleanup() {
+// cleanup closes and removes the temporary file; a failure can be retried
+// by Abort.
+func (w *dirWriter) cleanup() error {
 	_ = w.f.Close()
-	_ = os.Remove(w.f.Name())
+	if err := os.Remove(w.f.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("content: removing an aborted blob's file: %w", err)
+	}
+	w.cleaned = true
+	return nil
 }
 
 // writeAtomic writes data to path through a temporary file in tmp and a
@@ -525,6 +565,11 @@ func (s *DirStore) writeAtomic(path string, data []byte) error {
 		_ = os.Remove(f.Name())
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return err
+	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(f.Name())
 		return err
@@ -533,5 +578,34 @@ func (s *DirStore) writeAtomic(path string, data []byte) error {
 		_ = os.Remove(f.Name())
 		return err
 	}
-	return nil
+	return syncDir(filepath.Dir(path))
+}
+
+// writeSynced writes a new file and syncs it.
+func writeSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// syncDir makes a rename or removal in dir durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
