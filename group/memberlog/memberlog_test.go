@@ -1238,3 +1238,46 @@ func TestAddForkAnyEpoch(t *testing.T) {
 		t.Fatalf("a proof under an epoch that stopped counting: %v %v", ok, err)
 	}
 }
+
+// TestLastFlagsHeldTail: Last, past the visible head (here stopped short
+// of a fork point), flags a held entry whose epoch stopped counting.
+func TestLastFlagsHeldTail(t *testing.T) {
+	x := newFixture(t)
+	f := x.fold(t)
+	stale := x.stalePair(t, f)
+	rm, err := (&roster.Writer{R: stale, Me: x.admin}).Remove(x.mirror.Public(), 0, [32]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf, err := stale.Fold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := x.r.Keyring(x.owner).Epochs[x.r.Group()]
+	e1, _ := Write(x.owner, x.r.Group(), nil, x.r.Group(), g, App, []byte("1"))
+	key := stale.Keyring(x.owner).Epochs[rm.ID()]
+	e2, _ := Write(x.owner, x.r.Group(), e1, rm.ID(), key, App, []byte("2"))
+	s := NewSet(x.r.Group())
+	update(t, s, sf)
+	for _, e := range []*Entry{e1, e2} {
+		if _, err := s.Add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := x.r.Add(rm); err != nil {
+		t.Fatal(err)
+	}
+	update(t, s, x.fold(t)) // e2's epoch stops counting
+	other, _ := Write(x.owner, x.r.Group(), e1, x.r.Group(), g, App, []byte("2'"))
+	if _, err := s.AddFork(&ForkProof{A: e2, B: other}); err != nil {
+		t.Fatal(err)
+	}
+	l := s.Log(x.owner.Public())
+	if h := l.Head(); h == nil || h.Seq != 1 {
+		t.Fatalf("head %v, want entry 1 (before the fork point)", h)
+	}
+	last := l.Last()
+	if last == nil || last.Seq != 2 || !last.Withheld {
+		t.Fatalf("Last past the head: %v, want entry 2 flagged withheld", last)
+	}
+}

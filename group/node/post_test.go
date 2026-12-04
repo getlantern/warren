@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/getlantern/warren/group/content"
+	"github.com/getlantern/warren/group/join"
 	"github.com/getlantern/warren/group/keys"
 	"github.com/getlantern/warren/group/memberlog"
 	"github.com/getlantern/warren/group/roster"
@@ -714,5 +715,143 @@ func postAfterCut(t *testing.T, gap bool) {
 	})
 	if queued, err := n.Post(ctx, []byte("other two")); !errors.Is(err, ErrHidden) || queued {
 		t.Fatalf("a post at the head a voided cut left: queued %v, %v", queued, err)
+	}
+}
+
+// TestRestoredNodeWaitsToSign: a node restored from a backup taken before
+// its member wrote entries 2 and 3 signs nothing until the app ends the
+// restore: a post is held, an invite refused (ErrRestoring); a sync brings
+// back entries 2 and 3 and is listed (Synced) but doesn't end it; then
+// EndRestore lands the held post at 4, with no fork. Unrestored, the same
+// post would fork the log at 2.
+func TestRestoredNodeWaitsToSign(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	owner := x.join(t, host(t, seed), x.owner, x.r)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	if _, err := a.Post(ctx, []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	var first *memberlog.Entry
+	if err := a.Do(ctx, func(_ *roster.Roster, logs *memberlog.Set) error {
+		first = logs.Log(x.m1.Public()).Entry(1)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []string{"2", "3"} { // written after the backup
+		if _, err := a.Post(ctx, []byte(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := owner.Call(ctx, x.m1.Public()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Leave(ctx); err != nil { // the device is lost
+		t.Fatal(err)
+	}
+	backup := memberlogSet(t, x.r)
+	if _, err := backup.Add(first); err != nil {
+		t.Fatal(err)
+	}
+	b := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.Logs, c.Restored = backup, true })
+	if !b.Restoring() {
+		t.Fatal("a restored node isn't restoring")
+	}
+	if queued, err := b.Post(ctx, []byte("4")); err != nil || !queued {
+		t.Fatalf("a post while restoring: queued %v, %v", queued, err)
+	}
+	if _, err := b.Invite(ctx, 1, time.Hour, nil); !errors.Is(err, ErrRestoring) {
+		t.Fatalf("an invite while restoring: %v, want ErrRestoring", err)
+	}
+	if err := b.Call(ctx, x.owner.Public()); err != nil {
+		t.Fatal(err)
+	}
+	// A completed sync doesn't end it (the peer could have missed entries
+	// 2 and 3): it's listed for the app, which ends it.
+	if !b.Restoring() {
+		t.Fatal("a sync ended the restore")
+	}
+	if s := b.Synced(); len(s) != 1 || s[0] != x.owner.Public() {
+		t.Fatalf("synced %v, want the owner", s)
+	}
+	b.mu.Lock()
+	held := len(b.queue)
+	b.mu.Unlock()
+	if held != 1 {
+		t.Fatalf("%d held before EndRestore, want 1", held)
+	}
+	if err := b.EndRestore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b.Restoring() {
+		t.Fatal("still restoring after EndRestore")
+	}
+	b.mu.Lock()
+	l := b.cfg.Logs.Log(x.m1.Public())
+	es, fork, queue := l.Entries(), l.Fork(), len(b.queue)
+	b.mu.Unlock()
+	if fork != nil || queue != 0 || len(es) != 4 {
+		t.Fatalf("after the sync: %d entries, fork %v, %d held", len(es), fork != nil, queue)
+	}
+	if es[3].Seq != 4 {
+		t.Fatalf("the held post landed at %d, want 4", es[3].Seq)
+	}
+}
+
+// TestRestoredNodeDefersSigning: while restoring, a node answers no join
+// under an invite it restored (an approval signs an add), and an admin's
+// node writes no corrective rekey for an exposed roster.
+func TestRestoredNodeDefersSigning(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c := copyRoster(t, x.r)
+	issued, _, err := join.Issue(&roster.Writer{R: c, Me: x.owner}, 1, time.Hour, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := host(t, seed).Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
+		CallTimeout: 3 * time.Second, SessionTimeout: 15 * time.Second, Restored: true, Issued: []*join.Issued{issued}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host(t, seed).JoinByInvite(ctx, issued.Invite, me(70), "j", joinCfg); !errors.Is(err, join.ErrAdminBehind) {
+		t.Fatalf("a join answered while restoring: %v, want ErrAdminBehind", err)
+	}
+	if !o.Restoring() {
+		t.Fatal("a join attempt ended the restore")
+	}
+
+	y := newGroup(t)
+	a := y.admins(t)
+	if err := y.expose(y.r); err != nil {
+		t.Fatal(err)
+	}
+	f, err := y.r.Fold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	y.g = y.r.Keyring(a).Secrets[f.Current]
+	n := y.joinWith(t, host(t, seed), a, y.r, func(c *Config) { c.Restored = true })
+	if !n.Paused() { // Join ticks: a corrective rekey there lifts the pause
+		t.Fatal("not paused: a corrective rekey was written while restoring")
+	}
+	if err := n.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var rekeyed bool
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		f, err := r.Fold()
+		rekeyed = err == nil && !r.NeedsRekey(f)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rekeyed || !n.Restoring() {
+		t.Fatal("a restoring admin's node wrote the corrective rekey")
 	}
 }

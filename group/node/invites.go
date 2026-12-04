@@ -42,8 +42,12 @@ type invite struct {
 // a deliver), it refuses them (join.ErrAdminBehind). If
 // a listener fails (a full listener table, say), the invite is still
 // returned, with the error: it is recorded and held, and Tick retries the
-// listener. If Config.Invites can't save it, no invite is returned.
+// listener. If Config.Invites can't save it, no invite is returned. A
+// node restoring from a backup refuses (ErrRestoring).
 func (n *Node) Invite(ctx context.Context, uses uint32, ttl time.Duration, hints []netip.AddrPort) (*join.Issued, error) {
+	if n.restoring.Load() {
+		return nil, ErrRestoring // issuing signs an invite operation
+	}
 	var issued *join.Issued
 	err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
 		var err error
@@ -220,7 +224,9 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 		// answer, which checks everything again.
 		var ask bool
 		err = n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
-			if !n.onCurrentSecret(r) {
+			if !n.onCurrentSecret(r) || n.restoring.Load() {
+				// Restoring: an approval signs an add or a deliver. Refused
+				// as an admin not caught up, which a joiner retries.
 				return join.ErrAdminBehind
 			}
 			ask = join.NeedsApproval(cfg(r), req)
@@ -252,7 +258,7 @@ func (n *Node) serveJoin(ctx context.Context, c *endpoint.Conn, issued *join.Iss
 			behind bool
 		)
 		if n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
-			if !n.onCurrentSecret(r) {
+			if !n.onCurrentSecret(r) || n.restoring.Load() {
 				behind = true
 				return nil
 			}

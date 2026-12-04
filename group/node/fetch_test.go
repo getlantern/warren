@@ -1409,3 +1409,32 @@ func TestWithheldOwnBlobKept(t *testing.T) {
 		t.Fatalf("after eviction, the own log wasn't brought to the fold: %d entries, %d withdrawn", len(es), len(w))
 	}
 }
+
+// TestRestoringEvictsNothing: a node restored from a backup evicts nothing
+// past its budget: its log may lack the announcement of a blob the store
+// holds, published after the backup.
+func TestRestoringEvictsNothing(t *testing.T) {
+	x := newGroup(t)
+	stored := int64(content.PieceLen(content.DefaultPieceSize, content.DefaultPieceSize, 0))
+	n := x.joinWith(t, host(t, network(t, 5)), x.m1, x.r, func(c *Config) { c.Budget, c.Restored = stored, true })
+	var ids []content.ID
+	for range 2 { // in the store, announced after the backup (not in its log)
+		s, err := content.SealTo(n.cfg.Store, bytes.NewReader(make([]byte, content.DefaultPieceSize)), content.DefaultPieceSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, s.ID) // each sealed under a fresh key: distinct
+	}
+	if ids[0] == ids[1] {
+		t.Fatal("two seals made one blob")
+	}
+	ctx := context.Background()
+	if err := n.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if _, ok := n.cfg.Store.Info(id); !ok {
+			t.Fatal("a restoring node evicted a blob")
+		}
+	}
+}

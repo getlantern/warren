@@ -16,9 +16,45 @@ import (
 // pauses it too.
 func (n *Node) Paused() bool { return n.paused.Load() }
 
+// Restoring reports whether the node, started from a backup
+// (Config.Restored), is waiting for the app to end the restore
+// (EndRestore) before it signs anything: posts are held meanwhile,
+// invites, joins and a corrective rekey wait (ErrRestoring), and nothing
+// is evicted. An app tells its user it's catching up with the group.
+func (n *Node) Restoring() bool { return n.restoring.Load() }
+
+// Synced is the members a session completed with while restoring, each of
+// which sent what it holds of this member's roster operations and log: the
+// app ends the restore (EndRestore) once it judges those enough, say the
+// owner, or a few members. One that missed this member's latest entries
+// can't tell, so a single sync may not be.
+func (n *Node) Synced() []keys.PublicKey {
+	n.smu.Lock()
+	defer n.smu.Unlock()
+	out := make([]keys.PublicKey, 0, len(n.synced))
+	for k := range n.synced {
+		out = append(out, k)
+	}
+	return out
+}
+
+// EndRestore ends a restore (Config.Restored): the node signs again, and
+// appends the posts it held, in order. It's a no-op on a node that isn't
+// restoring.
+func (n *Node) EndRestore(ctx context.Context) error {
+	if !n.restoring.Load() {
+		return nil
+	}
+	return n.Do(ctx, func(*roster.Roster, *memberlog.Set) error {
+		n.restoring.Store(false) // Do's refresh flushes the held posts
+		return nil
+	})
+}
+
 // Post appends an app entry, body, to this member's own log under the
-// current epoch key. While publishing is paused, or the member doesn't hold
-// that key yet (pending a deliver), it is held instead and appended, in
+// current epoch key. While publishing is paused, the node is restoring
+// (Restoring), or the member doesn't hold that key yet (pending a
+// deliver), it is held instead and appended, in
 // order, once it can be: queued reports that it wasn't appended by the
 // time Post returns (it's held, or TakeHeld has handed it over), and
 // ErrQueueFull a hold past MaxQueued. A mirror or a removed member can't
@@ -62,7 +98,7 @@ func (n *Node) post(ctx context.Context, kind memberlog.Kind, body []byte) (queu
 			return fmt.Errorf("%w: %w", ErrHeldFailed, n.flushErr)
 		}
 		// Behind anything held, so posts keep their order.
-		if !ok || n.paused.Load() || len(n.queue) > 0 {
+		if !ok || n.paused.Load() || n.restoring.Load() || len(n.queue) > 0 {
 			if len(n.queue) >= MaxQueued {
 				return ErrQueueFull
 			}
@@ -234,7 +270,7 @@ func (n *Node) flush() {
 // the fold after it no longer calls for one. Other nodes, and a roster that
 // won't fold, don't claim the group for it.
 func (n *Node) correct(ctx context.Context) error {
-	if !n.paused.Load() || !n.admin() {
+	if !n.paused.Load() || !n.admin() || n.restoring.Load() {
 		return nil
 	}
 	return n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
