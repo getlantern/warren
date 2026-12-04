@@ -22,7 +22,9 @@ import (
 // into place on Commit, so a crash leaves no half-sealed blob behind.
 //
 // One DirStore must own its directory: two in one process, or two
-// processes, would each cache what's held and disagree.
+// processes, would each cache what's held and disagree. Opening it removes
+// what an interrupted write left: temporary files, and blob directories
+// holding no piece.
 type DirStore struct {
 	root string
 
@@ -33,7 +35,8 @@ type DirStore struct {
 type dirBlob struct {
 	info Blob
 	n    uint32
-	have []byte // a bit a piece
+	have []byte              // a bit a piece, as saved
+	held map[uint32]struct{} // the same, to list without scanning every index
 }
 
 const (
@@ -57,7 +60,38 @@ func NewDirStore(dir string) (*DirStore, error) {
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		return nil, fmt.Errorf("content: opening the store: %w", err)
 	}
-	return &DirStore{root: dir, blobs: map[ID]*dirBlob{}}, nil
+	s := &DirStore{root: dir, blobs: map[ID]*dirBlob{}}
+	// A blob directory holding no piece is what a crash left between
+	// making it and recording its first piece: nothing lists it, so
+	// nothing would ever delete it.
+	for _, id := range s.blobIDs() {
+		if db := s.load(id); db == nil || len(db.held) == 0 {
+			delete(s.blobs, id)
+			if err := os.RemoveAll(s.blobDir(id)); err != nil {
+				return nil, fmt.Errorf("content: clearing an unfinished blob: %w", err)
+			}
+		}
+	}
+	return s, nil
+}
+
+// blobIDs lists the blob directories present.
+func (s *DirStore) blobIDs() []ID {
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return nil
+	}
+	var out []ID
+	for _, e := range entries {
+		var id ID
+		if !e.IsDir() || len(e.Name()) != 2*len(id) {
+			continue
+		}
+		if _, err := hex.Decode(id[:], []byte(e.Name())); err == nil {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func (s *DirStore) blobDir(id ID) string { return filepath.Join(s.root, hex.EncodeToString(id[:])) }
@@ -85,7 +119,14 @@ func (s *DirStore) load(id ID) *dirBlob {
 	if err != nil || len(have) != int(n+7)/8 {
 		have = make([]byte, (n+7)/8)
 	}
-	db := &dirBlob{info: b, n: n, have: have}
+	db := &dirBlob{info: b, n: n, have: have, held: map[uint32]struct{}{}}
+	for k, byt := range have { // once, at load: not on every call
+		for bit := range 8 {
+			if i := uint32(k*8 + bit); byt&(1<<bit) != 0 && i < n {
+				db.held[i] = struct{}{}
+			}
+		}
+	}
 	s.blobs[id] = db
 	return db
 }
@@ -106,26 +147,27 @@ func (s *DirStore) create(b Blob) (*dirBlob, error) {
 	if err := os.WriteFile(filepath.Join(dir, dirInfoFile), info[:], 0o600); err != nil {
 		return nil, err
 	}
-	db := &dirBlob{info: b, n: n, have: make([]byte, (n+7)/8)}
+	db := &dirBlob{info: b, n: n, have: make([]byte, (n+7)/8), held: map[uint32]struct{}{}}
 	s.blobs[b.ID] = db
 	return db, nil
 }
 
-func (db *dirBlob) held(i uint32) bool { return i < db.n && db.have[i/8]&(1<<(i%8)) != 0 }
-
-func (db *dirBlob) count() int {
-	c := 0
-	for i := range db.n {
-		if db.held(i) {
-			c++
-		}
-	}
-	return c
+func (db *dirBlob) has(i uint32) bool {
+	_, ok := db.held[i]
+	return ok
 }
 
-// saveHave writes which pieces are held. mu held.
-func (s *DirStore) saveHave(db *dirBlob) error {
-	return writeFileAtomic(filepath.Join(s.blobDir(db.info.ID), dirHaveFile), db.have)
+// hold records piece i held: saved first, so the cache never claims a
+// piece the file doesn't, even when the save fails. mu held.
+func (s *DirStore) hold(db *dirBlob, i uint32) error {
+	have := append([]byte(nil), db.have...)
+	have[i/8] |= 1 << (i % 8)
+	if err := writeFileAtomic(filepath.Join(s.blobDir(db.info.ID), dirHaveFile), have); err != nil {
+		return fmt.Errorf("content: recording piece %d: %w", i, err)
+	}
+	db.have = have
+	db.held[i] = struct{}{}
+	return nil
 }
 
 // Create starts writing a blob.
@@ -175,9 +217,8 @@ func (s *DirStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 	} else if err := os.Remove(pf); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err // a proof stays with the piece it proves
 	}
-	if !db.held(i) {
-		db.have[i/8] |= 1 << (i % 8)
-		return s.saveHave(db) // last: a piece is held only once it's written
+	if !db.has(i) {
+		return s.hold(db, i) // last: a piece is held only once it's written
 	}
 	return nil
 }
@@ -187,16 +228,21 @@ func (s *DirStore) Get(id ID, i uint32) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	db := s.load(id)
-	if db == nil || !db.held(i) {
+	if db == nil || !db.has(i) {
 		return nil, ErrNotStored
 	}
 	f, err := os.Open(filepath.Join(s.blobDir(id), dirDataFile))
 	if err != nil {
-		return nil, ErrNotStored
+		return nil, fmt.Errorf("content: reading piece %d: %w", i, err)
 	}
 	defer f.Close()
 	buf := make([]byte, PieceLen(db.info.Size, db.info.PieceSize, i))
-	if _, err := f.ReadAt(buf, int64(i)*stride(db.info)); err != nil && !errors.Is(err, io.EOF) {
+	// A short read is an error, end of file included: a truncated file's
+	// zeros aren't the piece.
+	if n, err := f.ReadAt(buf, int64(i)*stride(db.info)); n < len(buf) {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, fmt.Errorf("content: reading piece %d: %w", i, err)
 	}
 	return buf, nil
@@ -207,7 +253,7 @@ func (s *DirStore) Has(id ID, i uint32) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	db := s.load(id)
-	return db != nil && db.held(i)
+	return db != nil && db.has(i)
 }
 
 // Proof returns piece i's stored proof.
@@ -215,7 +261,7 @@ func (s *DirStore) Proof(id ID, i uint32) ([]Hash, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	db := s.load(id)
-	if db == nil || !db.held(i) {
+	if db == nil || !db.has(i) {
 		return nil, false
 	}
 	raw, err := os.ReadFile(filepath.Join(s.blobDir(id), dirProofsDir, strconv.FormatUint(uint64(i), 10)))
@@ -233,20 +279,9 @@ func (s *DirStore) Proof(id ID, i uint32) ([]Hash, bool) {
 func (s *DirStore) Blobs() []Blob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entries, err := os.ReadDir(s.root)
-	if err != nil {
-		return nil
-	}
 	var out []Blob
-	for _, e := range entries {
-		var id ID
-		if !e.IsDir() || len(e.Name()) != 2*len(id) {
-			continue
-		}
-		if _, err := hex.Decode(id[:], []byte(e.Name())); err != nil {
-			continue
-		}
-		if db := s.load(id); db != nil && db.count() > 0 {
+	for _, id := range s.blobIDs() {
+		if db := s.load(id); db != nil && len(db.held) > 0 {
 			out = append(out, db.info)
 		}
 	}
@@ -257,7 +292,7 @@ func (s *DirStore) Blobs() []Blob {
 func (s *DirStore) Info(id ID) (Blob, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if db := s.load(id); db != nil && db.count() > 0 {
+	if db := s.load(id); db != nil && len(db.held) > 0 {
 		return db.info, true
 	}
 	return Blob{}, false
@@ -271,11 +306,9 @@ func (s *DirStore) Pieces(id ID) []uint32 {
 	if db == nil {
 		return nil
 	}
-	var out []uint32
-	for i := range db.n {
-		if db.held(i) {
-			out = append(out, i)
-		}
+	out := make([]uint32, 0, len(db.held))
+	for i := range db.held {
+		out = append(out, i)
 	}
 	return out
 }
@@ -337,27 +370,56 @@ func (w *dirWriter) Commit(b Blob) error {
 		w.cleanup()
 		return err
 	}
+	// The whole blob directory is made in tmp and moved into place in one
+	// rename, so a crash leaves it in tmp, cleared on the next open, or in
+	// place and complete: never data without its holdings.
+	tmp := filepath.Join(w.s.root, dirTmp)
+	stage, err := os.MkdirTemp(tmp, "blob-*")
+	if err != nil {
+		w.cleanup()
+		return err
+	}
+	have := make([]byte, (n+7)/8)
+	for i := range n {
+		have[i/8] |= 1 << (i % 8)
+	}
+	var info [12]byte
+	binary.BigEndian.PutUint64(info[:], b.Size)
+	binary.BigEndian.PutUint32(info[8:], b.PieceSize)
+	err = errors.Join(
+		os.Rename(w.f.Name(), filepath.Join(stage, dirDataFile)),
+		os.WriteFile(filepath.Join(stage, dirInfoFile), info[:], 0o600),
+		os.WriteFile(filepath.Join(stage, dirHaveFile), have, 0o600),
+		os.Mkdir(filepath.Join(stage, dirProofsDir), 0o700))
+	if err != nil {
+		_ = os.RemoveAll(stage)
+		_ = os.Remove(w.f.Name())
+		return fmt.Errorf("content: committing blob %x: %w", b.ID[:4], err)
+	}
 	w.s.mu.Lock()
 	defer w.s.mu.Unlock()
 	delete(w.s.blobs, b.ID)
-	if err := os.RemoveAll(w.s.blobDir(b.ID)); err != nil { // replaces a partial copy
-		_ = os.Remove(w.f.Name())
-		return err
+	dst := w.s.blobDir(b.ID)
+	var old string
+	if _, err := os.Stat(dst); err == nil { // a partial copy, replaced
+		if old, err = os.MkdirTemp(tmp, "old-*"); err != nil {
+			_ = os.RemoveAll(stage)
+			return err
+		}
+		if err := os.Rename(dst, filepath.Join(old, "blob")); err != nil {
+			_ = os.RemoveAll(stage)
+			_ = os.RemoveAll(old)
+			return err
+		}
 	}
-	db, err := w.s.create(b)
-	if err != nil {
-		_ = os.Remove(w.f.Name())
-		return err
+	if err := os.Rename(stage, dst); err != nil {
+		_ = os.RemoveAll(stage)
+		return fmt.Errorf("content: committing blob %x: %w", b.ID[:4], err)
 	}
-	if err := os.Rename(w.f.Name(), filepath.Join(w.s.blobDir(b.ID), dirDataFile)); err != nil {
-		delete(w.s.blobs, b.ID)
-		_ = os.RemoveAll(w.s.blobDir(b.ID))
-		return err
+	if old != "" {
+		_ = os.RemoveAll(old) // else the next open clears tmp
 	}
-	for i := range n {
-		db.have[i/8] |= 1 << (i % 8)
-	}
-	return w.s.saveHave(db) // last: held only once the data is in place
+	return nil
 }
 
 func (w *dirWriter) Abort() error {

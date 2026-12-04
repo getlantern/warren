@@ -2,6 +2,7 @@ package content
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -162,5 +163,132 @@ func TestDirStoreRefusesMisfits(t *testing.T) {
 	}
 	if d.Has(b.ID, 0) || len(d.Blobs()) != 0 {
 		t.Fatal("a refused piece is held")
+	}
+}
+
+// TestDirStoreFailedRecord: a piece whose holdings can't be saved isn't
+// reported held, and a retry once the directory is writable again stores
+// it for good.
+func TestDirStoreFailedRecord(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	bd := d.blobDir(b.ID)
+	if err := os.Chmod(bd, 0o500); err != nil { // the holdings file can't be replaced
+		t.Fatal(err)
+	}
+	if err := d.Put(b, 1, piece(b, 1, 2), nil); err == nil {
+		t.Fatal("a piece whose holdings couldn't be saved was stored")
+	}
+	if d.Has(b.ID, 1) {
+		t.Fatal("a piece whose holdings couldn't be saved is reported held")
+	}
+	if err := os.Chmod(bd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Put(b, 1, piece(b, 1, 2), nil); err != nil {
+		t.Fatal(err)
+	}
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Has(b.ID, 1) {
+		t.Fatal("a retried piece is lost on reopening")
+	}
+}
+
+// TestDirStoreSweepsUnfinished: a blob directory holding no piece (what a
+// crash leaves between making it and recording a piece) is removed when
+// the store opens.
+func TestDirStoreSweepsUnfinished(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(d.blobDir(b.ID), dirHaveFile)); err != nil { // as if it crashed before recording
+		t.Fatal(err)
+	}
+	if _, err := NewDirStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(d.blobDir(b.ID)); !os.IsNotExist(err) {
+		t.Fatalf("an unfinished blob's directory survived opening: %v", err)
+	}
+}
+
+// TestDirStoreTruncated: a piece whose data was cut short reads as an
+// error, not as zeros.
+func TestDirStoreTruncated(t *testing.T) {
+	d, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 1, piece(b, 1, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(d.blobDir(b.ID), dirDataFile), stride(b)+10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Get(b.ID, 1); err == nil {
+		t.Fatal("a truncated piece read without error")
+	}
+}
+
+// TestDirStoreAbortCleans: an aborted seal, and one whose reader fails,
+// leave no temporary file behind.
+func TestDirStoreAbortCleans(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := d.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Put(0, bytes.Repeat([]byte{1}, 100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SealTo(d, errReader{errors.New("boom")}, MinPieceSize); err == nil {
+		t.Fatal("a seal whose reader failed succeeded")
+	}
+	if left, _ := os.ReadDir(filepath.Join(dir, dirTmp)); len(left) != 0 {
+		t.Fatalf("aborted seals left %d files", len(left))
+	}
+}
+
+// TestDirStoreSparse: a blob with one piece of very many held lists that
+// piece alone.
+func TestDirStoreSparse(t *testing.T) {
+	d, err := NewDirStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: uint64(MaxPieces) * MinPieceSize, PieceSize: MinPieceSize}
+	last := uint32(MaxPieces - 1)
+	if err := d.Put(b, last, piece(b, last, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Pieces(b.ID); len(got) != 1 || got[0] != last {
+		t.Fatalf("pieces %v", got)
+	}
+	if info, ok := d.Info(b.ID); !ok || info != b {
+		t.Fatal("info")
 	}
 }
