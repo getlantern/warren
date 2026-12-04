@@ -352,3 +352,29 @@ func TestPostSavedAtOnce(t *testing.T) {
 		t.Fatal("a post isn't on disk when Post returns")
 	}
 }
+
+// TestInviteSaved: an invite, a roster change no role sees, is on disk by
+// the next tick, so a restart's roster still holds the invite its link
+// names.
+func TestInviteSaved(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, r0, _, _, err := loadState(g.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Invite(ctx, 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the invite never reached disk", func() bool {
+		_, r, _, _, err := loadState(g.dir)
+		return err == nil && r.Len() > r0.Len()
+	})
+}

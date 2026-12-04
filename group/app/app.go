@@ -105,7 +105,12 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(dir, stateFile)); errors.Is(err, os.ErrNotExist) {
-			continue // a create or join that never finished: nothing to run
+			// A create or join that never finished: nothing to run. Its
+			// identity is kept (a join may have gone through), and reported.
+			if _, ierr := os.Stat(filepath.Join(dir, identityFile)); ierr == nil {
+				a.loadErrs = append(a.loadErrs, fmt.Errorf("app: group %s: %w", e.Name(), ErrUnfinished))
+			}
+			continue
 		}
 		g, err := a.load(ctx, dir)
 		if err != nil {
@@ -254,6 +259,11 @@ func (a *App) add(g *Group) error {
 	}()
 	return nil
 }
+
+// ErrUnfinished means a group's directory holds an identity but no
+// state: a create or join stopped before it was saved. If a join went
+// through, the member can rejoin with that identity.
+var ErrUnfinished = errors.New("app: group never finished joining")
 
 // ErrClosed means the App was closed.
 var ErrClosed = errors.New("app: closed")

@@ -164,16 +164,20 @@ func loadState(dir string) (*keys.Identity, *roster.Roster, *memberlog.Set, []no
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
 		}
-		if _, err := logs.Add(e); errors.Is(err, memberlog.ErrOffChain) {
+		_, err = logs.Add(e)
+		switch {
+		case errors.Is(err, memberlog.ErrOffChain):
 			offChain = append(offChain, e)
-		} else if err != nil {
+		case errors.Is(err, memberlog.ErrNotWriter), errors.Is(err, memberlog.ErrUnknownEpoch),
+			errors.Is(err, memberlog.ErrTooFar), errors.Is(err, memberlog.ErrPastCutoff):
+			// Held once but not taken now (its author since made a mirror,
+			// say): left out, as a peer's sync would leave it.
+		case err != nil:
 			return nil, nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
 		}
 	}
 	for i := len(offChain) - 1; i >= 0; i-- {
-		if _, err := logs.Add(offChain[i]); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("app: reading the logs: %w", err)
-		}
+		_, _ = logs.Add(offChain[i]) // what the head's chain doesn't reach is left out
 	}
 	if len(forks)%2 != 0 {
 		return nil, nil, nil, nil, fmt.Errorf("app: reading the fork proofs: %w", errBadState)
@@ -204,7 +208,7 @@ type record struct {
 	body []byte
 }
 
-// readRecords reads the records in path: none if it's missing.
+// readRecords reads the records in path.
 func readRecords(path string) ([]record, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -34,11 +35,15 @@ type Group struct {
 	r    *roster.Roster
 	logs *memberlog.Set
 
-	mu     sync.Mutex
-	seen   map[keys.PublicKey]uint64      // the last entry reported, per author
-	roles  map[keys.PublicKey]roster.Role // the members when last checked
-	dirty  bool                           // changed since the last save that succeeded
-	saveMu sync.Mutex                     // one save at a time, in order
+	mu        sync.Mutex
+	seen      map[keys.PublicKey]uint64          // the last entry looked at, per author
+	unread    map[keys.PublicKey]map[uint64]bool // entries looked at that couldn't be opened yet (no key)
+	roles     map[keys.PublicKey]roster.Role     // the members when last checked
+	rosterLen int                                // the roster's size when last checked
+	gen       uint64                             // bumped by every change to save
+	savedGen  uint64                             // the generation the last successful save covered
+	unposted  []node.Held                        // held posts Repost refused at load: kept, retried
+	saveMu    sync.Mutex                         // one save at a time, in order
 }
 
 // Member is one member of a group, as Members lists it.
@@ -92,13 +97,39 @@ func (a *App) load(ctx context.Context, dir string) (*Group, error) {
 		return nil, err
 	}
 	g := a.newGroup(dir, me, n)
-	// Posts held when it last closed: appended now, or held again.
+	// Posts held when it last closed: appended (and saved at once, as any
+	// post), or kept to try again; none is dropped.
+	g.unposted = held
+	g.repost(ctx)
+	return g, nil
+}
+
+// repost tries the held posts Repost refused before, keeping those it
+// refuses again, and saves at once if any was appended.
+func (g *Group) repost(ctx context.Context) {
+	g.mu.Lock()
+	held := g.unposted
+	g.unposted = nil
+	g.mu.Unlock()
+	if len(held) == 0 {
+		return
+	}
+	var kept []node.Held
+	posted := false
 	for _, h := range held {
-		if _, err := n.Repost(ctx, h); err != nil {
-			g.dirty = true // saved again, with what's held then
+		if _, err := g.n.Repost(ctx, h); err != nil {
+			kept = append(kept, h)
+		} else {
+			posted = true
 		}
 	}
-	return g, nil
+	g.mu.Lock()
+	g.unposted = append(kept, g.unposted...)
+	g.gen++
+	g.mu.Unlock()
+	if posted {
+		g.signed()
+	}
 }
 
 // currentSecret is the group secret me holds that the roster calls
@@ -121,13 +152,15 @@ func currentSecret(r *roster.Roster, me *keys.Identity) (keys.Secret, error) {
 }
 
 func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node) *Group {
-	g := &Group{app: a, dir: dir, me: me, n: n, seen: map[keys.PublicKey]uint64{}}
+	g := &Group{app: a, dir: dir, me: me, n: n, seen: map[keys.PublicKey]uint64{},
+		unread: map[keys.PublicKey]map[uint64]bool{}}
 	_ = n.Do(context.Background(), func(r *roster.Roster, logs *memberlog.Set) error {
 		g.r, g.logs = r, logs
 		id := r.Group()
 		g.id = hex.EncodeToString(id[:])
 		g.name = r.Op(id).Name
 		g.roles = rolesOf(r)
+		g.rosterLen = r.Len()
 		for _, au := range logs.Authors() {
 			if h := logs.Log(au).Head(); h != nil {
 				g.seen[au] = h.Seq // what's held already isn't news
@@ -166,7 +199,7 @@ func (g *Group) Node() *node.Node { return g.n }
 // its link, to hand out of band (a message, a QR code). Only an owner or
 // admin can.
 func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string, error) {
-	if uses <= 0 || uses > math.MaxUint32 {
+	if uses <= 0 || uint64(uses) > math.MaxUint32 {
 		return "", fmt.Errorf("app: an invite takes 1 to %d uses, not %d", uint32(math.MaxUint32), uses)
 	}
 	is, err := g.n.Invite(ctx, uint32(uses), ttl, nil)
@@ -195,7 +228,7 @@ func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) 
 // forking the log. A failed save is retried at every tick.
 func (g *Group) signed() {
 	g.mu.Lock()
-	g.dirty = true
+	g.gen++
 	g.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -371,17 +404,22 @@ func (g *Group) run(ctx context.Context) {
 			_ = g.n.Publish(dctx)
 			cancel()
 		}
+		g.repost(ctx)
 		g.changed(ctx)
 	}
 }
 
 // changed reports what changed since it last looked, and saves the state
-// if anything did, or an earlier save failed.
+// if anything did, or an earlier save didn't cover everything.
 func (g *Group) changed(ctx context.Context) {
 	var events []Event
 	err := g.n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
 		g.mu.Lock()
 		defer g.mu.Unlock()
+		if n := r.Len(); n != g.rosterLen {
+			g.rosterLen = n // an invite, a rekey, a deliver: saved, reported only if roles moved
+			g.gen++
+		}
 		if roles := rolesOf(r); roles != nil && !maps.Equal(roles, g.roles) {
 			g.roles = roles
 			events = append(events, Event{Kind: EventMembers, Group: g.id})
@@ -390,22 +428,41 @@ func (g *Group) changed(ctx context.Context) {
 			events = append(events, Event{Kind: EventWithdrawn, Group: g.id, Author: hex.EncodeToString(e.Author[:]), Seq: e.Seq})
 		}
 		epochs := r.Keyring(g.me).Epochs
+		report := func(au keys.PublicKey, seq uint64) {
+			events = append(events, Event{Kind: EventMessage, Group: g.id, Author: hex.EncodeToString(au[:]), Seq: seq})
+		}
 		for _, au := range logs.Authors() {
 			l := logs.Log(au)
 			h := l.Head()
 			if h == nil {
 				g.seen[au] = 0 // cut back to nothing: what shows again is news again
+				delete(g.unread, au)
 				continue
+			}
+			// Entries looked at before without their key: news once it's
+			// held (a deliver came).
+			for seq := range g.unread[au] {
+				if seq > h.Seq {
+					delete(g.unread[au], seq)
+				} else if _, ok := message(l.Entry(seq), epochs); ok {
+					report(au, seq)
+					delete(g.unread[au], seq)
+				}
 			}
 			for seq := g.seen[au] + 1; seq <= h.Seq; seq++ {
 				if _, ok := message(l.Entry(seq), epochs); ok { // only what Messages lists
-					events = append(events, Event{Kind: EventMessage, Group: g.id, Author: hex.EncodeToString(au[:]), Seq: seq})
+					report(au, seq)
+				} else {
+					if g.unread[au] == nil {
+						g.unread[au] = map[uint64]bool{}
+					}
+					g.unread[au][seq] = true
 				}
 			}
 			g.seen[au] = h.Seq // cut back (a removal, a fork): later ones count again as they show
 		}
 		if len(events) > 0 {
-			g.dirty = true
+			g.gen++
 		}
 		return nil
 	})
@@ -413,12 +470,14 @@ func (g *Group) changed(ctx context.Context) {
 		return
 	}
 	g.mu.Lock()
-	dirty := g.dirty
+	gen, saved := g.gen, g.savedGen
 	g.mu.Unlock()
-	if dirty {
+	if gen != saved {
 		if err := g.save(ctx); err == nil {
 			g.mu.Lock()
-			g.dirty = false
+			if gen > g.savedGen { // only what this save's snapshot covered: a change since stays to save
+				g.savedGen = gen
+			}
 			g.mu.Unlock()
 		}
 	}
@@ -431,10 +490,13 @@ func (g *Group) changed(ctx context.Context) {
 func (g *Group) save(ctx context.Context) error {
 	g.saveMu.Lock()
 	defer g.saveMu.Unlock()
+	g.mu.Lock()
+	unposted := slices.Clone(g.unposted)
+	g.mu.Unlock()
 	var s snapshot
 	err := g.n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
 		var err error
-		s, err = takeSnapshot(r, logs, nil) // held posts are saved at shutdown
+		s, err = takeSnapshot(r, logs, unposted) // the node's held posts are saved at shutdown
 		return err
 	})
 	if err != nil {
@@ -450,9 +512,18 @@ func (g *Group) shutdown() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := g.n.Leave(ctx); err != nil && !errors.Is(err, node.ErrLeft) {
-		return errors.Join(err, g.save(ctx)) // still on the host: saved through it
+		// Still on the host: saved through it, with a context of its own
+		// (this one ran out), the held posts taken along.
+		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer scancel()
+		g.mu.Lock()
+		g.unposted = append(g.unposted, g.n.TakeHeld()...)
+		g.mu.Unlock()
+		return errors.Join(err, g.save(sctx))
 	}
-	held := g.n.TakeHeld()
+	g.mu.Lock()
+	held := append(slices.Clone(g.unposted), g.n.TakeHeld()...)
+	g.mu.Unlock()
 	g.saveMu.Lock()
 	defer g.saveMu.Unlock()
 	s, err := takeSnapshot(g.r, g.logs, held)
