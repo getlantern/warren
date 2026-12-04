@@ -169,9 +169,9 @@ func TestDirStoreRefusesMisfits(t *testing.T) {
 	}
 }
 
-// TestDirStoreFailedRecord: a piece whose holdings can't be saved isn't
-// reported held, and a retry once the directory is writable again stores
-// it for good.
+// TestDirStoreFailedRecord: a piece whose file can't be written into place
+// isn't reported held, and a retry once the directory is writable again
+// stores it for good.
 func TestDirStoreFailedRecord(t *testing.T) {
 	dir := t.TempDir()
 	d, err := NewDirStore(dir)
@@ -207,9 +207,8 @@ func TestDirStoreFailedRecord(t *testing.T) {
 	}
 }
 
-// TestDirStoreSweepsUnfinished: a blob directory holding no piece (what a
-// crash leaves between making it and recording a piece) is removed when
-// the store opens.
+// TestDirStoreSweepsUnfinished: a blob directory with no description
+// (what a crash leaves mid-create) is removed when the store opens.
 func TestDirStoreSweepsUnfinished(t *testing.T) {
 	dir := t.TempDir()
 	d, err := NewDirStore(dir)
@@ -220,7 +219,7 @@ func TestDirStoreSweepsUnfinished(t *testing.T) {
 	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(d.blobDir(b.ID), dirHaveFile)); err != nil { // as if it crashed before recording
+	if err := os.Remove(filepath.Join(d.blobDir(b.ID), dirInfoFile)); err != nil { // as if it crashed mid-create
 		t.Fatal(err)
 	}
 	if _, err := NewDirStore(dir); err != nil {
@@ -242,7 +241,7 @@ func TestDirStoreTruncated(t *testing.T) {
 	if err := d.Put(b, 1, piece(b, 1, 1), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Truncate(filepath.Join(d.blobDir(b.ID), dirDataFile), stride(b)+10); err != nil {
+	if err := os.Truncate(d.pieceFile(b.ID, 1), 10); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Get(b.ID, 1); err == nil {
@@ -296,9 +295,9 @@ func TestDirStoreSparse(t *testing.T) {
 	}
 }
 
-// TestDirStoreKeepsUnreadable: a blob whose holdings can't be read is left
-// alone on opening (not listed, not deleted), and shows again once it can
-// be read.
+// TestDirStoreKeepsUnreadable: a blob whose description can't be read is
+// left alone on opening (not listed, not deleted), and shows again once it
+// can be read.
 func TestDirStoreKeepsUnreadable(t *testing.T) {
 	dir := t.TempDir()
 	d, err := NewDirStore(dir)
@@ -309,7 +308,7 @@ func TestDirStoreKeepsUnreadable(t *testing.T) {
 	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
 		t.Fatal(err)
 	}
-	have := filepath.Join(d.blobDir(b.ID), dirHaveFile)
+	have := filepath.Join(d.blobDir(b.ID), dirInfoFile)
 	if err := os.Chmod(have, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +395,7 @@ func TestDirStoreRetriesUnfinished(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := Blob{ID: ID{7}, Size: MinPieceSize, PieceSize: MinPieceSize}
-	if err := os.MkdirAll(filepath.Join(d.blobDir(b.ID), dirProofsDir), 0o700); err != nil { // as a failed create leaves it
+	if err := os.MkdirAll(d.blobDir(b.ID), 0o700); err != nil { // as a failed create leaves it
 		t.Fatal(err)
 	}
 	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
@@ -407,7 +406,7 @@ func TestDirStoreRetriesUnfinished(t *testing.T) {
 	}
 }
 
-// TestDirStoreKeepsMalformed: a blob whose holdings file is malformed is
+// TestDirStoreKeepsMalformed: a blob whose description is malformed is
 // left alone, unlisted, and refuses Puts rather than overwriting it.
 func TestDirStoreKeepsMalformed(t *testing.T) {
 	dir := t.TempDir()
@@ -419,7 +418,7 @@ func TestDirStoreKeepsMalformed(t *testing.T) {
 	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
 		t.Fatal(err)
 	}
-	have := filepath.Join(d.blobDir(b.ID), dirHaveFile)
+	have := filepath.Join(d.blobDir(b.ID), dirInfoFile)
 	if err := os.WriteFile(have, []byte{1, 2, 3}, 0o600); err != nil { // the wrong length
 		t.Fatal(err)
 	}
@@ -434,7 +433,7 @@ func TestDirStoreKeepsMalformed(t *testing.T) {
 		t.Fatal("a Put overwrote a malformed blob")
 	}
 	if raw, _ := os.ReadFile(have); !bytes.Equal(raw, []byte{1, 2, 3}) {
-		t.Fatal("a malformed holdings file was changed")
+		t.Fatal("a malformed description was changed")
 	}
 }
 
@@ -493,9 +492,9 @@ func TestDirStoreSealSizes(t *testing.T) {
 	}
 }
 
-// TestDirStoreDamagedProof: a piece whose stored proof is damaged is
-// dropped rather than trusted as one stored without a proof, so it's
-// fetched again.
+// TestDirStoreDamagedProof: a piece whose file is damaged (its proof cut
+// short) reads as not held, never as a piece stored without a proof, so
+// it's fetched again.
 func TestDirStoreDamagedProof(t *testing.T) {
 	dir := t.TempDir()
 	d, err := NewDirStore(dir)
@@ -506,8 +505,8 @@ func TestDirStoreDamagedProof(t *testing.T) {
 	if err := d.Put(b, 1, piece(b, 1, 1), []Hash{{4}}); err != nil {
 		t.Fatal(err)
 	}
-	pf := filepath.Join(d.blobDir(b.ID), dirProofsDir, "1")
-	if err := os.WriteFile(pf, []byte("not a whole hash"), 0o600); err != nil {
+	pf := d.pieceFile(b.ID, 1)
+	if err := os.WriteFile(pf, []byte("\x05not a whole proof"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := d.Proof(b.ID, 1); ok {
