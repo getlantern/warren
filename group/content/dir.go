@@ -11,8 +11,9 @@ import (
 	"sync"
 )
 
-// DirStore is a Store in a directory, so what a member holds outlasts the
-// process (an app's data directory, say). Each blob is a directory named by
+// DirStore is a Store in a directory of its own (a subdirectory of an
+// app's data directory, say: opening it clears what it doesn't recognise
+// as finished), so what a member holds outlasts the process. Each blob is a directory named by
 // its ID in hex, holding its description and one file per piece held: the
 // piece's proof, if it came with one, then its ciphertext. A piece is held
 // exactly when its file exists and reads whole, so what's held, a piece's
@@ -27,12 +28,20 @@ import (
 //
 // One DirStore must own its directory. Opening it removes what an
 // interrupted write left: its temporary files, and blob directories with
-// no description (made, nothing stored yet).
+// no description or no whole piece.
 type DirStore struct {
 	root string
 
 	mu    sync.Mutex
-	infos map[ID]Blob // blob descriptions read so far
+	blobs map[ID]*dirBlob // read on first use
+}
+
+// dirBlob is what's known of a blob directory: its description, and the
+// pieces whose files read whole, found by one scan and then kept as each
+// piece file is written or found damaged, so asking costs no file reads.
+type dirBlob struct {
+	info Blob
+	held map[uint32]bool
 }
 
 const (
@@ -55,17 +64,21 @@ func NewDirStore(dir string) (*DirStore, error) {
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		return nil, fmt.Errorf("content: opening the store: %w", err)
 	}
-	s := &DirStore{root: dir, infos: map[ID]Blob{}}
+	s := &DirStore{root: dir, blobs: map[ID]*dirBlob{}}
 	ids, err := s.blobIDs()
 	if err != nil {
 		return nil, fmt.Errorf("content: opening the store: %w", err)
 	}
 	for _, id := range ids {
-		// No description is a create that didn't finish, so nothing in it
-		// was reported stored. One that can't be read is left alone: its
-		// pieces may be intact.
-		if _, err := os.Stat(filepath.Join(s.blobDir(id), dirInfoFile)); errors.Is(err, os.ErrNotExist) {
-			if err := os.RemoveAll(s.blobDir(id)); err != nil {
+		// No description is a create that didn't finish, and no whole piece
+		// one whose first piece wasn't stored: nothing in either was
+		// reported stored. One whose description can't be read is left
+		// alone: its pieces may be intact.
+		_, err := os.Stat(filepath.Join(s.blobDir(id), dirInfoFile))
+		db := s.blob(id)
+		if errors.Is(err, os.ErrNotExist) || (db != nil && len(db.held) == 0) {
+			delete(s.blobs, id)
+			if err := removeAll(s.blobDir(id)); err != nil {
 				return nil, fmt.Errorf("content: clearing an unfinished blob: %w", err)
 			}
 		}
@@ -98,22 +111,54 @@ func (s *DirStore) pieceFile(id ID, i uint32) string {
 	return filepath.Join(s.blobDir(id), strconv.FormatUint(uint64(i), 10))
 }
 
-// info is blob id's description, if its directory has a readable one. mu
-// held.
-func (s *DirStore) info(id ID) (Blob, bool) {
-	if b, ok := s.infos[id]; ok {
-		return b, true
+// blob is blob id's state, if its directory has a readable description,
+// scanning its piece files the first time. mu held.
+func (s *DirStore) blob(id ID) *dirBlob {
+	if db, ok := s.blobs[id]; ok {
+		return db
 	}
 	raw, err := os.ReadFile(filepath.Join(s.blobDir(id), dirInfoFile))
 	if err != nil || len(raw) != 12 {
-		return Blob{}, false
+		return nil
 	}
 	b := Blob{ID: id, Size: binary.BigEndian.Uint64(raw), PieceSize: binary.BigEndian.Uint32(raw[8:])}
-	if _, err := Pieces(b.Size, b.PieceSize); err != nil {
-		return Blob{}, false
+	n, err := Pieces(b.Size, b.PieceSize)
+	if err != nil {
+		return nil
 	}
-	s.infos[id] = b
-	return b, true
+	entries, err := os.ReadDir(s.blobDir(id))
+	if err != nil {
+		return nil // can't tell what's held: not cached, asked again
+	}
+	db := &dirBlob{info: b, held: map[uint32]bool{}}
+	for _, e := range entries {
+		i, err := strconv.ParseUint(e.Name(), 10, 32)
+		if err != nil || e.IsDir() || uint32(i) >= n {
+			continue
+		}
+		if s.pieceWhole(b, uint32(i)) {
+			db.held[uint32(i)] = true
+		}
+	}
+	s.blobs[id] = db
+	return db
+}
+
+// pieceWhole reports whether piece i's file has the exact shape readPiece
+// takes (its header, and the size that header calls for), reading only the
+// header.
+func (s *DirStore) pieceWhole(b Blob, i uint32) bool {
+	f, err := os.Open(s.pieceFile(b.ID, i))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [1]byte
+	if _, err := f.Read(hdr[:]); err != nil {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Size() == int64(1+int(hdr[0])*len(Hash{})+PieceLen(b.Size, b.PieceSize, i))
 }
 
 func encodeInfo(b Blob) []byte {
@@ -137,7 +182,7 @@ func encodePiece(piece []byte, proof []Hash) []byte {
 // A file that's missing, unreadable, or not a whole piece of b reads as
 // not held.
 func (s *DirStore) readPiece(b Blob, i uint32) ([]byte, []Hash, bool) {
-	raw, err := os.ReadFile(s.pieceFile(b.ID, i))
+	raw, err := readFile(s.pieceFile(b.ID, i))
 	if err != nil || len(raw) < 1 {
 		return nil, nil, false
 	}
@@ -175,44 +220,57 @@ func (s *DirStore) Put(b Blob, i uint32, piece []byte, proof []Hash) error {
 	if err != nil {
 		return err
 	}
-	if i >= n || len(piece) != PieceLen(b.Size, b.PieceSize, i) || len(proof) > maxProofHashes {
-		return fmt.Errorf("content: piece %d of %d doesn't fit blob %x", i, len(piece), b.ID[:4])
+	switch {
+	case i >= n:
+		return fmt.Errorf("content: piece %d is past blob %x's %d", i, b.ID[:4], n)
+	case len(piece) != PieceLen(b.Size, b.PieceSize, i):
+		return fmt.Errorf("content: piece %d of blob %x is %d bytes, not %d", i, b.ID[:4], len(piece), PieceLen(b.Size, b.PieceSize, i))
+	case len(proof) > maxProofHashes:
+		return fmt.Errorf("content: piece %d's proof has %d hashes, more than %d", i, len(proof), maxProofHashes)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if held, ok := s.info(b.ID); ok {
-		if held != b {
-			// One ID, two descriptions: what's held stays (transfer refuses
-			// a conflicting fetch the same way).
-			return fmt.Errorf("content: blob %x is held with another description", b.ID[:4])
+	db := s.blob(b.ID)
+	created := false
+	switch {
+	case db == nil:
+		if db, err = s.create(b); err != nil {
+			return fmt.Errorf("content: storing piece %d: %w", i, err)
 		}
-	} else if err := s.create(b); err != nil {
-		return fmt.Errorf("content: storing piece %d: %w", i, err)
+		created = true
+	case db.info != b:
+		// One ID, two descriptions: what's held stays (transfer refuses a
+		// conflicting fetch the same way).
+		return fmt.Errorf("content: blob %x is held with another description", b.ID[:4])
 	}
 	if err := s.writeAtomic(s.pieceFile(b.ID, i), encodePiece(piece, proof)); err != nil {
+		if created { // no piece: not left behind, unlisted, forever
+			delete(s.blobs, b.ID)
+			_ = removeAll(s.blobDir(b.ID))
+		}
 		return fmt.Errorf("content: storing piece %d: %w", i, err)
 	}
+	db.held[i] = true
 	return nil
 }
 
 // create makes blob b's directory and description. mu held.
-func (s *DirStore) create(b Blob) error {
+func (s *DirStore) create(b Blob) (*dirBlob, error) {
 	dir := s.blobDir(b.ID)
 	if err := s.clearUnfinished(b.ID); err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.writeAtomic(filepath.Join(dir, dirInfoFile), encodeInfo(b)); err != nil {
-		_ = os.RemoveAll(dir)
-		return err
+		_ = removeAll(dir)
+		return nil, err
 	}
-	if err := syncDir(s.root); err != nil { // the new directory's entry
-		return err
-	}
-	s.infos[b.ID] = b
-	return nil
+	_ = syncDir(s.root) // the new directory's entry: best effort, the description is in place
+	db := &dirBlob{info: b, held: map[uint32]bool{}}
+	s.blobs[b.ID] = db
+	return db, nil
 }
 
 // clearUnfinished removes blob id's directory if it has no description (a
@@ -224,49 +282,64 @@ func (s *DirStore) clearUnfinished(id ID) error {
 		return nil
 	}
 	if _, err := os.Stat(filepath.Join(dir, dirInfoFile)); errors.Is(err, os.ErrNotExist) {
-		return os.RemoveAll(dir)
+		return removeAll(dir)
 	}
 	return fmt.Errorf("content: blob %x is held but can't be read", id[:4])
 }
 
 // Get returns piece i of blob id.
 func (s *DirStore) Get(id ID, i uint32) ([]byte, error) {
-	b, ok := s.described(id)
+	b, ok := s.held(id, i)
 	if !ok {
 		return nil, ErrNotStored
 	}
 	piece, _, ok := s.readPiece(b, i)
 	if !ok {
+		s.damaged(id, i)
 		return nil, ErrNotStored
 	}
 	return piece, nil
 }
 
-// described is blob id's description, taking mu.
-func (s *DirStore) described(id ID) (Blob, bool) {
+// held is blob id's description if piece i is held, taking mu.
+func (s *DirStore) held(id ID, i uint32) (Blob, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.info(id)
+	db := s.blob(id)
+	if db == nil || !db.held[i] {
+		return Blob{}, false
+	}
+	return db.info, true
+}
+
+// damaged forgets piece i of blob id, whose file no longer reads whole: it
+// reads as not held, to be fetched again.
+func (s *DirStore) damaged(id ID, i uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if db := s.blobs[id]; db != nil {
+		delete(db.held, i)
+	}
 }
 
 // Has reports whether piece i of blob id is stored.
 func (s *DirStore) Has(id ID, i uint32) bool {
-	b, ok := s.described(id)
-	if !ok {
-		return false
-	}
-	_, _, ok = s.readPiece(b, i)
+	_, ok := s.held(id, i)
 	return ok
 }
 
 // Proof returns piece i's stored proof.
 func (s *DirStore) Proof(id ID, i uint32) ([]Hash, bool) {
-	b, ok := s.described(id)
+	b, ok := s.held(id, i)
 	if !ok {
 		return nil, false
 	}
 	_, proof, ok := s.readPiece(b, i)
-	if !ok || proof == nil {
+	if !ok {
+		s.damaged(id, i)
+		return nil, false
+	}
+	if proof == nil {
 		return nil, false
 	}
 	return proof, true
@@ -282,8 +355,8 @@ func (s *DirStore) Blobs() []Blob {
 	}
 	var out []Blob
 	for _, id := range ids {
-		if b, ok := s.info(id); ok && len(s.pieces(b)) > 0 {
-			out = append(out, b)
+		if db := s.blob(id); db != nil && len(db.held) > 0 {
+			out = append(out, db.info)
 		}
 	}
 	return out
@@ -293,8 +366,8 @@ func (s *DirStore) Blobs() []Blob {
 func (s *DirStore) Info(id ID) (Blob, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if b, ok := s.info(id); ok && len(s.pieces(b)) > 0 {
-		return b, true
+	if db := s.blob(id); db != nil && len(db.held) > 0 {
+		return db.info, true
 	}
 	return Blob{}, false
 }
@@ -303,30 +376,13 @@ func (s *DirStore) Info(id ID) (Blob, bool) {
 func (s *DirStore) Pieces(id ID) []uint32 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, ok := s.info(id)
-	if !ok {
+	db := s.blob(id)
+	if db == nil {
 		return nil
 	}
-	return s.pieces(b)
-}
-
-// pieces lists b's piece files of a whole piece's size: as costly as
-// what's stored, not b's size. mu held.
-func (s *DirStore) pieces(b Blob) []uint32 {
-	entries, err := os.ReadDir(s.blobDir(b.ID))
-	if err != nil {
-		return nil
-	}
-	n, _ := Pieces(b.Size, b.PieceSize)
-	var out []uint32
-	for _, e := range entries {
-		i, err := strconv.ParseUint(e.Name(), 10, 32)
-		if err != nil || e.IsDir() || uint32(i) >= n {
-			continue
-		}
-		if fi, err := e.Info(); err == nil && fi.Size() >= int64(1+PieceLen(b.Size, b.PieceSize, uint32(i))) {
-			out = append(out, uint32(i))
-		}
+	out := make([]uint32, 0, len(db.held))
+	for i := range db.held {
+		out = append(out, i)
 	}
 	return out
 }
@@ -335,11 +391,12 @@ func (s *DirStore) pieces(b Blob) []uint32 {
 func (s *DirStore) Delete(id ID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.infos, id)
-	if err := os.RemoveAll(s.blobDir(id)); err != nil {
+	delete(s.blobs, id)
+	if err := removeAll(s.blobDir(id)); err != nil {
 		return fmt.Errorf("content: deleting blob %x: %w", id[:4], err)
 	}
-	return syncDir(s.root)
+	_ = syncDir(s.root) // best effort: the directory is gone
+	return nil
 }
 
 // dirWriter assembles a sealed blob's piece files in a temporary
@@ -378,30 +435,32 @@ func (w *dirWriter) Commit(b Blob) error {
 		}
 	}
 	if err != nil {
-		_ = os.RemoveAll(w.stage)
+		_ = removeAll(w.stage)
 		return err
 	}
 	w.s.mu.Lock()
 	defer w.s.mu.Unlock()
-	if held, ok := w.s.info(b.ID); ok {
+	if db := w.s.blob(b.ID); db != nil {
 		// Held in part already (fetched, say): same ID, same pieces, so
 		// only the missing ones move in, each whole.
-		defer func() { _ = os.RemoveAll(w.stage) }()
-		if held != b {
+		defer func() { _ = removeAll(w.stage) }()
+		if db.info != b {
 			return fmt.Errorf("content: blob %x is held with another description", b.ID[:4])
 		}
 		for i := range n {
-			if _, _, ok := w.s.readPiece(b, i); ok {
+			if db.held[i] {
 				continue
 			}
-			if err := os.Rename(filepath.Join(w.stage, strconv.FormatUint(uint64(i), 10)), w.s.pieceFile(b.ID, i)); err != nil {
+			if err := rename(filepath.Join(w.stage, strconv.FormatUint(uint64(i), 10)), w.s.pieceFile(b.ID, i)); err != nil {
 				return fmt.Errorf("content: committing blob %x: %w", b.ID[:4], err)
 			}
+			db.held[i] = true
 		}
-		return syncDir(w.s.blobDir(b.ID))
+		_ = syncDir(w.s.blobDir(b.ID)) // best effort: the pieces are in place
+		return nil
 	}
 	if err := w.s.clearUnfinished(b.ID); err != nil {
-		_ = os.RemoveAll(w.stage)
+		_ = removeAll(w.stage)
 		return err
 	}
 	// New: its description joins the pieces, and the directory moves into
@@ -412,13 +471,17 @@ func (w *dirWriter) Commit(b Blob) error {
 		err = syncDir(w.stage)
 	}
 	if err == nil {
-		err = os.Rename(w.stage, w.s.blobDir(b.ID))
+		err = rename(w.stage, w.s.blobDir(b.ID))
 	}
 	if err != nil {
-		_ = os.RemoveAll(w.stage)
+		_ = removeAll(w.stage)
 		return fmt.Errorf("content: committing blob %x: %w", b.ID[:4], err)
 	}
-	w.s.infos[b.ID] = b
+	db := &dirBlob{info: b, held: map[uint32]bool{}}
+	for i := range n {
+		db.held[i] = true
+	}
+	w.s.blobs[b.ID] = db
 	// In place: committed. Syncing the store's directory makes the entry
 	// durable; a failure there doesn't undo the commit, so it isn't
 	// reported as one.
@@ -428,7 +491,7 @@ func (w *dirWriter) Commit(b Blob) error {
 
 func (w *dirWriter) Abort() error {
 	w.done = true
-	if err := os.RemoveAll(w.stage); err != nil {
+	if err := removeAll(w.stage); err != nil {
 		return fmt.Errorf("content: removing an aborted blob: %w", err)
 	}
 	return nil
@@ -450,13 +513,16 @@ func (s *DirStore) writeAtomic(path string, data []byte) error {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(f.Name(), path)
+		err = rename(f.Name(), path)
 	}
 	if err != nil {
 		_ = os.Remove(f.Name())
 		return err
 	}
-	return syncDir(filepath.Dir(path))
+	// In place: done. Syncing the directory makes the entry durable; a
+	// failure there doesn't undo the write, so it isn't reported as one.
+	_ = syncDir(filepath.Dir(path))
+	return nil
 }
 
 // writeSynced writes a new file and syncs it.

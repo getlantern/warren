@@ -5,9 +5,19 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
+
+// needPermissions skips a test that relies on file permissions being
+// enforced: they aren't for root, or on Windows.
+func needPermissions(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file permissions aren't enforced here")
+	}
+}
 
 // stores are the Stores the contract tests run against.
 func stores(t *testing.T) map[string]Store {
@@ -56,6 +66,12 @@ func TestStoreContract(t *testing.T) {
 			if _, ok := store.Proof(b.ID, 1); ok {
 				t.Fatal("a proof for a piece stored without one")
 			}
+			if err := store.Put(b, 0, piece(b, 0, 7), []Hash{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := store.Proof(b.ID, 0); ok {
+				t.Fatal("an empty proof reads back as one")
+			}
 			if err := store.Put(b, 3, piece(b, 3, 9), nil); err != nil {
 				t.Fatal(err)
 			}
@@ -67,7 +83,7 @@ func TestStoreContract(t *testing.T) {
 			}
 			got := store.Pieces(b.ID)
 			slices.Sort(got)
-			if !slices.Equal(got, []uint32{1, 3}) {
+			if !slices.Equal(got, []uint32{0, 1, 3}) {
 				t.Fatalf("pieces %v", got)
 			}
 			if info, ok := store.Info(b.ID); !ok || info != b {
@@ -173,6 +189,7 @@ func TestDirStoreRefusesMisfits(t *testing.T) {
 // isn't reported held, and a retry once the directory is writable again
 // stores it for good.
 func TestDirStoreFailedRecord(t *testing.T) {
+	needPermissions(t)
 	dir := t.TempDir()
 	d, err := NewDirStore(dir)
 	if err != nil {
@@ -299,6 +316,7 @@ func TestDirStoreSparse(t *testing.T) {
 // left alone on opening (not listed, not deleted), and shows again once it
 // can be read.
 func TestDirStoreKeepsUnreadable(t *testing.T) {
+	needPermissions(t)
 	dir := t.TempDir()
 	d, err := NewDirStore(dir)
 	if err != nil {
@@ -544,5 +562,67 @@ func TestDirStoreReplacedReopens(t *testing.T) {
 	}
 	if got, err := again.Get(b.ID, 0); err != nil || !bytes.Equal(got, piece(b, 0, 2)) {
 		t.Fatalf("a replaced piece after reopening: %v", err)
+	}
+}
+
+// TestDirStoreListAgreesWithReads: a piece file whose header no longer
+// matches its size (a flipped byte) is neither listed nor read: Pieces,
+// Info and Has agree with Get.
+func TestDirStoreListAgreesWithReads(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: 2 * MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Put(b, 1, piece(b, 1, 2), []Hash{{4}}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(d.pieceFile(b.ID, 1), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{2}, 0); err != nil { // claims two hashes: the size is wrong for that
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	again, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := again.Pieces(b.ID); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("listed %v, want only piece 0", got)
+	}
+	if again.Has(b.ID, 1) {
+		t.Fatal("a damaged piece is held")
+	}
+	if _, err := again.Get(b.ID, 1); err == nil {
+		t.Fatal("a damaged piece read")
+	}
+}
+
+// TestDirStoreSweepsEmpty: a described blob directory with no whole piece
+// (a first piece that failed to store) is removed when the store opens.
+func TestDirStoreSweepsEmpty(t *testing.T) {
+	dir := t.TempDir()
+	d, err := NewDirStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Blob{ID: ID{7}, Size: MinPieceSize, PieceSize: MinPieceSize}
+	if err := d.Put(b, 0, piece(b, 0, 1), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(d.pieceFile(b.ID, 0)); err != nil { // as if the piece never landed
+		t.Fatal(err)
+	}
+	if _, err := NewDirStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(d.blobDir(b.ID)); !os.IsNotExist(err) {
+		t.Fatalf("an empty blob directory survived opening: %v", err)
 	}
 }
