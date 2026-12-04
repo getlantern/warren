@@ -169,7 +169,12 @@ func (l *Log) Last() *Entry {
 	if seq == 0 {
 		return nil
 	}
-	return l.bySeq[seq].clone()
+	if seq <= l.top {
+		return l.out(seq)
+	}
+	c := l.bySeq[seq].clone()
+	c.Withheld = l.status(c) == withheld
+	return c
 }
 
 // Peak returns the highest sequence number the log has ever held, shown
@@ -642,10 +647,10 @@ func (s *Set) admits(e *Entry) error {
 // nil.
 func (s *Set) At(author keys.PublicKey, seq uint64) *Entry {
 	l := s.logs[author]
-	if l == nil || seq == 0 || seq > l.top {
+	if l == nil {
 		return nil
 	}
-	return l.bySeq[seq].clone()
+	return l.Entry(seq) // flagged Withheld as Entry flags it
 }
 
 // Authors returns the authors whose logs the Set holds, in key order.

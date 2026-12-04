@@ -844,6 +844,12 @@ func TestEpochThatStopsCountingWithholds(t *testing.T) {
 	if len(w) != 2 || !w[0].Withheld || !w[1].Withheld {
 		t.Fatalf("withdrew %d", len(w))
 	}
+	ol := s.Log(x.owner.Public())
+	for name, e := range map[string]*Entry{"Entry": ol.Entry(1), "Head": ol.Head(), "Last": ol.Last(), "At": s.At(x.owner.Public(), 2)} {
+		if e == nil || !e.Withheld {
+			t.Fatalf("%s hands out a withheld entry unflagged", name)
+		}
+	}
 	// The author writes on, under the epoch that counts: it shows.
 	e3, _ := Write(x.owner, x.r.Group(), e2, x.r.Group(), x.r.Keyring(x.owner).Epochs[x.r.Group()], App, []byte("3"))
 	if _, err := s.Add(e3); err != nil {

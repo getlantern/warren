@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/getlantern/warren/group/content"
 	"github.com/getlantern/warren/group/keys"
 	"github.com/getlantern/warren/group/memberlog"
 	"github.com/getlantern/warren/group/roster"
@@ -434,6 +435,72 @@ func TestPostAfterEpochStopsCounting(t *testing.T) {
 	}
 	if h := n.TakeHeld(); len(h) != 0 {
 		t.Fatalf("held %q", h)
+	}
+}
+
+// TestWithheldAnnouncement: a blob announced under an admin's corrective
+// rekey that then stops counting is withheld, so Announcement doesn't find
+// it, though this member holds the epoch key; one announced after, under
+// the owner's rekey, is found.
+func TestWithheldAnnouncement(t *testing.T) {
+	x := newGroup(t)
+	a := x.admins(t)
+	if err := x.expose(x.r); err != nil {
+		t.Fatal(err)
+	}
+	f, err := x.r.Fold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.g = x.r.Keyring(x.owner).Secrets[f.Current]
+	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
+	ctx := context.Background()
+	announce := func(id content.ID) {
+		t.Helper()
+		b, err := (&content.Announcement{ID: id, Size: 1, PieceSize: content.MinPieceSize}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.post(ctx, memberlog.Blob, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stale *roster.Roster
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		stale = r.Clone()
+		_, err := (&roster.Writer{R: r, Me: a}).Rekey()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	early := content.ID{1}
+	announce(early) // under the admin's rekey
+	if _, err := n.Announcement(ctx, x.m1.Public(), early); err != nil {
+		t.Fatalf("the announcement before its epoch stopped counting: %v", err)
+	}
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		o, err := (&roster.Writer{R: stale, Me: x.owner}).SetRole(a.Public(), roster.Member)
+		if err != nil {
+			return err
+		}
+		_, err = r.Add(o)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Announcement(ctx, x.m1.Public(), early); !errors.Is(err, ErrNoAnnouncement) {
+		t.Fatalf("a withheld announcement: %v, want ErrNoAnnouncement", err)
+	}
+	if err := n.Do(ctx, func(r *roster.Roster, _ *memberlog.Set) error {
+		_, err := (&roster.Writer{R: r, Me: x.owner}).Rekey()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	late := content.ID{2}
+	announce(late)
+	if _, err := n.Announcement(ctx, x.m1.Public(), late); err != nil {
+		t.Fatalf("an announcement past the withheld one: %v", err)
 	}
 }
 
