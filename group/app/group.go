@@ -147,6 +147,9 @@ func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node, ref *groupRe
 			}
 			g.seen[au] = h.Seq // what's held already isn't news, unless its key isn't held yet
 			for _, e := range l.Entries() {
+				if e.Withheld {
+					g.markWithheld(au, e.Seq) // shows again, with an event, if its epoch counts once more
+				}
 				if _, ok := epochs[e.Epoch]; !ok { // no decrypting: only whether its key is held
 					seq := e.Seq
 					if g.unread[au] == nil {
@@ -159,6 +162,15 @@ func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node, ref *groupRe
 		return nil
 	})
 	return g
+}
+
+// markWithheld records that entry seq of au's log shows withheld, so
+// changed reports it if its epoch counts again. mu held.
+func (g *Group) markWithheld(au keys.PublicKey, seq uint64) {
+	if g.withheld[au] == nil {
+		g.withheld[au] = map[uint64]bool{}
+	}
+	g.withheld[au][seq] = true
 }
 
 // keySet is the epoch keys held, by the operation that made each.
@@ -460,12 +472,7 @@ func (g *Group) changed(ctx context.Context) error {
 		for _, e := range logs.Withdrawn() {
 			events = append(events, Event{Kind: EventWithdrawn, Group: g.id, Author: hex.EncodeToString(e.Author[:]), Seq: e.Seq})
 			if e.Withheld {
-				// Still there, flagged: reported again if its epoch counts
-				// once more.
-				if g.withheld[e.Author] == nil {
-					g.withheld[e.Author] = map[uint64]bool{}
-				}
-				g.withheld[e.Author][e.Seq] = true
+				g.markWithheld(e.Author, e.Seq) // still there, flagged: reported again if its epoch counts once more
 			} else if g.seen[e.Author] >= e.Seq {
 				// Gone, not withheld: what shows from its number on (another
 				// entry there, a fork's head's chain) is news again.
@@ -525,7 +532,11 @@ func (g *Group) changed(ctx context.Context) error {
 				}
 			}
 			for seq := g.seen[au] + 1; seq <= h.Seq; seq++ {
-				if _, ok := message(l.Entry(seq), epochs); ok { // only what Messages lists
+				e := l.Entry(seq)
+				if e.Withheld {
+					g.markWithheld(au, seq) // arrived withheld: reported again if its epoch counts once more
+				}
+				if _, ok := message(e, epochs); ok { // only what Messages lists
 					report(au, seq)
 				} else {
 					if g.unread[au] == nil {

@@ -707,3 +707,38 @@ func TestSaveMarkSeesHeldContents(t *testing.T) {
 		t.Fatal("the same state read as changed")
 	}
 }
+
+// TestConcurrentClose: every Close returns only once the groups are
+// saved, a concurrent one too.
+func TestConcurrentClose(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Post(ctx, []byte("kept")); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			err := a.Close()
+			if err == nil {
+				select {
+				case <-a.closeDone:
+				default:
+					err = errors.New("Close returned before closing finished")
+				}
+			}
+			errs <- err
+		}()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

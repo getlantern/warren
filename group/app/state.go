@@ -257,7 +257,9 @@ func mkdirDurable(path string) error {
 		if !fi.IsDir() {
 			return fmt.Errorf("app: %s isn't a directory", path)
 		}
-		return nil
+		// Synced again: an earlier attempt may have made it and failed
+		// to sync its link.
+		return syncDir(filepath.Dir(path))
 	}
 	parent := filepath.Dir(path)
 	if parent != path {

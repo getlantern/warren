@@ -89,6 +89,10 @@ type App struct {
 	evQueue  []Event
 	evClosed bool
 	evDone   chan struct{}
+
+	// closeDone is closed once Close has finished, closeErr its result.
+	closeDone chan struct{}
+	closeErr  error
 }
 
 // Open starts an App on cfg.Dir: it brings up the host, bootstraps the
@@ -113,7 +117,7 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 		_ = h.Close()
 		return nil, err
 	}
-	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}, evDone: make(chan struct{})}
+	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}, evDone: make(chan struct{}), closeDone: make(chan struct{})}
 	a.evCond = sync.NewCond(&a.evMu)
 	go a.dispatch()
 	a.ctx, a.stop = context.WithCancel(context.Background())
@@ -294,15 +298,21 @@ func (a *App) Group(id string) *Group {
 }
 
 // Close stops every group, saving its state, and the host.
+//
+// Every call returns once the groups are saved and the host is down, a
+// second or concurrent one too, with the first's result.
 func (a *App) Close() error {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
-		return nil
+		<-a.closeDone
+		return a.closeErr
 	}
 	a.closed = true
 	a.mu.Unlock()
-	return a.closeAll()
+	a.closeErr = a.closeAll()
+	close(a.closeDone)
+	return a.closeErr
 }
 
 func (a *App) closeAll() error {
