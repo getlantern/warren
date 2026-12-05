@@ -103,6 +103,15 @@ type App struct {
 // DHT, and starts every group kept there.
 func Open(ctx context.Context, cfg Config) (*App, error) {
 	cfg = cfg.withDefaults()
+	for _, d := range []struct {
+		name string
+		v    time.Duration
+	}{{"Tick", cfg.Tick}, {"Sync", cfg.Sync}, {"Directory", cfg.Directory},
+		{"CallTimeout", cfg.CallTimeout}, {"SessionTimeout", cfg.SessionTimeout}} {
+		if d.v < 0 {
+			return nil, fmt.Errorf("app: Config.%s is negative (%v)", d.name, d.v)
+		}
+	}
 	if err := mkdirDurable(filepath.Join(cfg.Dir, groupsDir)); err != nil {
 		return nil, fmt.Errorf("app: opening %s: %w", cfg.Dir, err)
 	}

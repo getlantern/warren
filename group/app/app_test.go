@@ -833,3 +833,18 @@ func TestCallbacksBeforeShutdown(t *testing.T) {
 		t.Fatal("the post's event never came")
 	}
 }
+
+// TestOpenRefusesNegativeIntervals: a negative interval is refused before
+// anything is made on disk (a negative Tick would panic the run loop).
+func TestOpenRefusesNegativeIntervals(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	for _, cfg := range []Config{{Dir: dir, Tick: -time.Second}, {Dir: dir, Sync: -1}, {Dir: dir, Directory: -1},
+		{Dir: dir, CallTimeout: -1}, {Dir: dir, SessionTimeout: -1}} {
+		if _, err := Open(context.Background(), cfg); err == nil {
+			t.Fatalf("opened with %+v", cfg)
+		}
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("a refused Open made its directory: %v", err)
+	}
+}
