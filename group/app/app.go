@@ -237,9 +237,13 @@ func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 	// this one's identity to retry with, and reopening its store would
 	// clear the staging files of a share it started meanwhile.
 	select {
-	case a.joinMu <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err() // another Join holds it: this caller stops waiting
+	case a.joinMu <- struct{}{}: // free: taken, whatever ctx says (select would pick at random)
+	default:
+		select {
+		case a.joinMu <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err() // another Join holds it: this caller stops waiting
+		}
 	}
 	defer func() { <-a.joinMu }()
 	me, dir, err := a.joinIdentity(iv)
