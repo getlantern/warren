@@ -742,3 +742,22 @@ func TestConcurrentClose(t *testing.T) {
 		}
 	}
 }
+
+// TestNoStartAfterClose: a Create or Join after Close is refused, and
+// leaves nothing on disk.
+func TestNoStartAfterClose(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	a, _ := open(t, dir, seed)
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Create(ctx, "late"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Create after Close: %v", err)
+	}
+	if dirs, err := os.ReadDir(filepath.Join(dir, groupsDir)); err != nil || len(dirs) != 0 {
+		t.Fatalf("a refused Create left %d dirs (%v)", len(dirs), err)
+	}
+}

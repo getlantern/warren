@@ -70,7 +70,9 @@ type App struct {
 	host *node.Host
 	ctx  context.Context
 	stop context.CancelFunc
-	wg   sync.WaitGroup
+	wg   sync.WaitGroup // run loops
+	// starts counts Creates and Joins under way (starting).
+	starts sync.WaitGroup
 
 	// joinMu is held for the whole of a Join, so joins by one link at
 	// once share an identity to retry with, and none reopens another's
@@ -158,6 +160,11 @@ func (a *App) LoadErrors() []error {
 
 // Create founds a group named name, with this device as its owner.
 func (a *App) Create(ctx context.Context, name string) (*Group, error) {
+	ctx, done, err := a.starting(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	me, err := keys.NewIdentity(rand.Reader)
 	if err != nil {
 		return nil, err
@@ -219,6 +226,11 @@ func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctx, done, err := a.starting(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	// One join at a time, start to finish: an overlapping one could pick
 	// this one's identity to retry with, and reopening its store would
 	// clear the staging files of a share it started meanwhile.
@@ -316,7 +328,8 @@ func (a *App) Close() error {
 }
 
 func (a *App) closeAll() error {
-	a.stop()
+	a.stop()        // cancels what starting began, and every run loop
+	a.starts.Wait() // a Create or Join under way ends (ErrClosed) before groups are saved
 	a.wg.Wait()
 	var errs []error
 	for _, g := range a.Groups() {
@@ -329,6 +342,22 @@ func (a *App) closeAll() error {
 	a.evMu.Unlock()
 	<-a.evDone // every event out before Close returns
 	return errors.Join(errs...)
+}
+
+// starting counts in a Create or Join, unless the App is closing, with
+// ctx ended too when it closes; done counts it out. Close waits for every
+// one under way, so none ends (and cleans up its directory) after Close
+// returns, when a later Open may run the group.
+func (a *App) starting(ctx context.Context) (context.Context, func(), error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return nil, nil, ErrClosed
+	}
+	a.starts.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.ctx, cancel)
+	return ctx, func() { stop(); cancel(); a.starts.Done() }, nil
 }
 
 // add runs g, unless the App is closing.

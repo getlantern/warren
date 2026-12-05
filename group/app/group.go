@@ -501,7 +501,8 @@ func (g *Group) changed(ctx context.Context) error {
 					delete(seqs, seq) // gone, or not yet reported: the usual paths cover it
 				case !e.Withheld:
 					if _, ok := message(e, epochs); ok {
-						report(au, seq) // its epoch counts again: shows again
+						report(au, seq)           // its epoch counts again: shows again
+						delete(g.unread[au], seq) // reported: not again below, if its key just came
 					}
 					delete(seqs, seq)
 				}
