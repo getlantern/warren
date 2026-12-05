@@ -848,3 +848,54 @@ func TestOpenRefusesNegativeIntervals(t *testing.T) {
 		t.Fatalf("a refused Open made its directory: %v", err)
 	}
 }
+
+// TestCloseWithBlockedCallback: a callback blocked until its group leaves
+// doesn't hold Close forever: queued callbacks get drainWait against
+// running groups, then the groups leave and free it.
+func TestCloseWithBlockedCallback(t *testing.T) {
+	old := drainWait
+	drainWait = 300 * time.Millisecond
+	defer func() { drainWait = old }()
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, rec := open(t, t.TempDir(), seed)
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	rec.mu.Lock()
+	rec.hook = func(e Event) {
+		if e.Kind != EventMessage {
+			return
+		}
+		for { // as a Fetch with no deadline would: ends only when the group leaves
+			if _, err := g.Messages(context.Background()); err != nil {
+				close(released)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	rec.mu.Unlock()
+	if _, err := g.Post(ctx, []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // the callback is blocked by now
+	closed := make(chan error, 1)
+	go func() { closed <- a.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Close waited on a callback blocked until shutdown")
+	}
+	select {
+	case <-released:
+	default:
+		t.Fatal("Close returned before the blocked callback did")
+	}
+}

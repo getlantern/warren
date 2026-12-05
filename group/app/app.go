@@ -350,7 +350,7 @@ func (a *App) closeAll() error {
 	a.stop()        // cancels what starting began, and every run loop
 	a.starts.Wait() // a Create or Join under way ends (ErrClosed) before groups are saved
 	a.wg.Wait()
-	a.drain() // callbacks for what's queued still find the groups running
+	a.drainFor(drainWait) // callbacks for what's queued still find the groups running
 	var errs []error
 	for _, g := range a.Groups() {
 		errs = append(errs, g.shutdown())
@@ -458,6 +458,28 @@ func (a *App) emit(events ...Event) {
 	a.evQueue = append(a.evQueue, events...)
 	a.evCond.Broadcast() // dispatch, and drain's waiters
 	a.evMu.Unlock()
+}
+
+// drainWait bounds how long Close lets queued callbacks run against
+// running groups: one blocked on a group operation that only shutdown ends
+// (a Fetch with no deadline, say) would otherwise hold Close forever.
+// Callbacks still running after it see the groups leave; Close returns
+// once they have all returned (evDone).
+var drainWait = 5 * time.Second
+
+// drainFor drains for at most d.
+func (a *App) drainFor(d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		a.drain() // ends once the queue empties, after shutdown if not before
+		close(done)
+	}()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	}
 }
 
 // drain waits until every queued event has been handed to OnEvent and
