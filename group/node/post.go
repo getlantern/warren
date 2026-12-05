@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/getlantern/warren/group/keys"
@@ -94,6 +95,9 @@ func (n *Node) post(ctx context.Context, kind memberlog.Kind, body []byte) (queu
 			}
 			key, ok = r.Keyring(n.cfg.Me).Epochs[f.Current]
 		}
+		if !n.saved(r, logs) {
+			return fmt.Errorf("%w: %w", ErrUnsaved, n.unsaved)
+		}
 		if n.flushErr != nil {
 			return fmt.Errorf("%w: %w", ErrHeldFailed, n.flushErr)
 		}
@@ -106,7 +110,11 @@ func (n *Node) post(ctx context.Context, kind memberlog.Kind, body []byte) (queu
 			n.queue = append(n.queue, held)
 			return nil
 		}
-		return n.write(r, logs, f, key, kind, body)
+		if err := n.write(r, logs, f, key, kind, body); err != nil {
+			return err
+		}
+		n.wrote(r, logs) // appended: a failure stops the next signing, not this one
+		return nil
 	})
 	if err != nil || held == nil {
 		return false, err
@@ -150,13 +158,26 @@ func (n *Node) TakeHeld() []Held {
 	return h
 }
 
+// DoHeld is Do with a copy of the posts held for publishing too, as they
+// are while fn runs: what an app saving the group's state (the roster, the
+// logs and what's held, together) reads in one go, so a post can't be in
+// neither or both.
+func (n *Node) DoHeld(ctx context.Context, fn func(*roster.Roster, *memberlog.Set, []Held) error) error {
+	return n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		return fn(r, logs, n.heldCopy()) // mu held, as Do holds it
+	})
+}
+
+// ErrNoSuchKind is Repost refusing a post whose kind it doesn't take.
+var ErrNoSuchKind = errors.New("node: no such post kind")
+
 // Repost appends a post TakeHeld handed over, with its kind, as Post would
 // (a blob's announcement stays one: its pieces are still in the store
 // unless the caller deleted them). Only memberlog.App and memberlog.Blob
 // are kinds it takes.
 func (n *Node) Repost(ctx context.Context, h Held) (queued bool, err error) {
 	if h.Kind != memberlog.App && h.Kind != memberlog.Blob {
-		return false, fmt.Errorf("node: no such post kind %d", h.Kind)
+		return false, fmt.Errorf("%w %d", ErrNoSuchKind, h.Kind)
 	}
 	if h.Kind == memberlog.Blob {
 		defer n.publish()() // announcing a blob: no eviction meanwhile, as PublishBlob
@@ -231,10 +252,10 @@ func (n *Node) ownLog(logs *memberlog.Set) error {
 // get this one. A failure leaves the rest held, and is kept for Post, until
 // a later flush succeeds. mu held.
 func (n *Node) flush() {
-	if len(n.queue) == 0 {
-		return
-	}
 	r, logs := n.cfg.Roster, n.cfg.Logs
+	if !n.saved(r, logs) || len(n.queue) == 0 {
+		return // what's written first saved: a refresh retries it
+	}
 	f, err := r.Fold()
 	if err != nil {
 		return
@@ -259,8 +280,52 @@ func (n *Node) flush() {
 		n.queue[0].written = true
 		n.queue[0] = nil // so the backing array doesn't keep the body
 		n.queue = n.queue[1:]
+		if !n.wrote(r, logs) {
+			return // the rest wait until what's written is saved
+		}
 	}
 	n.flushErr = nil
+}
+
+// ErrUnsaved means nothing was signed because what this member signed
+// before isn't saved yet (Config.Wrote failed: the disk is full, say): a
+// restart would forget it, and could sign another entry at its number.
+var ErrUnsaved = errors.New("node: what was signed before isn't saved yet")
+
+// Unsaved is why the last Config.Wrote failed, or nil: while it's set, the
+// node signs no entry (ErrUnsaved).
+func (n *Node) Unsaved() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.unsaved
+}
+
+// wrote calls Config.Wrote after this member's log gained an entry,
+// reporting whether it saved. mu held.
+func (n *Node) wrote(r *roster.Roster, logs *memberlog.Set) bool {
+	if n.cfg.Wrote == nil {
+		return true
+	}
+	n.unsaved = n.cfg.Wrote(r, logs, n.heldCopy())
+	return n.unsaved == nil
+}
+
+// saved reports whether what this member signed is saved, calling
+// Config.Wrote again first if it last failed. mu held.
+func (n *Node) saved(r *roster.Roster, logs *memberlog.Set) bool {
+	if n.unsaved == nil {
+		return true
+	}
+	return n.wrote(r, logs)
+}
+
+// heldCopy is the held posts, copied. mu held.
+func (n *Node) heldCopy() []Held {
+	h := make([]Held, len(n.queue))
+	for i, p := range n.queue {
+		h[i] = Held{Kind: p.kind, Body: append([]byte(nil), p.body...)}
+	}
+	return h
 }
 
 // correct issues the corrective rekey a paused roster calls for, if n's

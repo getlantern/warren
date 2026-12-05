@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"math/rand/v2"
@@ -291,6 +292,21 @@ type Config struct {
 	// and deleted once the node drops it (past its join.Invite.Deadline,
 	// or killed by a removal).
 	Invites InviteStore
+	// Wrote, if set, is called with the group held each time this member's
+	// log gains an entry (a post written, or a held post appended once it
+	// may be), with the posts still held: before any session can read the
+	// entry, so an app can save it before a peer holds what a restart would
+	// forget. The call that appended it succeeds whatever Wrote returns,
+	// but after a failure the node signs no entry (ErrUnsaved, Unsaved) and
+	// runs no session, either way (a peer would read the entry), until
+	// Wrote succeeds: it's called again before each attempt, before each
+	// session, and at every refresh.
+	Wrote func(r *roster.Roster, logs *memberlog.Set, held []Held) error
+	// Held is posts held for publishing before a restart (TakeHeld,
+	// DoHeld), oldest first: the node starts with them held, appended in
+	// order once it may append, before any later post. Only memberlog.App
+	// and memberlog.Blob are kinds it takes.
+	Held []Held
 	// Issued is invites this node issued before a restart, as Invites
 	// saved them, to serve again: ones killed or past their deadline are
 	// dropped (and deleted from Invites) at once.
@@ -401,6 +417,9 @@ type Node struct {
 	// flush's failure, nil once one succeeds. mu held.
 	queue    []*heldPost
 	flushErr error
+	// unsaved is why Config.Wrote last failed, nil once it succeeds: no
+	// entry is signed meanwhile. mu held.
+	unsaved error
 	// logsAt is the roster's size (it only grows) when Post or a flush
 	// last gave the logs its fold, so an unchanged roster isn't applied
 	// again: Set.Update re-walks every log. mu held.
@@ -544,14 +563,21 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.restoring.Store(cfg.Restored) // before anything here signs: see Config.Restored
+	for _, p := range cfg.Held {
+		if p.Kind != memberlog.App && p.Kind != memberlog.Blob {
+			return nil, fmt.Errorf("%w %d", ErrNoSuchKind, p.Kind)
+		}
+		n.queue = append(n.queue, &heldPost{kind: p.Kind, body: append([]byte(nil), p.Body...)})
+	}
+	n.cfg.Held = nil // copied: the caller's buffers aren't kept
 	n.synced = map[keys.PublicKey]bool{}
 	n.life, n.endLife = context.WithCancel(h.ctx)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})
 	}
-	n.mu.Lock()
-	n.refresh()
-	n.mu.Unlock()
+	// Registered before the first refresh, which may append held posts
+	// (and call Config.Wrote): a duplicate is refused before it signs
+	// anything. Not ready until Join ends, so nothing is routed to it.
 	h.mu.Lock()
 	for _, g := range h.groups {
 		if g.cfg.Roster.Group() == cfg.Roster.Group() && g.cfg.Me.Public() == cfg.Me.Public() {
@@ -562,6 +588,9 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	}
 	h.groups = append(h.groups, n)
 	h.mu.Unlock()
+	n.mu.Lock()
+	n.refresh()
+	n.mu.Unlock()
 	// A failed corrective rekey doesn't fail the join: the node stays
 	// Paused, and the next Tick tries again.
 	if _, err := n.tick(ctx); err != nil {
@@ -871,6 +900,9 @@ func (n *Node) refresh() {
 	}
 	// A roster that won't fold pauses publishing too: fail closed.
 	n.paused.Store(err != nil || n.cfg.Roster.NeedsRekey(f))
+	if !n.left.Load() {
+		n.saved(n.cfg.Roster, n.cfg.Logs) // a failed Config.Wrote is retried, paused or not
+	}
 	if !n.paused.Load() && !n.left.Load() && !n.restoring.Load() {
 		n.flush() // after Leave, held posts are the caller's (TakeHeld)
 	}
@@ -1258,6 +1290,12 @@ func (n *Node) begin() bool {
 		return false
 	}
 	n.mu.Lock() // held otherwise only by a refresh, briefly
+	if !n.saved(n.cfg.Roster, n.cfg.Logs) {
+		// What this member signed last isn't saved: no peer reads it until
+		// it is, or a restart could forget an entry a peer holds.
+		n.end()
+		return false
+	}
 	return true
 }
 

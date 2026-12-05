@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -853,5 +855,203 @@ func TestRestoredNodeDefersSigning(t *testing.T) {
 	}
 	if rekeyed || !n.Restoring() {
 		t.Fatal("a restoring admin's node wrote the corrective rekey")
+	}
+}
+
+// TestDoHeld: DoHeld hands fn the posts held for publishing as they are,
+// without taking them.
+func TestDoHeld(t *testing.T) {
+	x := newGroup(t)
+	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
+	ctx := context.Background()
+	n.mu.Lock()
+	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("held")})
+	n.mu.Unlock()
+	var got []Held
+	if err := n.DoHeld(ctx, func(_ *roster.Roster, _ *memberlog.Set, h []Held) error {
+		got = h
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || string(got[0].Body) != "held" {
+		t.Fatalf("held %v", got)
+	}
+	// Not taken: Do's refresh flushes it (the node isn't paused) or it
+	// stays held, but it isn't lost.
+	n.mu.Lock()
+	written := n.cfg.Logs.Log(x.m1.Public()) != nil && len(n.cfg.Logs.Log(x.m1.Public()).Entries()) == 1
+	held := len(n.queue)
+	n.mu.Unlock()
+	if !written && held != 1 {
+		t.Fatal("DoHeld took the held post")
+	}
+}
+
+// TestWroteHook: Config.Wrote sees each entry this member's log gains,
+// held posts appended once they may be included, with the queue as it is
+// after. After a failure the call that appended still succeeds, but
+// nothing more is signed (ErrUnsaved) until Wrote, called again before
+// each attempt and at each refresh, succeeds: the last held post's
+// failure too.
+func TestWroteHook(t *testing.T) {
+	x := newGroup(t)
+	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
+	ctx := context.Background()
+	var calls, shown, held int
+	var fail error
+	n.mu.Lock()
+	n.cfg.Wrote = func(_ *roster.Roster, logs *memberlog.Set, h []Held) error {
+		calls++
+		shown, held = len(logs.Log(x.m1.Public()).Entries()), len(h)
+		return fail
+	}
+	n.mu.Unlock()
+	if _, err := n.Post(ctx, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || shown != 1 || held != 0 {
+		t.Fatalf("after a post: %d calls, %d shown, %d held", calls, shown, held)
+	}
+	fail = errors.New("disk full")
+	if _, err := n.Post(ctx, []byte("b")); err != nil || n.Unsaved() == nil {
+		t.Fatalf("a post Wrote failed: %v, unsaved %v", err, n.Unsaved())
+	}
+	if _, err := n.Post(ctx, []byte("refused")); !errors.Is(err, ErrUnsaved) {
+		t.Fatalf("signed while unsaved: %v", err)
+	}
+	fail = nil
+	if _, err := n.Post(ctx, []byte("c")); err != nil || n.Unsaved() != nil || shown != 3 {
+		t.Fatalf("once Wrote works: %v, unsaved %v, %d shown", err, n.Unsaved(), shown)
+	}
+	refresh := func() { _ = n.Do(ctx, func(*roster.Roster, *memberlog.Set) error { return nil }) }
+	queued := func() int {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return len(n.queue)
+	}
+	fail = errors.New("disk full")
+	n.mu.Lock()
+	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("d")}, &heldPost{kind: memberlog.App, body: []byte("e")})
+	n.mu.Unlock()
+	refresh() // appends d; its save fails, so e waits
+	if left := queued(); left != 1 || shown != 4 || held != 1 {
+		t.Fatalf("a failed Wrote didn't hold the rest: %d left, %d shown, %d held at the call", left, shown, held)
+	}
+	refresh() // still failing: e still waits
+	if left := queued(); left != 1 || shown != 4 {
+		t.Fatalf("appended while unsaved: %d left, %d shown", left, shown)
+	}
+	fail = nil
+	refresh() // saved, then e appended
+	if left := queued(); left != 0 || shown != 5 || n.Unsaved() != nil {
+		t.Fatalf("held posts stayed once Wrote worked: %d left, %d shown, unsaved %v", left, shown, n.Unsaved())
+	}
+	// The last held post's save failing, then working: posting goes on.
+	fail = errors.New("disk full")
+	n.mu.Lock()
+	n.queue = append(n.queue, &heldPost{kind: memberlog.App, body: []byte("f")})
+	n.mu.Unlock()
+	refresh()
+	fail = nil
+	if _, err := n.Post(ctx, []byte("g")); err != nil || shown != 7 {
+		t.Fatalf("after the last held post's failed save: %v, %d shown", err, shown)
+	}
+}
+
+// TestConfigHeld: posts held before a restart start held, and are appended
+// first, in order.
+func TestConfigHeld(t *testing.T) {
+	x := newGroup(t)
+	h := host(t, network(t, 5))
+	if _, err := h.Join(context.Background(), Config{Me: x.m1, Group: x.g, Roster: copyRoster(t, x.r), Logs: memberlogSet(t, x.r),
+		Held: []Held{{Kind: 99, Body: []byte("x")}}}); !errors.Is(err, ErrNoSuchKind) {
+		t.Fatalf("a held post of no kind it takes: %v", err)
+	}
+	n := x.joinWith(t, h, x.m1, x.r, func(c *Config) {
+		c.Held = []Held{{Kind: memberlog.App, Body: []byte("one")}, {Kind: memberlog.App, Body: []byte("two")}}
+	})
+	ctx := context.Background()
+	if _, err := n.Post(ctx, []byte("three")); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	_ = n.Do(ctx, func(r *roster.Roster, logs *memberlog.Set) error {
+		key := r.Keyring(x.m1).Epochs
+		for _, e := range logs.Log(x.m1.Public()).Entries() {
+			_, body, err := e.Open(key[e.Epoch])
+			if err != nil {
+				return err
+			}
+			got = append(got, string(body))
+		}
+		return nil
+	})
+	if strings.Join(got, ",") != "one,two,three" {
+		t.Fatalf("appended %v", got)
+	}
+}
+
+// TestUnsavedRunsNoSession: while what a member signed isn't saved, it
+// runs no session either way, so no peer holds an entry a restart would
+// forget; once saved, the peer gets it.
+func TestUnsavedRunsNoSession(t *testing.T) {
+	seed := network(t, 10)
+	x := newGroup(t)
+	a := x.join(t, host(t, seed), x.m1, x.r)
+	b := x.join(t, host(t, seed), x.m2, x.r)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var fail atomic.Bool
+	fail.Store(true)
+	a.mu.Lock()
+	a.cfg.Wrote = func(*roster.Roster, *memberlog.Set, []Held) error {
+		if fail.Load() {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	a.mu.Unlock()
+	if _, err := a.Post(ctx, []byte("unsaved")); err != nil {
+		t.Fatal(err)
+	}
+	has := func() bool {
+		var ok bool
+		_ = b.Do(ctx, func(_ *roster.Roster, logs *memberlog.Set) error {
+			l := logs.Log(x.m1.Public())
+			ok = l != nil && len(l.Entries()) == 1
+			return nil
+		})
+		return ok
+	}
+	if err := b.Call(ctx, x.m1.Public()); err == nil || has() {
+		t.Fatalf("a peer synced an unsaved entry (call %v)", err)
+	}
+	if err := a.Call(ctx, x.m2.Public()); !errors.Is(err, ErrBusy) || has() {
+		t.Fatalf("an unsaved member called out: %v", err)
+	}
+	fail.Store(false)
+	if err := b.Call(ctx, x.m1.Public()); err != nil || !has() {
+		t.Fatalf("once saved, the peer didn't get the entry: %v", err)
+	}
+}
+
+// TestDuplicateJoinSignsNothing: a second Join of a membership the host
+// runs is refused before its first refresh, so its held posts aren't
+// appended to its logs, nor saved through its Wrote.
+func TestDuplicateJoinSignsNothing(t *testing.T) {
+	x := newGroup(t)
+	h := host(t, network(t, 5))
+	x.join(t, h, x.m1, x.r)
+	logs := memberlogSet(t, x.r)
+	wrote := 0
+	_, err := h.Join(context.Background(), Config{Me: x.m1, Group: x.g, Roster: copyRoster(t, x.r), Logs: logs,
+		Held:  []Held{{Kind: memberlog.App, Body: []byte("held")}},
+		Wrote: func(*roster.Roster, *memberlog.Set, []Held) error { wrote++; return nil }})
+	if !errors.Is(err, ErrJoined) {
+		t.Fatalf("a second membership: %v", err)
+	}
+	if l := logs.Log(x.m1.Public()); wrote != 0 || (l != nil && len(l.Entries()) != 0) {
+		t.Fatalf("the refused join signed: %d saves", wrote)
 	}
 }
