@@ -74,10 +74,11 @@ type App struct {
 	// starts counts Creates and Joins under way (starting).
 	starts sync.WaitGroup
 
-	// joinMu is held for the whole of a Join, so joins by one link at
+	// joinMu is held for the whole of a Join (a caller whose context
+	// ends stops waiting for it), so joins by one link at
 	// once share an identity to retry with, and none reopens another's
 	// store.
-	joinMu sync.Mutex
+	joinMu chan struct{} // a lock a caller can stop waiting for (one slot)
 
 	mu       sync.Mutex
 	groups   map[string]*Group // by ID
@@ -90,6 +91,7 @@ type App struct {
 	evCond   *sync.Cond
 	evQueue  []Event
 	evClosed bool
+	evBusy   bool // dispatch is handing a batch to OnEvent
 	evDone   chan struct{}
 
 	// closeDone is closed once Close has finished, closeErr its result.
@@ -119,7 +121,7 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 		_ = h.Close()
 		return nil, err
 	}
-	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}, evDone: make(chan struct{}), closeDone: make(chan struct{})}
+	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}, evDone: make(chan struct{}), closeDone: make(chan struct{}), joinMu: make(chan struct{}, 1)}
 	a.evCond = sync.NewCond(&a.evMu)
 	go a.dispatch()
 	a.ctx, a.stop = context.WithCancel(context.Background())
@@ -234,8 +236,12 @@ func (a *App) Join(ctx context.Context, link, name string) (*Group, error) {
 	// One join at a time, start to finish: an overlapping one could pick
 	// this one's identity to retry with, and reopening its store would
 	// clear the staging files of a share it started meanwhile.
-	a.joinMu.Lock()
-	defer a.joinMu.Unlock()
+	select {
+	case a.joinMu <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err() // another Join holds it: this caller stops waiting
+	}
+	defer func() { <-a.joinMu }()
 	me, dir, err := a.joinIdentity(iv)
 	var store *content.DirStore
 	if err == nil {
@@ -331,6 +337,7 @@ func (a *App) closeAll() error {
 	a.stop()        // cancels what starting began, and every run loop
 	a.starts.Wait() // a Create or Join under way ends (ErrClosed) before groups are saved
 	a.wg.Wait()
+	a.drain() // callbacks for what's queued still find the groups running
 	var errs []error
 	for _, g := range a.Groups() {
 		errs = append(errs, g.shutdown())
@@ -436,8 +443,21 @@ func (a *App) emit(events ...Event) {
 	}
 	a.evMu.Lock()
 	a.evQueue = append(a.evQueue, events...)
-	a.evCond.Signal()
+	a.evCond.Broadcast() // dispatch, and drain's waiters
 	a.evMu.Unlock()
+}
+
+// drain waits until every queued event has been handed to OnEvent and
+// returned. Events a callback causes meanwhile are waited for too.
+func (a *App) drain() {
+	if a.cfg.OnEvent == nil {
+		return
+	}
+	a.evMu.Lock()
+	defer a.evMu.Unlock()
+	for len(a.evQueue) > 0 || a.evBusy {
+		a.evCond.Wait()
+	}
 }
 
 // dispatch hands queued events to OnEvent, in order, until the App closes
@@ -452,10 +472,15 @@ func (a *App) dispatch() {
 		batch := a.evQueue
 		a.evQueue = nil
 		closed := a.evClosed
+		a.evBusy = len(batch) > 0
 		a.evMu.Unlock()
 		for _, e := range batch {
 			a.cfg.OnEvent(e)
 		}
+		a.evMu.Lock()
+		a.evBusy = false
+		a.evCond.Broadcast()
+		a.evMu.Unlock()
 		if closed && len(batch) == 0 {
 			return
 		}

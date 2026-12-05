@@ -761,3 +761,75 @@ func TestNoStartAfterClose(t *testing.T) {
 		t.Fatalf("a refused Create left %d dirs (%v)", len(dirs), err)
 	}
 }
+
+// TestJoinWaitEndsWithContext: a Join waiting for another to finish
+// stops waiting when its context ends.
+func TestJoinWaitEndsWithContext(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := g.Invite(ctx, 1, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := open(t, t.TempDir(), seed)
+	defer b.Close()
+	b.joinMu <- struct{}{} // as if another Join were under way
+	defer func() { <-b.joinMu }()
+	short, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer stop()
+	start := time.Now()
+	if _, err := b.Join(short, link, "Bob"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a waiting Join: %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("a waiting Join took %v to give up", d)
+	}
+}
+
+// TestCallbacksBeforeShutdown: Close hands every queued event to OnEvent
+// before the groups leave, so a callback can still read its group.
+func TestCallbacksBeforeShutdown(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, rec := open(t, t.TempDir(), seed)
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readErr error
+	var mu sync.Mutex
+	rec.mu.Lock()
+	rec.hook = func(e Event) {
+		if e.Kind != EventMessage {
+			return
+		}
+		time.Sleep(100 * time.Millisecond) // Close is under way by now
+		_, err := g.Messages(ctx)
+		mu.Lock()
+		readErr = errors.Join(readErr, err)
+		mu.Unlock()
+	}
+	rec.mu.Unlock()
+	if _, err := g.Post(ctx, []byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if readErr != nil {
+		t.Fatalf("a callback during Close couldn't read its group: %v", readErr)
+	}
+	if !rec.has(EventMessage, g.Me(), 1) {
+		t.Fatal("the post's event never came")
+	}
+}
