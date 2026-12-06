@@ -890,7 +890,7 @@ func TestCloseWithBlockedCallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(15 * time.Second):
+	case <-time.After(a.leaveBound() + 15*time.Second):
 		t.Fatal("Close waited on a callback blocked until shutdown")
 	}
 	select {
@@ -927,6 +927,53 @@ func TestClosedGroupWritesNothing(t *testing.T) {
 	}
 	if err := g.wrote(g.r, g.logs, nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the save hook after Close: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(g.dir, stateFile))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("the state file changed after Close (%v)", err)
+	}
+}
+
+// TestClosedAfterFailedLeave: when a group can't leave in time (something
+// holds it), shutdown still marks it closed, so the node it leaves on the
+// host until the host closes writes nothing to the group's directory: not
+// the state file, not invite receipts.
+func TestClosedAfterFailedLeave(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	a.leaveFor = 300 * time.Millisecond
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = g.n.Do(ctx, func(*roster.Roster, *memberlog.Set) error { // holds the group past the bound
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	before, err := os.ReadFile(filepath.Join(g.dir, stateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err == nil {
+		t.Fatal("Close hid a group that couldn't leave")
+	}
+	close(release)
+	if _, err := g.Post(ctx, []byte("late")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Post after Close: %v", err)
+	}
+	if err := g.ref.wrote(g.r, g.logs, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("the save hook after Close: %v", err)
+	}
+	store := &inviteStore{dir: filepath.Join(g.dir, invitesDir), closed: &g.ref.closed}
+	if err := store.Delete(keys.PublicKey{1}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("the invite store after Close: %v", err)
 	}
 	after, err := os.ReadFile(filepath.Join(g.dir, stateFile))
 	if err != nil || !bytes.Equal(before, after) {

@@ -73,6 +73,8 @@ type App struct {
 	wg   sync.WaitGroup // run loops
 	// starts counts Creates and Joins under way (starting).
 	starts sync.WaitGroup
+	// leaveFor, for tests, replaces leaveBound's bound when set.
+	leaveFor time.Duration
 
 	// joinMu is held for the whole of a Join (a caller whose context
 	// ends stops waiting for it), so joins by one link at
@@ -351,10 +353,19 @@ func (a *App) closeAll() error {
 	a.starts.Wait() // a Create or Join under way ends (ErrClosed) before groups are saved
 	a.wg.Wait()
 	a.drainFor(drainWait) // callbacks for what's queued still find the groups running
-	var errs []error
-	for _, g := range a.Groups() {
-		errs = append(errs, g.shutdown())
+	// All at once: each may wait a session's bound to leave, and an app
+	// suspended by its OS may not get many of those.
+	groups := a.Groups()
+	errs := make([]error, len(groups), len(groups)+1)
+	var down sync.WaitGroup
+	for i, g := range groups {
+		down.Add(1)
+		go func() {
+			defer down.Done()
+			errs[i] = g.shutdown()
+		}()
 	}
+	down.Wait()
 	errs = append(errs, a.host.Close())
 	a.evMu.Lock()
 	a.evClosed = true
@@ -368,12 +379,15 @@ func (a *App) closeAll() error {
 // under way ends within SessionTimeout plus its admission (CallTimeout),
 // each at node's default when unset.
 func (a *App) leaveBound() time.Duration {
+	if a.leaveFor > 0 {
+		return a.leaveFor
+	}
 	sess, call := a.cfg.SessionTimeout, a.cfg.CallTimeout
 	if sess == 0 {
-		sess = time.Minute // node.Config's default
+		sess = node.DefaultSessionTimeout
 	}
 	if call == 0 {
-		call = 15 * time.Second // node.Config's default
+		call = node.DefaultCallTimeout
 	}
 	return sess + call + 5*time.Second
 }
@@ -438,7 +452,7 @@ func (a *App) dirFor(me *keys.Identity) string {
 // its content in store and its invites saved beside it.
 func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Config {
 	return node.Config{CallTimeout: a.cfg.CallTimeout, SessionTimeout: a.cfg.SessionTimeout,
-		Store: store, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir)}, Wrote: ref.wrote}
+		Store: store, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), closed: &ref.closed}, Wrote: ref.wrote}
 }
 
 // groupRef is the Group a node's Config.Wrote saves, set once the Group
@@ -450,9 +464,18 @@ type groupRef struct {
 	g         atomic.Pointer[Group]
 	dir       string
 	restoring bool
+	// closed is set once the group's shutdown has saved it for the last
+	// time: from then on nothing writes to dir through it (the state file,
+	// invite receipts), whatever its node does until the host closes.
+	closed atomic.Bool
 }
 
 func (r *groupRef) wrote(ro *roster.Roster, logs *memberlog.Set, held []node.Held) error {
+	if r.closed.Load() {
+		// Saved for the last time: a newer App may own the directory now.
+		// Refused, the node signs nothing more (node.ErrUnsaved).
+		return ErrClosed
+	}
 	if g := r.g.Load(); g != nil {
 		return g.wrote(ro, logs, held)
 	}

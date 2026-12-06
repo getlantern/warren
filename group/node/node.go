@@ -332,12 +332,19 @@ type Config struct {
 	mirrorEvery, mirrorStall, mirrorTurn time.Duration
 }
 
+// DefaultCallTimeout and DefaultSessionTimeout are what Config's
+// CallTimeout and SessionTimeout mean when zero.
+const (
+	DefaultCallTimeout    = 15 * time.Second
+	DefaultSessionTimeout = time.Minute
+)
+
 func withDefaults(cfg Config) Config {
 	if cfg.CallTimeout == 0 {
-		cfg.CallTimeout = 15 * time.Second
+		cfg.CallTimeout = DefaultCallTimeout
 	}
 	if cfg.SessionTimeout == 0 {
-		cfg.SessionTimeout = time.Minute
+		cfg.SessionTimeout = DefaultSessionTimeout
 	}
 	return cfg
 }

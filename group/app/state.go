@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/getlantern/warren/group/content"
 	"github.com/getlantern/warren/group/join"
@@ -302,13 +303,19 @@ func writeAtomic(path string, data []byte) error {
 
 // inviteStore keeps the invites a node issues as files in dir, one an
 // invite (node.InviteStore).
-type inviteStore struct{ dir string }
+type inviteStore struct {
+	dir    string
+	closed *atomic.Bool // the group's groupRef.closed, if set: nothing written once it is
+}
 
 func (s *inviteStore) path(k keys.PublicKey) string {
 	return filepath.Join(s.dir, hex.EncodeToString(k[:]))
 }
 
 func (s *inviteStore) Save(is *join.Issued) error {
+	if s.closed != nil && s.closed.Load() {
+		return ErrClosed
+	}
 	b, err := is.MarshalBinary()
 	if err != nil {
 		return err
@@ -317,6 +324,9 @@ func (s *inviteStore) Save(is *join.Issued) error {
 }
 
 func (s *inviteStore) Delete(k keys.PublicKey) error {
+	if s.closed != nil && s.closed.Load() {
+		return ErrClosed
+	}
 	if err := os.Remove(s.path(k)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

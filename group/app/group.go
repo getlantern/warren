@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/warren/group/content"
@@ -48,9 +47,11 @@ type Group struct {
 	saved    saveMark                       // the state the last successful save wrote
 	unsaved  bool                           // the node's Unsaved when last checked
 	saveMu   sync.Mutex                     // one save at a time
-	// closed is set once shutdown has saved the group for the last time:
-	// nothing signs or writes through it after, whatever the node does.
-	closed atomic.Bool
+	ref      *groupRef                      // its closed is set once shutdown has saved the group for the last time
+	// signMu is held to read ref.closed and sign under it (Post, Share,
+	// Invite, EndRestore), and by shutdown to set it: nothing signs after
+	// the last save, nor is told it signed when that save missed it.
+	signMu sync.RWMutex
 }
 
 // Member is one member of a group, as Members lists it.
@@ -134,6 +135,7 @@ func currentSecret(r *roster.Roster, me *keys.Identity) (keys.Secret, error) {
 func (a *App) newGroup(dir string, me *keys.Identity, n *node.Node, ref *groupRef) *Group {
 	g := &Group{app: a, dir: dir, me: me, n: n, seen: map[keys.PublicKey]uint64{},
 		unread: map[keys.PublicKey]map[uint64]bool{}, withheld: map[keys.PublicKey]map[uint64]bool{}}
+	g.ref = ref
 	defer ref.g.Store(g) // once its fields are set: Wrote reads them
 	_ = n.Do(context.Background(), func(r *roster.Roster, logs *memberlog.Set) error {
 		g.r, g.logs = r, logs
@@ -227,7 +229,9 @@ func (g *Group) Node() *node.Node { return g.n }
 // its link, to hand out of band (a message, a QR code). Only an owner or
 // admin can.
 func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string, error) {
-	if g.closed.Load() {
+	g.signMu.RLock()
+	defer g.signMu.RUnlock()
+	if g.ref.closed.Load() {
 		return "", ErrClosed
 	}
 	if uses <= 0 || uint64(uses) > math.MaxUint32 {
@@ -250,7 +254,9 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 // that save fails, EventSaveFailed reports it, and nothing more is signed
 // (ErrUnsaved) until a save, retried at every tick, succeeds.
 func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) {
-	if g.closed.Load() {
+	g.signMu.RLock()
+	defer g.signMu.RUnlock()
+	if g.ref.closed.Load() {
 		return false, ErrClosed
 	}
 	queued, err = g.n.Post(ctx, text)
@@ -272,7 +278,9 @@ func (g *Group) Restoring() bool { return g.n.Restoring() }
 // EndRestore lets the device sign again once the app judges it has caught
 // up with the group (node.Node.EndRestore).
 func (g *Group) EndRestore(ctx context.Context) error {
-	if g.closed.Load() {
+	g.signMu.RLock()
+	defer g.signMu.RUnlock()
+	if g.ref.closed.Load() {
 		return ErrClosed
 	}
 	if err := g.n.EndRestore(ctx); err != nil {
@@ -300,7 +308,9 @@ func (g *Group) signed() error {
 // with meta (a file name and type, say: members see it), returning the
 // file's ID.
 func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string, queued bool, err error) {
-	if g.closed.Load() {
+	g.signMu.RLock()
+	defer g.signMu.RUnlock()
+	if g.ref.closed.Load() {
 		return "", false, ErrClosed
 	}
 	cid, queued, err := g.n.PublishBlob(ctx, r, meta)
@@ -610,7 +620,7 @@ func (g *Group) writeState(ctx context.Context) error {
 // Config.Wrote too, called when this device's log gains an entry, so the
 // save after a post finds nothing left to write.
 func (g *Group) wrote(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
-	if g.closed.Load() {
+	if g.ref.closed.Load() {
 		// Saved for the last time: a newer App may own the directory now.
 		// Refused, the node signs nothing more (node.ErrUnsaved).
 		return ErrClosed
@@ -657,7 +667,9 @@ func markOf(r *roster.Roster, logs *memberlog.Set, held []node.Held, restoring b
 // still held: after Leave its roster and logs are this App's alone, so
 // nothing changes between the save and the end.
 func (g *Group) shutdown() error {
-	defer g.closed.Store(true)
+	g.signMu.Lock()
+	defer g.signMu.Unlock()
+	defer g.ref.closed.Store(true) // before signMu is released: a waiting Post then sees it
 	// Leave waits for a session under way, and none begins meanwhile, so
 	// it ends within a session's bound and its admission.
 	ctx, cancel := context.WithTimeout(context.Background(), g.app.leaveBound())
@@ -666,7 +678,11 @@ func (g *Group) shutdown() error {
 		// Still on the host: saved through it, with a context of its own
 		// (this one ran out), the held posts with it. closed (deferred)
 		// keeps it from writing after this.
-		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// Every entry this device signed is saved already (Config.Wrote),
+		// so a save that can't get the group either (whatever held it past
+		// the bound holds it still) loses only what peers sent since the
+		// last tick, which a later sync brings back.
+		sctx, scancel := context.WithTimeout(context.Background(), min(10*time.Second, g.app.leaveBound()))
 		defer scancel()
 		return errors.Join(err, g.save(sctx))
 	}
