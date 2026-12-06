@@ -458,9 +458,9 @@ func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Co
 }
 
 // guardedStore is a group's content store that stops writing once the
-// group is closed (groupRef.closed): a Share sealing as Close runs, a
-// peer's piece landing as the node leaves, or a node stranded on the host
-// mustn't write in a directory a newer App may own. Deletes stay allowed
+// group's last save is done (groupRef.closed): a Share still sealing, a
+// peer's piece landing late, or a node stranded on the host mustn't write
+// in a directory a newer App may own. Deletes stay allowed
 // for a group that left (a Share cleaning up what it couldn't announce),
 // and stop for a stranded one (eviction).
 type guardedStore struct {
@@ -523,7 +523,8 @@ type groupRef struct {
 	dir       string
 	restoring bool
 	// closed is set once the group's shutdown has saved it for the last
-	// time: from then on nothing writes its state file or invite receipts.
+	// time: from then on nothing writes its state file, invite receipts or
+	// content (guardedStore).
 	closed atomic.Bool
 	// stray is set when the group couldn't leave (Group.strand): its node
 	// runs on until the host closes. Its content store then refuses

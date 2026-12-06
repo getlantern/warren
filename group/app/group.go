@@ -311,9 +311,12 @@ func (g *Group) EndRestore(ctx context.Context) error {
 	if err := g.n.EndRestore(ctx); err != nil {
 		return g.closedErr(err)
 	}
-	if err := g.signed(); err != nil && !errors.Is(err, node.ErrLeft) {
-		// (ErrLeft: Close took the group after it ended, and its last
-		// save, taken after Leave, records it ended.)
+	if err := g.signed(); err != nil {
+		if errors.Is(err, node.ErrLeft) || errors.Is(err, ErrClosed) {
+			// Close took the group after it ended: whether its last save
+			// recorded the end is Close's to report, not this call's.
+			return ErrClosed
+		}
 		// Ended, but not saved as ended: retried at every tick, and by
 		// calling EndRestore again. A restart before then restores again.
 		return fmt.Errorf("app: the restore's end wasn't saved: %w", err)
@@ -480,7 +483,25 @@ func (g *Group) Open(ctx context.Context, author, file string) (io.ReadCloser, e
 		return nil, err
 	}
 	r, err := g.n.Open(ctx, a)
-	return r, g.closedErr(err)
+	if err != nil {
+		return nil, g.closedErr(err)
+	}
+	return closedReader{ReadCloser: r, g: g}, nil
+}
+
+// closedReader is a file Open returned: its read failing because the group
+// left as Close ran says ErrClosed, as the group's calls do.
+type closedReader struct {
+	io.ReadCloser
+	g *Group
+}
+
+func (r closedReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = r.g.closedErr(err)
+	}
+	return n, err
 }
 
 // run drives the group until ctx ends: ticks, syncs with members, writes
@@ -727,8 +748,10 @@ func (g *Group) shutdown() error {
 // already (Config.Wrote); if the group can't be had for this save either,
 // what changed since the last tick's save is lost: entries peers sent (a
 // later sync brings them back), and roster changes not yet saved, such as
-// an invite issued since or a restore's end; and a call whose save was
-// already under way may still write the state file once more.
+// an invite issued since or a restore's end; a call whose save was
+// already under way may still write the state file once more; and a
+// Share that sealed its blob before the marks but had its announcement
+// refused after leaves the blob in the store.
 func (g *Group) strand() error {
 	defer func() { // if the group couldn't be had, after all: stray first, so a post refused for closed reports ErrClosed
 		g.ref.stray.Store(true)
