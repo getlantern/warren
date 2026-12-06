@@ -276,12 +276,22 @@ func TestShareAndFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if _, ok := r.(io.Seeker); !ok { // range serving (a video) needs it
-		t.Fatal("Open's reader doesn't seek")
-	}
+
 	got, err := io.ReadAll(r)
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("read back %d bytes, %v", len(got), err)
+	}
+	// Range serving (a video, say): seek into it and read from there.
+	if r.Size() != int64(len(data)) {
+		t.Fatalf("size %d, want %d", r.Size(), len(data))
+	}
+	const off = 200 << 10
+	if _, err := r.Seek(off, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	tail, err := io.ReadAll(r)
+	if err != nil || !bytes.Equal(tail, data[off:]) {
+		t.Fatalf("read %d bytes from %d, %v", len(tail), off, err)
 	}
 	msgs, err := gb.Messages(ctx)
 	if err != nil {

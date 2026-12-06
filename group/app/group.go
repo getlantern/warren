@@ -303,9 +303,10 @@ var ErrUnsaved = node.ErrUnsaved
 func (g *Group) Restoring() bool { return g.n.Restoring() }
 
 // EndRestore lets the device sign again once the app judges it has caught
-// up with the group (node.Node.EndRestore). ErrClosed means Close took
-// the group as it ran: the end is then saved only if Close's last save
-// recorded it, and a restart may restore again.
+// up with the group (node.Node.EndRestore). ErrClosed means the App was
+// closing: the restore may not have ended at all, or ended and been
+// saved only if Close's last save recorded it. Either way a restart may
+// restore again.
 func (g *Group) EndRestore(ctx context.Context) error {
 	if g.closing.Load() {
 		return ErrClosed
@@ -481,7 +482,9 @@ func (g *Group) Fetch(ctx context.Context, author, file string) error {
 }
 
 // Open reads a shared file, fetching it as it's read; Close it when done.
-func (g *Group) Open(ctx context.Context, author, file string) (io.ReadCloser, error) {
+// The file seeks (for range serving, a video say); FileReader.Size is its
+// size. A read that fails because the App closed says ErrClosed.
+func (g *Group) Open(ctx context.Context, author, file string) (*FileReader, error) {
 	a, err := g.announcement(ctx, author, file)
 	if err != nil {
 		return nil, err
@@ -490,7 +493,23 @@ func (g *Group) Open(ctx context.Context, author, file string) (io.ReadCloser, e
 	if err != nil {
 		return nil, g.closedErr(err)
 	}
-	return r, nil // the node's reader, which also seeks (io.Seeker) and has Size
+	return &FileReader{BlobReader: r, g: g}, nil
+}
+
+// FileReader is a shared file Open returned: the node's reader (Read,
+// Seek, Size, Close), its reads saying ErrClosed when they fail because
+// the App closed (the node's life ends with Close, which cancels them).
+type FileReader struct {
+	*node.BlobReader
+	g *Group
+}
+
+func (r *FileReader) Read(p []byte) (int, error) {
+	n, err := r.BlobReader.Read(p)
+	if err != nil && err != io.EOF && r.g.closing.Load() {
+		err = ErrClosed
+	}
+	return n, err
 }
 
 // run drives the group until ctx ends: ticks, syncs with members, writes
