@@ -6,6 +6,7 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -930,6 +931,12 @@ func TestClosedGroupWritesNothing(t *testing.T) {
 	if err := g.wrote(g.r, g.logs, nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the save hook after Close: %v", err)
 	}
+	if g.ref.stray.Load() {
+		t.Fatal("a group that left was marked stray: its content store would refuse a Share's cleanup")
+	}
+	if err := g.closedErr(fmt.Errorf("posting: %w", node.ErrLeft)); !errors.Is(err, ErrClosed) {
+		t.Fatalf("a call that reached the node after it left: %v", err)
+	}
 	after, err := os.ReadFile(filepath.Join(g.dir, stateFile))
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("the state file changed after Close (%v)", err)
@@ -959,7 +966,13 @@ func TestClosedAfterFailedLeave(t *testing.T) {
 			return nil
 		})
 	}()
-	defer func() { <-done }() // its refresh ends before the directory goes
+	released := false
+	defer func() {
+		if !released {
+			close(release) // a check failed first: let the goroutine go
+		}
+		<-done // its refresh ends before the directory goes
+	}()
 	<-held
 	before, err := os.ReadFile(filepath.Join(g.dir, stateFile))
 	if err != nil {
@@ -969,6 +982,7 @@ func TestClosedAfterFailedLeave(t *testing.T) {
 		t.Fatal("Close hid a group that couldn't leave")
 	}
 	close(release)
+	released = true
 	if _, err := g.Post(ctx, []byte("late")); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Post after Close: %v", err)
 	}
@@ -979,7 +993,14 @@ func TestClosedAfterFailedLeave(t *testing.T) {
 	if err := store.Delete(keys.PublicKey{1}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the invite store after Close: %v", err)
 	}
-	if err := (&guardedStore{Store: content.NewMemStore(), closed: &g.ref.closed}).Delete(content.ID{1}); !errors.Is(err, ErrClosed) {
+	if !g.ref.stray.Load() {
+		t.Fatal("a group that couldn't leave wasn't marked stray")
+	}
+	gs, ok := a.nodeConfig(g.dir, content.NewMemStore(), g.ref).Store.(*guardedStore)
+	if !ok {
+		t.Fatal("the node's content store isn't guarded")
+	}
+	if err := gs.Delete(content.ID{1}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the content store after Close: %v", err)
 	}
 	after, err := os.ReadFile(filepath.Join(g.dir, stateFile))

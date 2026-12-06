@@ -453,17 +453,17 @@ func (a *App) dirFor(me *keys.Identity) string {
 // its content in store and its invites saved beside it.
 func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Config {
 	return node.Config{CallTimeout: a.cfg.CallTimeout, SessionTimeout: a.cfg.SessionTimeout,
-		Store: &guardedStore{Store: store, closed: &ref.closed}, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), closed: &ref.closed},
+		Store: &guardedStore{Store: store, closed: &ref.stray}, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), closed: &ref.closed},
 		Wrote: ref.wrote}
 }
 
 // guardedStore is a group's content store that refuses to change once
-// the group is closed (groupRef.closed): a node left on the host after a
+// the group is stranded (groupRef.stray): a node left on the host after a
 // failed Leave mustn't write or evict pieces in a directory a newer App
 // may own.
 type guardedStore struct {
 	content.Store
-	closed *atomic.Bool
+	closed *atomic.Bool // groupRef.stray
 }
 
 func (s *guardedStore) Create() (content.BlobWriter, error) {
@@ -521,10 +521,13 @@ type groupRef struct {
 	dir       string
 	restoring bool
 	// closed is set once the group's shutdown has saved it for the last
-	// time: from then on nothing writes to dir through it (the state file,
-	// invite receipts, content), whatever its node does until the host
-	// closes.
+	// time: from then on nothing writes its state file or invite receipts.
 	closed atomic.Bool
+	// stray is set when the group couldn't leave (Group.strand): its node
+	// runs on until the host closes, so its content store refuses changes
+	// too. A group that left changes nothing (its node refuses), and may
+	// still clean up a blob a Share sealed but couldn't announce.
+	stray atomic.Bool
 }
 
 func (r *groupRef) wrote(ro *roster.Roster, logs *memberlog.Set, held []node.Held) error {

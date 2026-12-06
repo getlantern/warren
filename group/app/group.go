@@ -222,7 +222,10 @@ func (g *Group) Me() string {
 	return hex.EncodeToString(pub[:])
 }
 
-// Node is the group's node, for what this package doesn't wrap.
+// Node is the group's node, for what this package doesn't wrap. Holding
+// its Do across Close keeps the group from leaving: Close then saves it
+// as best it can and reports the failure, and calls racing that Close
+// may misreport whether they posted.
 func (g *Group) Node() *node.Node { return g.n }
 
 // Invite issues an invite admitting up to uses joiners for ttl and returns
@@ -237,7 +240,10 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 	}
 	is, err := g.n.Invite(ctx, uint32(uses), ttl, nil)
 	if is == nil {
-		return "", err
+		return "", g.closedErr(err)
+	}
+	if g.ref.stray.Load() {
+		return "", ErrClosed // issued after a stranded group's last save: no restart would know it
 	}
 	// A listener that failed is retried at the next tick: the invite is
 	// recorded and held, so the link stands.
@@ -256,21 +262,35 @@ func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) 
 		return false, ErrClosed
 	}
 	queued, err = g.n.Post(ctx, text)
-	if err == nil && g.lateForClose() {
+	if err == nil && g.lateForClose(queued) {
 		return false, ErrClosed
 	}
+	err = g.closedErr(err)
 	if err == nil {
 		_ = g.signed() // the post itself is saved (Config.Wrote); the rest retries at the next tick
 	}
 	return queued, err
 }
 
-// lateForClose reports whether an entry a call just signed came after
-// the group's last save: Config.Wrote refused it (closed), so the node
-// holds it unsaved and serves it to no one, and a restart won't have it.
-// The call reports ErrClosed: as far as anyone will see, it didn't post.
-func (g *Group) lateForClose() bool {
-	return g.ref.closed.Load() && g.n.Unsaved() != nil
+// lateForClose reports whether a post a call just signed or queued came
+// after a stranded group's last save (strand): queued, it's in no state
+// file; signed, Config.Wrote refused it, so the node holds it unsaved and
+// serves it to no one. Either way a restart won't have it, so the call
+// reports ErrClosed. Only for a group that couldn't leave, where calls
+// racing Close are best-effort (Node). A group that left refuses them
+// itself (closedErr).
+func (g *Group) lateForClose(queued bool) bool {
+	return g.ref.stray.Load() && (queued || g.n.Unsaved() != nil)
+}
+
+// closedErr is err as a caller of a closing group should see it: the
+// node's ErrLeft, for a call that began before Close and reached the node
+// after it left, is ErrClosed.
+func (g *Group) closedErr(err error) error {
+	if err != nil && g.closing.Load() && errors.Is(err, node.ErrLeft) {
+		return ErrClosed
+	}
+	return err
 }
 
 // ErrUnsaved means nothing was signed because what this device signed
@@ -289,7 +309,7 @@ func (g *Group) EndRestore(ctx context.Context) error {
 		return ErrClosed
 	}
 	if err := g.n.EndRestore(ctx); err != nil {
-		return err
+		return g.closedErr(err)
 	}
 	if err := g.signed(); err != nil {
 		// Ended, but not saved as ended: retried at every tick, and by
@@ -317,9 +337,10 @@ func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string,
 		return "", false, ErrClosed
 	}
 	cid, queued, err := g.n.PublishBlob(ctx, r, meta)
-	if err == nil && g.lateForClose() {
+	if err == nil && g.lateForClose(queued) {
 		err = ErrClosed
 	}
+	err = g.closedErr(err)
 	if err != nil {
 		return "", false, err
 	}
@@ -674,28 +695,15 @@ func markOf(r *roster.Roster, logs *memberlog.Set, held []node.Held, restoring b
 // nothing changes between the save and the end.
 func (g *Group) shutdown() error {
 	g.closing.Store(true)
-	defer g.ref.closed.Store(true) // after the last save: nothing writes to the directory from then on
+	defer g.ref.closed.Store(true) // after the last save: nothing writes state or invites from then on
 	// Leave waits for a session under way, and none begins meanwhile, so
-	// it ends within a session's bound and its admission.
+	// it ends within a session's bound and its admission. Once left, the
+	// node refuses everything (node.ErrLeft), so a call that started
+	// before signs nothing after the snapshot below.
 	ctx, cancel := context.WithTimeout(context.Background(), g.app.leaveBound())
 	defer cancel()
 	if err := g.n.Leave(ctx); err != nil && !errors.Is(err, node.ErrLeft) {
-		// Still on the host: saved through it, with a context of its own
-		// (this one ran out), the held posts with it. closed (deferred)
-		// keeps it from writing after this.
-		// Every entry this device's log gained is saved already
-		// (Config.Wrote). A save that can't get the group either (whatever
-		// held it past the bound may hold it still) loses what changed
-		// since the last tick's save: entries peers sent (a later sync
-		// brings them back), and roster changes not yet saved, such as an
-		// invite issued since or a restore's end.
-		saveFor := 10 * time.Second
-		if g.app.leaveFor > 0 {
-			saveFor = g.app.leaveFor // tests
-		}
-		sctx, scancel := context.WithTimeout(context.Background(), saveFor)
-		defer scancel()
-		return errors.Join(err, g.save(sctx))
+		return errors.Join(err, g.strand())
 	}
 	held := g.n.TakeHeld()
 	g.saveMu.Lock()
@@ -705,4 +713,28 @@ func (g *Group) shutdown() error {
 		return err
 	}
 	return s.write(g.dir)
+}
+
+// strand saves a group that couldn't leave (something holds it past the
+// bound: only app code holding Node().Do can) and marks it closed and
+// stray in the same hold, so nothing it does until the host closes is
+// written to its directory, and a call that signs or queues after
+// reports ErrClosed. Every entry this device's log gained is saved
+// already (Config.Wrote); if the group can't be had for this save either,
+// what changed since the last tick's save is lost: entries peers sent (a
+// later sync brings them back), and roster changes not yet saved, such as
+// an invite issued since or a restore's end.
+func (g *Group) strand() error {
+	defer g.ref.stray.Store(true) // if the group couldn't be had, after all
+	defer g.ref.closed.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), min(10*time.Second, g.app.leaveBound()))
+	defer cancel()
+	g.saveMu.Lock()
+	defer g.saveMu.Unlock()
+	return g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
+		err := g.wrote(r, logs, held)
+		g.ref.closed.Store(true) // with the last write, under the group: no call runs between
+		g.ref.stray.Store(true)
+		return err
+	})
 }
