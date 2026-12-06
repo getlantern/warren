@@ -311,7 +311,9 @@ func (g *Group) EndRestore(ctx context.Context) error {
 	if err := g.n.EndRestore(ctx); err != nil {
 		return g.closedErr(err)
 	}
-	if err := g.signed(); err != nil {
+	if err := g.signed(); err != nil && !errors.Is(err, node.ErrLeft) {
+		// (ErrLeft: Close took the group after it ended, and its last
+		// save, taken after Leave, records it ended.)
 		// Ended, but not saved as ended: retried at every tick, and by
 		// calling EndRestore again. A restart before then restores again.
 		return fmt.Errorf("app: the restore's end wasn't saved: %w", err)
@@ -376,7 +378,7 @@ func (g *Group) Members(ctx context.Context) ([]Member, error) {
 		}
 		return nil
 	})
-	return out, err
+	return out, g.closedErr(err)
 }
 
 func roleName(r roster.Role) string {
@@ -410,7 +412,7 @@ func (g *Group) Messages(ctx context.Context) ([]Message, error) {
 		}
 		return nil
 	})
-	return out, err
+	return out, g.closedErr(err)
 }
 
 // message opens e, if a key for it is held.
@@ -449,7 +451,8 @@ func (g *Group) announcement(ctx context.Context, author, file string) (*content
 	if err := decodeHex(id[:], file); err != nil {
 		return nil, fmt.Errorf("app: file: %w", err)
 	}
-	return g.n.Announcement(ctx, au, id)
+	a, err := g.n.Announcement(ctx, au, id)
+	return a, g.closedErr(err)
 }
 
 func decodeHex(dst []byte, s string) error {
@@ -467,7 +470,7 @@ func (g *Group) Fetch(ctx context.Context, author, file string) error {
 	if err != nil {
 		return err
 	}
-	return g.n.Fetch(ctx, a)
+	return g.closedErr(g.n.Fetch(ctx, a))
 }
 
 // Open reads a shared file, fetching it as it's read; Close it when done.
@@ -476,7 +479,8 @@ func (g *Group) Open(ctx context.Context, author, file string) (io.ReadCloser, e
 	if err != nil {
 		return nil, err
 	}
-	return g.n.Open(ctx, a)
+	r, err := g.n.Open(ctx, a)
+	return r, g.closedErr(err)
 }
 
 // run drives the group until ctx ends: ticks, syncs with members, writes
@@ -723,18 +727,21 @@ func (g *Group) shutdown() error {
 // already (Config.Wrote); if the group can't be had for this save either,
 // what changed since the last tick's save is lost: entries peers sent (a
 // later sync brings them back), and roster changes not yet saved, such as
-// an invite issued since or a restore's end.
+// an invite issued since or a restore's end; and a call whose save was
+// already under way may still write the state file once more.
 func (g *Group) strand() error {
-	defer g.ref.stray.Store(true) // if the group couldn't be had, after all
-	defer g.ref.closed.Store(true)
+	defer func() { // if the group couldn't be had, after all: stray first, so a post refused for closed reports ErrClosed
+		g.ref.stray.Store(true)
+		g.ref.closed.Store(true)
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), min(10*time.Second, g.app.leaveBound()))
 	defer cancel()
-	g.saveMu.Lock()
-	defer g.saveMu.Unlock()
+	// No saveMu: every write is under the group already, and a save that
+	// holds saveMu may be waiting for the same group (unbounded).
 	return g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
 		err := g.wrote(r, logs, held)
-		g.ref.closed.Store(true) // with the last write, under the group: no call runs between
-		g.ref.stray.Store(true)
+		g.ref.stray.Store(true) // with the last write, under the group: no call runs between
+		g.ref.closed.Store(true)
 		return err
 	})
 }

@@ -453,17 +453,19 @@ func (a *App) dirFor(me *keys.Identity) string {
 // its content in store and its invites saved beside it.
 func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Config {
 	return node.Config{CallTimeout: a.cfg.CallTimeout, SessionTimeout: a.cfg.SessionTimeout,
-		Store: &guardedStore{Store: store, closed: &ref.stray}, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), closed: &ref.closed},
+		Store: &guardedStore{Store: store, closed: &ref.closed, stray: &ref.stray}, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), closed: &ref.closed},
 		Wrote: ref.wrote}
 }
 
-// guardedStore is a group's content store that refuses to change once
-// the group is stranded (groupRef.stray): a node left on the host after a
-// failed Leave mustn't write or evict pieces in a directory a newer App
-// may own.
+// guardedStore is a group's content store that stops writing once the
+// group is closed (groupRef.closed): a Share sealing as Close runs, a
+// peer's piece landing as the node leaves, or a node stranded on the host
+// mustn't write in a directory a newer App may own. Deletes stay allowed
+// for a group that left (a Share cleaning up what it couldn't announce),
+// and stop for a stranded one (eviction).
 type guardedStore struct {
 	content.Store
-	closed *atomic.Bool // groupRef.stray
+	closed, stray *atomic.Bool
 }
 
 func (s *guardedStore) Create() (content.BlobWriter, error) {
@@ -485,7 +487,7 @@ func (s *guardedStore) Put(b content.Blob, i uint32, piece []byte, proof []conte
 }
 
 func (s *guardedStore) Delete(id content.ID) error {
-	if s.closed.Load() {
+	if s.stray.Load() {
 		return ErrClosed
 	}
 	return s.Store.Delete(id)
@@ -524,9 +526,9 @@ type groupRef struct {
 	// time: from then on nothing writes its state file or invite receipts.
 	closed atomic.Bool
 	// stray is set when the group couldn't leave (Group.strand): its node
-	// runs on until the host closes, so its content store refuses changes
-	// too. A group that left changes nothing (its node refuses), and may
-	// still clean up a blob a Share sealed but couldn't announce.
+	// runs on until the host closes. Its content store then refuses
+	// deletes too (eviction); a group that left may still delete a blob a
+	// Share sealed but couldn't announce.
 	stray atomic.Bool
 }
 

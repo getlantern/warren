@@ -934,6 +934,13 @@ func TestClosedGroupWritesNothing(t *testing.T) {
 	if g.ref.stray.Load() {
 		t.Fatal("a group that left was marked stray: its content store would refuse a Share's cleanup")
 	}
+	gs := a.nodeConfig(g.dir, content.NewMemStore(), g.ref).Store.(*guardedStore)
+	if _, err := gs.Create(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("a closed group's store took a new blob: %v", err)
+	}
+	if err := gs.Delete(content.ID{1}); err != nil {
+		t.Fatalf("a closed group's store refused a cleanup: %v", err)
+	}
 	if err := g.closedErr(fmt.Errorf("posting: %w", node.ErrLeft)); !errors.Is(err, ErrClosed) {
 		t.Fatalf("a call that reached the node after it left: %v", err)
 	}
