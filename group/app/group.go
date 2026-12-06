@@ -303,7 +303,9 @@ var ErrUnsaved = node.ErrUnsaved
 func (g *Group) Restoring() bool { return g.n.Restoring() }
 
 // EndRestore lets the device sign again once the app judges it has caught
-// up with the group (node.Node.EndRestore).
+// up with the group (node.Node.EndRestore). ErrClosed means Close took
+// the group as it ran: the end is then saved only if Close's last save
+// recorded it, and a restart may restore again.
 func (g *Group) EndRestore(ctx context.Context) error {
 	if g.closing.Load() {
 		return ErrClosed
@@ -313,8 +315,10 @@ func (g *Group) EndRestore(ctx context.Context) error {
 	}
 	if err := g.signed(); err != nil {
 		if errors.Is(err, node.ErrLeft) || errors.Is(err, ErrClosed) {
-			// Close took the group after it ended: whether its last save
-			// recorded the end is Close's to report, not this call's.
+			// Close took the group before this call could save the end:
+			// Close's last save may or may not record it (it does when the
+			// group left; a stranded group may have been saved first), and
+			// Close reports its own failures.
 			return ErrClosed
 		}
 		// Ended, but not saved as ended: retried at every tick, and by
@@ -486,22 +490,7 @@ func (g *Group) Open(ctx context.Context, author, file string) (io.ReadCloser, e
 	if err != nil {
 		return nil, g.closedErr(err)
 	}
-	return closedReader{ReadCloser: r, g: g}, nil
-}
-
-// closedReader is a file Open returned: its read failing because the group
-// left as Close ran says ErrClosed, as the group's calls do.
-type closedReader struct {
-	io.ReadCloser
-	g *Group
-}
-
-func (r closedReader) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
-	if err != nil && err != io.EOF {
-		err = r.g.closedErr(err)
-	}
-	return n, err
+	return r, nil // the node's reader, which also seeks (io.Seeker) and has Size
 }
 
 // run drives the group until ctx ends: ticks, syncs with members, writes

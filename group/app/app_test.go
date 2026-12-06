@@ -276,6 +276,9 @@ func TestShareAndFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
+	if _, ok := r.(io.Seeker); !ok { // range serving (a video) needs it
+		t.Fatal("Open's reader doesn't seek")
+	}
 	got, err := io.ReadAll(r)
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("read back %d bytes, %v", len(got), err)
