@@ -20,6 +20,7 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/driver"
 	"github.com/getlantern/warren/endpoint"
+	"github.com/getlantern/warren/group/content"
 	"github.com/getlantern/warren/group/join"
 	"github.com/getlantern/warren/group/keys"
 	"github.com/getlantern/warren/group/memberlog"
@@ -860,6 +861,7 @@ func TestCloseWithBlockedCallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	a, rec := open(t, t.TempDir(), seed)
+	a.leaveFor = 2 * time.Second // a regression shows in seconds, not a session's bound
 	g, err := a.Create(ctx, "family")
 	if err != nil {
 		t.Fatal(err)
@@ -948,14 +950,16 @@ func TestClosedAfterFailedLeave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	held, release := make(chan struct{}), make(chan struct{})
+	held, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(done)
 		_ = g.n.Do(ctx, func(*roster.Roster, *memberlog.Set) error { // holds the group past the bound
 			close(held)
 			<-release
 			return nil
 		})
 	}()
+	defer func() { <-done }() // its refresh ends before the directory goes
 	<-held
 	before, err := os.ReadFile(filepath.Join(g.dir, stateFile))
 	if err != nil {
@@ -974,6 +978,9 @@ func TestClosedAfterFailedLeave(t *testing.T) {
 	store := &inviteStore{dir: filepath.Join(g.dir, invitesDir), closed: &g.ref.closed}
 	if err := store.Delete(keys.PublicKey{1}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the invite store after Close: %v", err)
+	}
+	if err := (&guardedStore{Store: content.NewMemStore(), closed: &g.ref.closed}).Delete(content.ID{1}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("the content store after Close: %v", err)
 	}
 	after, err := os.ReadFile(filepath.Join(g.dir, stateFile))
 	if err != nil || !bytes.Equal(before, after) {

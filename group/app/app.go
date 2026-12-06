@@ -73,7 +73,8 @@ type App struct {
 	wg   sync.WaitGroup // run loops
 	// starts counts Creates and Joins under way (starting).
 	starts sync.WaitGroup
-	// leaveFor, for tests, replaces leaveBound's bound when set.
+	// leaveFor, for tests, replaces leaveBound's bound, and the fallback
+	// save's after a failed Leave, when set.
 	leaveFor time.Duration
 
 	// joinMu is held for the whole of a Join (a caller whose context
@@ -452,7 +453,62 @@ func (a *App) dirFor(me *keys.Identity) string {
 // its content in store and its invites saved beside it.
 func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Config {
 	return node.Config{CallTimeout: a.cfg.CallTimeout, SessionTimeout: a.cfg.SessionTimeout,
-		Store: store, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), closed: &ref.closed}, Wrote: ref.wrote}
+		Store: &guardedStore{Store: store, closed: &ref.closed}, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), closed: &ref.closed},
+		Wrote: ref.wrote}
+}
+
+// guardedStore is a group's content store that refuses to change once
+// the group is closed (groupRef.closed): a node left on the host after a
+// failed Leave mustn't write or evict pieces in a directory a newer App
+// may own.
+type guardedStore struct {
+	content.Store
+	closed *atomic.Bool
+}
+
+func (s *guardedStore) Create() (content.BlobWriter, error) {
+	if s.closed.Load() {
+		return nil, ErrClosed
+	}
+	w, err := s.Store.Create()
+	if err != nil {
+		return nil, err
+	}
+	return &guardedWriter{BlobWriter: w, closed: s.closed}, nil
+}
+
+func (s *guardedStore) Put(b content.Blob, i uint32, piece []byte, proof []content.Hash) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	return s.Store.Put(b, i, piece, proof)
+}
+
+func (s *guardedStore) Delete(id content.ID) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	return s.Store.Delete(id)
+}
+
+type guardedWriter struct {
+	content.BlobWriter
+	closed *atomic.Bool
+}
+
+func (w *guardedWriter) Put(i uint32, piece []byte) error {
+	if w.closed.Load() {
+		return ErrClosed
+	}
+	return w.BlobWriter.Put(i, piece)
+}
+
+func (w *guardedWriter) Commit(b content.Blob) error {
+	if w.closed.Load() {
+		_ = w.Abort()
+		return ErrClosed
+	}
+	return w.BlobWriter.Commit(b)
 }
 
 // groupRef is the Group a node's Config.Wrote saves, set once the Group
@@ -466,7 +522,8 @@ type groupRef struct {
 	restoring bool
 	// closed is set once the group's shutdown has saved it for the last
 	// time: from then on nothing writes to dir through it (the state file,
-	// invite receipts), whatever its node does until the host closes.
+	// invite receipts, content), whatever its node does until the host
+	// closes.
 	closed atomic.Bool
 }
 
