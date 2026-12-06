@@ -485,6 +485,9 @@ func (g *Group) Fetch(ctx context.Context, author, file string) error {
 // The file seeks (for range serving, a video say); FileReader.Size is its
 // size. A read that fails because the App closed says ErrClosed.
 func (g *Group) Open(ctx context.Context, author, file string) (*FileReader, error) {
+	if g.closing.Load() {
+		return nil, ErrClosed
+	}
 	a, err := g.announcement(ctx, author, file)
 	if err != nil {
 		return nil, err
@@ -506,8 +509,8 @@ type FileReader struct {
 
 func (r *FileReader) Read(p []byte) (int, error) {
 	n, err := r.BlobReader.Read(p)
-	if err != nil && err != io.EOF && r.g.closing.Load() {
-		err = ErrClosed
+	if errors.Is(err, context.Canceled) && r.g.closing.Load() {
+		err = ErrClosed // Close ended the node's life; other failures keep their cause
 	}
 	return n, err
 }
