@@ -899,3 +899,37 @@ func TestCloseWithBlockedCallback(t *testing.T) {
 		t.Fatal("Close returned before the blocked callback did")
 	}
 }
+
+// TestClosedGroupWritesNothing: after Close, a Group kept by the app signs
+// nothing, and its save hook refuses to write (as a node that outlived
+// Close would call it), so it can't overwrite state a newer App uses.
+func TestClosedGroupWritesNothing(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(g.dir, stateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Post(ctx, []byte("late")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Post after Close: %v", err)
+	}
+	if _, err := g.Invite(ctx, 1, time.Hour); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Invite after Close: %v", err)
+	}
+	if err := g.wrote(g.r, g.logs, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("the save hook after Close: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(g.dir, stateFile))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("the state file changed after Close (%v)", err)
+	}
+}

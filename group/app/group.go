@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/warren/group/content"
@@ -47,6 +48,9 @@ type Group struct {
 	saved    saveMark                       // the state the last successful save wrote
 	unsaved  bool                           // the node's Unsaved when last checked
 	saveMu   sync.Mutex                     // one save at a time
+	// closed is set once shutdown has saved the group for the last time:
+	// nothing signs or writes through it after, whatever the node does.
+	closed atomic.Bool
 }
 
 // Member is one member of a group, as Members lists it.
@@ -223,6 +227,9 @@ func (g *Group) Node() *node.Node { return g.n }
 // its link, to hand out of band (a message, a QR code). Only an owner or
 // admin can.
 func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string, error) {
+	if g.closed.Load() {
+		return "", ErrClosed
+	}
 	if uses <= 0 || uint64(uses) > math.MaxUint32 {
 		return "", fmt.Errorf("app: an invite takes 1 to %d uses, not %d", uint32(math.MaxUint32), uses)
 	}
@@ -243,6 +250,9 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 // that save fails, EventSaveFailed reports it, and nothing more is signed
 // (ErrUnsaved) until a save, retried at every tick, succeeds.
 func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) {
+	if g.closed.Load() {
+		return false, ErrClosed
+	}
 	queued, err = g.n.Post(ctx, text)
 	if err == nil {
 		_ = g.signed() // the post itself is saved (Config.Wrote); the rest retries at the next tick
@@ -262,6 +272,9 @@ func (g *Group) Restoring() bool { return g.n.Restoring() }
 // EndRestore lets the device sign again once the app judges it has caught
 // up with the group (node.Node.EndRestore).
 func (g *Group) EndRestore(ctx context.Context) error {
+	if g.closed.Load() {
+		return ErrClosed
+	}
 	if err := g.n.EndRestore(ctx); err != nil {
 		return err
 	}
@@ -287,6 +300,9 @@ func (g *Group) signed() error {
 // with meta (a file name and type, say: members see it), returning the
 // file's ID.
 func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string, queued bool, err error) {
+	if g.closed.Load() {
+		return "", false, ErrClosed
+	}
 	cid, queued, err := g.n.PublishBlob(ctx, r, meta)
 	if err != nil {
 		return "", false, err
@@ -594,6 +610,11 @@ func (g *Group) writeState(ctx context.Context) error {
 // Config.Wrote too, called when this device's log gains an entry, so the
 // save after a post finds nothing left to write.
 func (g *Group) wrote(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
+	if g.closed.Load() {
+		// Saved for the last time: a newer App may own the directory now.
+		// Refused, the node signs nothing more (node.ErrUnsaved).
+		return ErrClosed
+	}
 	restoring := g.n.Restoring() // under the group, as EndRestore clears it
 	s, err := takeSnapshot(r, logs, held, restoring)
 	if err == nil {
@@ -636,11 +657,15 @@ func markOf(r *roster.Roster, logs *memberlog.Set, held []node.Held, restoring b
 // still held: after Leave its roster and logs are this App's alone, so
 // nothing changes between the save and the end.
 func (g *Group) shutdown() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer g.closed.Store(true)
+	// Leave waits for a session under way, and none begins meanwhile, so
+	// it ends within a session's bound and its admission.
+	ctx, cancel := context.WithTimeout(context.Background(), g.app.leaveBound())
 	defer cancel()
 	if err := g.n.Leave(ctx); err != nil && !errors.Is(err, node.ErrLeft) {
 		// Still on the host: saved through it, with a context of its own
-		// (this one ran out), the held posts with it.
+		// (this one ran out), the held posts with it. closed (deferred)
+		// keeps it from writing after this.
 		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer scancel()
 		return errors.Join(err, g.save(sctx))

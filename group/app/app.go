@@ -364,6 +364,20 @@ func (a *App) closeAll() error {
 	return errors.Join(errs...)
 }
 
+// leaveBound is how long a group's Leave may wait at Close: a session
+// under way ends within SessionTimeout plus its admission (CallTimeout),
+// each at node's default when unset.
+func (a *App) leaveBound() time.Duration {
+	sess, call := a.cfg.SessionTimeout, a.cfg.CallTimeout
+	if sess == 0 {
+		sess = time.Minute // node.Config's default
+	}
+	if call == 0 {
+		call = 15 * time.Second // node.Config's default
+	}
+	return sess + call + 5*time.Second
+}
+
 // starting counts in a Create or Join, unless the App is closing, with
 // ctx ended too when it closes; done counts it out. Close waits for every
 // one under way, so none ends (and cleans up its directory) after Close
