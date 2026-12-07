@@ -36,6 +36,7 @@ import (
 	"github.com/getlantern/warren/utpshape"
 )
 
+// Obfs selects how datagrams are obfuscated on the wire.
 type Obfs int
 
 const (
@@ -67,13 +68,22 @@ type DontFragmenter interface{ DontFragment() bool }
 // UTP shapes datagrams as encrypted BitTorrent over uTP.
 type UTP struct{}
 
+// Wrap returns pc shaped as uTP under key.
 func (UTP) Wrap(pc net.PacketConn, key []byte) net.PacketConn { return utpshape.New(pc, key) }
-func (UTP) Overhead() int                                     { return utpshape.HeaderLen }
 
+// Overhead is the uTP header's length.
+func (UTP) Overhead() int { return utpshape.HeaderLen }
+
+// Options configures one end of a hysteria2 connection. Both ends must
+// agree on Obfs (or Shaper), ObfsKey and Password: FromSecret derives all
+// three from a session secret.
 type Options struct {
+	// Obfs is the obfuscation used when Shaper is nil; the zero value is
+	// ObfsUTP.
 	Obfs Obfs
 	// Shaper, when set, replaces Obfs with a custom datagram transform.
-	Shaper  Shaper
+	Shaper Shaper
+	// ObfsKey keys the obfuscation.
 	ObfsKey []byte
 	// Password authenticates the client; derive it from the session secret.
 	Password string
@@ -95,7 +105,8 @@ type Options struct {
 	// SendBPS and ReceiveBPS select Brutal congestion control with these
 	// rates; zero leaves BBR, the safer choice between phones.
 	SendBPS, ReceiveBPS uint64
-	Logger              logger.ContextLogger
+	// Logger receives hysteria2's log lines; nil discards them.
+	Logger logger.ContextLogger
 }
 
 // quic builds the QUIC options. df reports whether the raw socket drops
@@ -182,11 +193,13 @@ func (o *Options) shape(pc net.PacketConn) (net.PacketConn, string) {
 // client named.
 type Handler func(conn net.Conn, destination string)
 
+// Server is a hysteria2 server on one socket.
 type Server struct {
 	svc *hysteria2.Service[int]
 	pc  net.PacketConn
 }
 
+// Close stops the server and closes its socket.
 func (s *Server) Close() error {
 	err := s.svc.Close()
 	s.pc.Close()
@@ -235,6 +248,7 @@ func Serve(ctx context.Context, pc net.PacketConn, identity crypto.Signer, opts 
 	return &Server{svc: svc, pc: pc}, nil
 }
 
+// Client is a hysteria2 client on one socket, reaching one server.
 type Client struct {
 	c  *hysteria2.Client
 	pc net.PacketConn
@@ -291,6 +305,7 @@ func (c *Client) DialConn(ctx context.Context, destination string) (net.Conn, er
 	return c.c.DialConn(ctx, M.ParseSocksaddr(destination))
 }
 
+// Close ends the client's connection and closes its socket.
 func (c *Client) Close() error {
 	err := c.c.CloseWithError(nil)
 	c.pc.Close()

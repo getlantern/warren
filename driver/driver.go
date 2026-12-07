@@ -38,6 +38,8 @@ const (
 	writeTimeout = 200 * time.Millisecond
 )
 
+// ErrClosed is returned by operations on a closed node, and by those
+// waiting when it closes.
 var ErrClosed = errors.New("driver: closed")
 
 // listenUDP binds sockets; tests replace it to simulate bind failures.
@@ -68,6 +70,9 @@ type waitKey struct {
 	op  dht.OpID
 }
 
+// Node is a DHT node, or an IPv4 and IPv6 pair, running on UDP sockets.
+// Its methods are safe for concurrent use and block until the operation
+// finishes or ctx ends.
 type Node struct {
 	fams   []*family // the primary (IPv4 when present) first
 	inbox  chan packet
@@ -104,6 +109,8 @@ func (n *Node) SetTap(f Tap) {
 	n.tap.Store(&f)
 }
 
+// ErrUnknownSession is returned by Answer for a session no node delivered,
+// or one already answered or expired.
 var ErrUnknownSession = errors.New("driver: unknown signaling session")
 
 // Listen binds an IPv4 UDP socket (e.g. ":6881" or "127.0.0.1:0") and starts
@@ -201,6 +208,8 @@ func (n *Node) Addrs() []netip.AddrPort {
 // down.
 func (n *Node) Events() <-chan dht.Event { return n.events }
 
+// Close stops the node and closes its sockets. Operations waiting on it
+// fail with ErrClosed.
 func (n *Node) Close() error {
 	n.once.Do(func() {
 		close(n.done)

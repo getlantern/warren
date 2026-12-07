@@ -9,6 +9,8 @@ import (
 
 const maxSnapshotNodes = 256
 
+// ErrBadSnapshot is returned by ParseSnapshot for bytes that aren't a
+// snapshot.
 var ErrBadSnapshot = errors.New("dht: malformed snapshot")
 
 // Snapshot encodes our ID and live routing contacts in the shape of

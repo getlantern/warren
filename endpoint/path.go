@@ -210,6 +210,7 @@ func resumeID(secret []byte) [16]byte {
 }
 
 var (
+	// ErrNotCaller is returned by Migrate on an inbound connection.
 	ErrNotCaller  = errors.New("endpoint: only the caller can migrate a connection")
 	errWrongPeer  = errors.New("endpoint: datagram for an address other than the peer")
 	errConnClosed = errors.New("endpoint: connection closed")
@@ -281,6 +282,7 @@ func (c *Conn) LocalAddr() net.Addr {
 // would be dropped on the next. Packets stay at QUIC's safe initial size.
 func (c *Conn) DontFragment() bool { return false }
 
+// SetDeadline sets the read and write deadlines, as net.PacketConn does.
 func (c *Conn) SetDeadline(t time.Time) error {
 	if err := c.SetReadDeadline(t); err != nil {
 		return err
@@ -288,6 +290,7 @@ func (c *Conn) SetDeadline(t time.Time) error {
 	return c.SetWriteDeadline(t)
 }
 
+// SetReadDeadline sets the deadline for ReadFrom and Recv.
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	c.p.mu.Lock()
 	defer c.p.mu.Unlock()
@@ -298,6 +301,7 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 	return c.p.sock.SetReadDeadline(t)
 }
 
+// SetWriteDeadline sets the deadline for WriteTo and Send.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.p.mu.Lock()
 	defer c.p.mu.Unlock()

@@ -42,6 +42,7 @@ import (
 	"github.com/getlantern/warren/krpc"
 )
 
+// SessionID names an offer delivered to a listener, for answering it.
 type SessionID [16]byte
 
 // Incoming is an offer delivered to a listening provider. Reply with Answer.
@@ -60,6 +61,7 @@ type Answered struct {
 	Via      netip.AddrPort // the holder that relayed it
 }
 
+// SignalFailed finishes a Signal call that got no answer, with why.
 type SignalFailed struct {
 	Op  OpID
 	Err error
@@ -80,16 +82,29 @@ func (Answered) isEvent()     {}
 func (SignalFailed) isEvent() {}
 
 var (
-	ErrNoRecord        = errors.New("dht: provider record not found")
-	ErrNoAnswer        = errors.New("dht: no holder delivered an answer")
-	ErrNotListening    = errors.New("dht: not listening")
-	ErrUnknownSession  = errors.New("dht: unknown or expired session")
+	// ErrNoRecord means a Signal found no record for the provider's key:
+	// it isn't listening, or its record hasn't reached the nodes asked.
+	ErrNoRecord = errors.New("dht: provider record not found")
+	// ErrNoAnswer means the record was found and the offer sent, but no
+	// answer came back in time.
+	ErrNoAnswer = errors.New("dht: no holder delivered an answer")
+	// ErrNotListening is returned by Answer on a node that isn't
+	// listening.
+	ErrNotListening = errors.New("dht: not listening")
+	// ErrUnknownSession is returned by Answer for a session that was never
+	// delivered, was answered already, or has expired.
+	ErrUnknownSession = errors.New("dht: unknown or expired session")
+	// ErrPayloadTooLarge is returned for an offer or answer over
+	// MaxSignalPayload.
 	ErrPayloadTooLarge = errors.New("dht: signaling payload too large")
 )
 
 const (
+	// MaxSignalPayload bounds an offer's or an answer's payload, in bytes.
 	MaxSignalPayload = 900
-	RecordEpoch      = time.Hour
+	// RecordEpoch is how often the salt a provider's record is published
+	// under changes.
+	RecordEpoch = time.Hour
 	// OfferWindow bounds how far apart two copies of one offer can be
 	// accepted: an offer is refused more than offerMaxSkew either side of
 	// its signing time, so any copy arrives within this of the first.

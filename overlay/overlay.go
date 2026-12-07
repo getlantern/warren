@@ -23,6 +23,8 @@ import (
 // random, and 15–18 are the tag over every other byte.
 const tagOffset = 15
 
+// Key is a community's key: every member holds it, and node IDs made with
+// it carry the community's tag.
 type Key [32]byte
 
 // NewKey derives a community key from a public label such as "fa".
