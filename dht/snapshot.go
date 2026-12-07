@@ -9,6 +9,9 @@ import (
 
 const maxSnapshotNodes = 256
 
+// ErrBadSnapshot is returned by ParseSnapshot for bencoding that isn't a
+// snapshot: one with no 20-byte "id". Bytes that aren't bencoding at all
+// (empty or cut short, say) get the bencode package's error instead.
 var ErrBadSnapshot = errors.New("dht: malformed snapshot")
 
 // Snapshot encodes our ID and live routing contacts in the shape of
@@ -45,7 +48,7 @@ func (n *Node) Snapshot() []byte {
 }
 
 // ParseSnapshot decodes a Snapshot. The contacts are unverified candidates
-// for Rejoin.
+// for Rejoin. Any error means b isn't a snapshot, ErrBadSnapshot or not.
 func ParseSnapshot(b []byte) (krpc.NodeID, []krpc.NodeInfo, error) {
 	v, err := bencode.Decode(b)
 	if err != nil {

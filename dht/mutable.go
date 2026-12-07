@@ -24,21 +24,23 @@ const (
 	ErrCodeSeqTooLow    = 302
 )
 
+// BEP 44's limits on a stored value and a mutable item's salt, in bytes.
 const (
 	MaxValueSize = 1000
 	MaxSaltSize  = 64
 )
 
+// ErrSaltTooLarge is returned for a salt over MaxSaltSize.
 var ErrSaltTooLarge = errors.New("dht: salt exceeds 64 bytes")
 
 // MutableItem is a BEP 44 signed, sequence-numbered value stored under
 // SHA-1(key ‖ salt).
 type MutableItem struct {
-	Key  [32]byte
-	Salt []byte
-	Seq  int64
-	V    []byte // bencoded value
-	Sig  [64]byte
+	Key  [32]byte // the signer's Ed25519 public key
+	Salt []byte   // tells apart the items under one key; may be empty
+	Seq  int64    // the sequence number: nodes keep the highest
+	V    []byte   // bencoded value
+	Sig  [64]byte // the signature over Salt, Seq and V
 }
 
 // ErrSigner means a signer is nil, its key isn't an Ed25519 key, or it
@@ -142,13 +144,18 @@ func signedPayload(salt []byte, seq int64, v []byte) []byte {
 	return append(b, v...)
 }
 
+// Verify reports whether the item is within BEP 44's size limits and its
+// signature is Key's.
 func (m *MutableItem) Verify() bool {
 	return len(m.V) <= MaxValueSize && len(m.Salt) <= MaxSaltSize &&
 		ed25519.Verify(m.Key[:], signedPayload(m.Salt, m.Seq, m.V), m.Sig[:])
 }
 
+// Target is the DHT target the item is stored under.
 func (m *MutableItem) Target() krpc.NodeID { return MutableTarget(m.Key, m.Salt) }
 
+// MutableTarget is the DHT target of the items under key and salt:
+// SHA-1(key ‖ salt).
 func MutableTarget(key [32]byte, salt []byte) krpc.NodeID {
 	h := sha1.New()
 	h.Write(key[:])

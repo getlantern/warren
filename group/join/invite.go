@@ -41,7 +41,8 @@ type Invite struct {
 	Secret  [32]byte       // the invite secret I
 	Expires int64          // Unix seconds
 	Name    string         // the group's display name
-	Hints   []netip.AddrPort
+	// Hints are DHT nodes the joiner can bootstrap from, at most MaxHints.
+	Hints []netip.AddrPort
 }
 
 // Listener is the key the admin listens under for this invite in period p:
@@ -135,6 +136,8 @@ func (iv Invite) Deadline() time.Time {
 // group/node stops listening at once when a removal kills the invite, or
 // its record no longer counts, so a joiner then needs a fresh invite.
 type Issued struct {
+	// Invite is what the joiner is handed, and Key the invite key's
+	// private half.
 	Invite Invite
 	Key    *keys.Identity
 	// Answered is the rejoiners this invite answered with the roster alone;

@@ -9,6 +9,7 @@ import (
 	"github.com/getlantern/warren/krpc"
 )
 
+// OpID names an operation a node started, in the event that finishes it.
 type OpID uint32
 
 type lookupKind uint8

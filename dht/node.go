@@ -14,23 +14,35 @@ import (
 )
 
 var (
-	ErrBusy     = errors.New("dht: too many concurrent operations")
+	// ErrBusy means the node is at a bound of its own, and the operation
+	// can be tried again: its bound on concurrent lookups
+	// (Config.MaxLookups), or, for a Signal, on unanswered queries
+	// (Config.MaxTransactions), which stayed full while its offers waited
+	// to be sent.
+	ErrBusy = errors.New("dht: too many concurrent operations")
+	// ErrTooLarge is returned for a value over MaxValueSize.
 	ErrTooLarge = errors.New("dht: value exceeds 1000 bytes")
 )
 
+// Send is a datagram the node wants sent.
 type Send struct {
 	To   netip.AddrPort
 	Data []byte
 }
 
+// Event is something a node reports through Drain: an operation finishing
+// (LookupDone, GetDone, PutDone, Answered, SignalFailed), an offer arriving
+// (Incoming), or a change of state (PartitionChanged, IsolationChanged,
+// SignerFailed).
 type Event interface{ isEvent() }
 
+// LookupDone finishes a Bootstrap, Rejoin or FindNode.
 type LookupDone struct {
 	Op       OpID
 	Target   krpc.NodeID
-	Closest  []krpc.NodeInfo
-	Queried  int
-	Failures int
+	Closest  []krpc.NodeInfo // the closest nodes that answered, at most K
+	Queried  int             // nodes queried
+	Failures int             // queries that failed
 	Timing   Timing
 }
 
@@ -41,6 +53,7 @@ type Timing struct {
 	Total   time.Duration // until the lookup finished
 }
 
+// GetDone finishes a Get or GetMutable.
 type GetDone struct {
 	Op     OpID
 	Target krpc.NodeID
@@ -54,18 +67,22 @@ type GetDone struct {
 	// compare-and-swap isn't atomic across them, so a reader merging
 	// concurrent writes needs all of them, not just Item.
 	Items    []MutableItem
-	Queried  int
-	Failures int
+	Queried  int // nodes queried
+	Failures int // queries that failed
 	Timing   Timing
 }
 
+// PutDone finishes a Put or PutMutable.
 type PutDone struct {
 	Op       OpID
 	Target   krpc.NodeID
-	Stored   int
-	Domestic int
+	Stored   int // nodes that acknowledged the put
+	Domestic int // of those, the nodes Config.Domestic calls domestic
 }
 
+// PartitionChanged reports that partition detection began or stopped
+// suspecting a partition: a sudden rise in failures from routing contacts
+// (Config.PartitionDetection).
 type PartitionChanged struct{ Suspected bool }
 
 // IsolationChanged reports entering or leaving isolation: domestic contacts
@@ -146,6 +163,10 @@ type owned struct {
 	fresh bool
 }
 
+// Node is a DHT node as a state machine: feed it datagrams (HandlePacket)
+// and time (Tick), start operations, and collect what it wants sent and
+// what happened with Drain. It isn't safe for concurrent use; package
+// driver runs one over UDP sockets.
 type Node struct {
 	cfg Config
 	// comm is nil for a plain Mainline node; primary is comm if set, else main.
@@ -195,6 +216,7 @@ type Node struct {
 	gen uint64
 }
 
+// New makes a node from cfg, with defaults filled in.
 func New(cfg Config) *Node {
 	cfg.setDefaults()
 	n := &Node{
@@ -237,6 +259,8 @@ func (n *Node) Drain() ([]Send, []Event) {
 	return s, e
 }
 
+// Reflections is the BEP 42 observations of our address kept since the
+// last Rebound, a bounded number of them.
 func (n *Node) Reflections() []Reflection { return slices.Clone(n.reflections) }
 
 // SetSibling pairs this node with the node for the other address family,
@@ -245,6 +269,8 @@ func (n *Node) Reflections() []Reflection { return slices.Clone(n.reflections) }
 // personality. Both nodes must be driven by the same goroutine.
 func (n *Node) SetSibling(s *Node) { n.sibling = s }
 
+// RoutingSize is how many contacts the community and Mainline routing
+// tables hold.
 func (n *Node) RoutingSize() (community, mainline int) {
 	if n.comm != nil {
 		community = n.comm.len()
@@ -252,8 +278,12 @@ func (n *Node) RoutingSize() (community, mainline int) {
 	return community, n.main.len()
 }
 
+// PartitionSuspected reports whether partition detection suspects one now.
 func (n *Node) PartitionSuspected() bool { return n.health.suspected }
-func (n *Node) Isolated() bool           { return n.iso.isolated }
+
+// Isolated reports whether the node is in isolation mode now: domestic
+// contacts answer while foreign ones have stopped.
+func (n *Node) Isolated() bool { return n.iso.isolated }
 
 // Holds reports whether this node stores an unexpired item for target.
 func (n *Node) Holds(target krpc.NodeID) bool { return n.items[target] != nil }
@@ -350,6 +380,7 @@ func (n *Node) selfLookup(now time.Time, seeds []krpc.NodeInfo) (OpID, error) {
 	return op, err
 }
 
+// FindNode looks up the nodes closest to target; a LookupDone finishes it.
 func (n *Node) FindNode(now time.Time, target krpc.NodeID) (OpID, error) {
 	return n.start(now, n.primary, findNode, target, record{}, nil, false)
 }
@@ -425,6 +456,8 @@ func (n *Node) Publish(now time.Time, v []byte) (krpc.NodeID, error) {
 	return target, nil
 }
 
+// Unpublish stops republishing the item Publish or PublishMutable stored
+// under target. Copies already stored age out.
 func (n *Node) Unpublish(target krpc.NodeID) { delete(n.owned, target) }
 
 // start begins a lookup. Seeds with a zero ID are addresses whose identity
@@ -599,6 +632,7 @@ func (n *Node) putResolved(now time.Time, l *lookup, t *txn, ok bool) {
 
 // ---- inbound ----
 
+// HandlePacket takes a datagram received from from.
 func (n *Node) HandlePacket(now time.Time, from netip.AddrPort, b []byte) {
 	from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 	if len(b) > 0 && b[0] != 'd' {
@@ -921,6 +955,8 @@ func (n *Node) store(now time.Time, target krpc.NodeID, rec record, community bo
 
 // ---- time ----
 
+// Tick advances the node to now: timeouts, maintenance and republishing.
+// Call it by NextWakeup.
 func (n *Node) Tick(now time.Time) {
 	n.expire(now)
 	n.signalTimeouts(now)
