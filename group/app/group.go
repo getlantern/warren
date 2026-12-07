@@ -647,7 +647,7 @@ func (g *Group) changed(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	unsaved := g.n.Unsaved() != nil // outside Do, which holds the node
+	unsaved := g.n.Unsaved() != nil
 	g.mu.Lock()
 	if unsaved != g.unsaved {
 		g.unsaved = unsaved

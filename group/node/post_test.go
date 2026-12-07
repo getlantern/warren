@@ -1100,26 +1100,40 @@ func TestHostCloseCause(t *testing.T) {
 }
 
 // TestUnsavedDoesntWait: Unsaved answers while something holds the group
-// (an app holding Do across Close mustn't block its caller).
+// (an app holding Do across Close mustn't block its caller), the failure
+// included.
 func TestUnsavedDoesntWait(t *testing.T) {
 	x := newGroup(t)
 	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
-	held, release := make(chan struct{}), make(chan struct{})
+	n.mu.Lock()
+	n.cfg.Wrote = func(*roster.Roster, *memberlog.Set, []Held) error { return errors.New("disk full") }
+	n.mu.Unlock()
+	ctx := context.Background()
+	if _, err := n.Post(ctx, []byte("unsaved")); err != nil {
+		t.Fatal(err)
+	}
+	held, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
-		_ = n.Do(context.Background(), func(*roster.Roster, *memberlog.Set) error {
+		done <- n.Do(ctx, func(*roster.Roster, *memberlog.Set) error {
 			close(held)
 			<-release
 			return nil
 		})
 	}()
-	<-held
-	defer close(release)
-	done := make(chan error, 1)
-	go func() { done <- n.Unsaved() }()
 	select {
+	case <-held:
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("unsaved: %v", err)
+		t.Fatalf("Do didn't hold the group: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Do never held the group")
+	}
+	defer close(release)
+	got := make(chan error, 1)
+	go func() { got <- n.Unsaved() }()
+	select {
+	case err := <-got:
+		if err == nil {
+			t.Fatal("Unsaved lost the failure")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Unsaved waited for the group")

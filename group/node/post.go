@@ -293,7 +293,8 @@ func (n *Node) flush() {
 var ErrUnsaved = errors.New("node: what was signed before isn't saved yet")
 
 // Unsaved is why the last Config.Wrote failed, or nil: while it's set, the
-// node signs no entry (ErrUnsaved). It doesn't wait for the group.
+// node signs no entry (ErrUnsaved). It doesn't wait for the group, so it
+// answers from the last finished save: a retry under way may change it.
 func (n *Node) Unsaved() error {
 	if p := n.unsavedNow.Load(); p != nil {
 		return *p
@@ -307,14 +308,19 @@ func (n *Node) wrote(r *roster.Roster, logs *memberlog.Set) bool {
 	if n.cfg.Wrote == nil {
 		return true
 	}
-	n.unsaved = n.cfg.Wrote(r, logs, n.heldCopy())
-	if n.unsaved == nil {
+	n.setUnsaved(n.cfg.Wrote(r, logs, n.heldCopy()))
+	return n.unsaved == nil
+}
+
+// setUnsaved records why Config.Wrote last failed, or nil, in both its
+// fields. mu held.
+func (n *Node) setUnsaved(err error) {
+	n.unsaved = err
+	if err == nil {
 		n.unsavedNow.Store(nil)
 	} else {
-		err := n.unsaved
 		n.unsavedNow.Store(&err)
 	}
-	return n.unsaved == nil
 }
 
 // saved reports whether what this member signed is saved, calling
