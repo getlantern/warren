@@ -453,7 +453,7 @@ func (a *App) dirFor(me *keys.Identity) string {
 // its content in store and its invites saved beside it.
 func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Config {
 	return node.Config{CallTimeout: a.cfg.CallTimeout, SessionTimeout: a.cfg.SessionTimeout,
-		Store: &guardedStore{Store: store, fence: &ref.fence}, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), fence: &ref.fence},
+		Store: ref.guard(store), Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), fence: &ref.fence},
 		Wrote: ref.wrote}
 }
 
@@ -500,10 +500,17 @@ func (f *fence) isStray() bool {
 
 // guardedStore is a group's content store whose changes pass its fence:
 // a Share still sealing, a peer's piece landing late, or a node stranded
-// on the host writes nothing once the group's last save is done.
+// on the host writes nothing once the group's last save is done. Blobs
+// are named by their content, so a late delete could take one a newer
+// App holds: deletes are fenced too, except of a blob this store sealed
+// and no announcement has named yet (its key is random and nobody else
+// has it), so a Share cut short by Close still removes what it sealed.
 type guardedStore struct {
 	content.Store
 	fence *fence
+
+	mu     sync.Mutex
+	sealed map[content.ID]bool // sealed here, not yet announced
 }
 
 func (s *guardedStore) Create() (content.BlobWriter, error) {
@@ -516,7 +523,7 @@ func (s *guardedStore) Create() (content.BlobWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &guardedWriter{BlobWriter: w, fence: s.fence}, nil
+	return &guardedWriter{BlobWriter: w, s: s}, nil
 }
 
 func (s *guardedStore) Put(b content.Blob, i uint32, piece []byte, proof []content.Hash) error {
@@ -524,27 +531,47 @@ func (s *guardedStore) Put(b content.Blob, i uint32, piece []byte, proof []conte
 }
 
 func (s *guardedStore) Delete(id content.ID) error {
+	s.mu.Lock()
+	own := s.sealed[id]
+	delete(s.sealed, id)
+	s.mu.Unlock()
+	if own {
+		return s.Store.Delete(id) // sealed here, never announced: nobody else holds it
+	}
 	return s.fence.write(func() error { return s.Store.Delete(id) })
+}
+
+// announced records that blob id, sealed here, is announced: a delete of
+// it is fenced from then on, as any other.
+func (s *guardedStore) announced(id content.ID) {
+	s.mu.Lock()
+	delete(s.sealed, id)
+	s.mu.Unlock()
 }
 
 type guardedWriter struct {
 	content.BlobWriter
-	fence *fence
+	s *guardedStore
 }
 
 func (w *guardedWriter) Put(i uint32, piece []byte) error {
-	return w.fence.write(func() error { return w.BlobWriter.Put(i, piece) })
+	return w.s.fence.write(func() error { return w.BlobWriter.Put(i, piece) })
 }
 
 func (w *guardedWriter) Commit(b content.Blob) error {
-	return w.fence.write(func() error { return w.BlobWriter.Commit(b) })
+	err := w.s.fence.write(func() error { return w.BlobWriter.Commit(b) })
+	if err == nil {
+		w.s.mu.Lock()
+		if w.s.sealed == nil {
+			w.s.sealed = map[content.ID]bool{}
+		}
+		w.s.sealed[b.ID] = true
+		w.s.mu.Unlock()
+	}
+	return err
 }
 
-// Abort removes the staging files, unless the group is closed: then they
-// stay for the store's next opening to sweep (content.NewDirStore).
-func (w *guardedWriter) Abort() error {
-	return w.fence.write(func() error { return w.BlobWriter.Abort() })
-}
+// Abort is not fenced: the staging files are this writer's alone.
 
 // groupRef is the Group a node's Config.Wrote saves, set once the Group
 // exists. The node starts first, and may append posts held before a
@@ -558,6 +585,13 @@ type groupRef struct {
 	// fence admits the group's writes to dir (its state file, invite
 	// receipts, content) until shutdown closes it.
 	fence fence
+	store *guardedStore // the node's content store, once guard made it
+}
+
+// guard wraps store in the group's fence.
+func (r *groupRef) guard(store content.Store) *guardedStore {
+	r.store = &guardedStore{Store: store, fence: &r.fence}
+	return r.store
 }
 
 func (r *groupRef) wrote(ro *roster.Roster, logs *memberlog.Set, held []node.Held) error {

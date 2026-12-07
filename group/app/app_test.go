@@ -1062,3 +1062,32 @@ func TestFenceWaitsForWrites(t *testing.T) {
 		t.Fatal("not stray after stranding")
 	}
 }
+
+// TestClosedStoreDeletesOwnSeal: once the group is closed, its store
+// refuses deletes, except of a blob it sealed that no announcement named
+// (a Share cut short by Close removes what it sealed); one announced is
+// fenced like any other.
+func TestClosedStoreDeletesOwnSeal(t *testing.T) {
+	ref := &groupRef{}
+	gs := ref.guard(content.NewMemStore())
+	seal := func() content.ID {
+		t.Helper()
+		s, err := content.SealTo(gs, bytes.NewReader(bytes.Repeat([]byte("x"), 100<<10)), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.ID
+	}
+	own, announced := seal(), seal()
+	gs.announced(announced)
+	ref.fence.close(false)
+	if err := gs.Delete(own); err != nil {
+		t.Fatalf("deleting its own unannounced seal after close: %v", err)
+	}
+	if err := gs.Delete(announced); !errors.Is(err, ErrClosed) {
+		t.Fatalf("deleting an announced blob after close: %v", err)
+	}
+	if err := gs.Delete(content.ID{9}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("deleting another blob after close: %v", err)
+	}
+}

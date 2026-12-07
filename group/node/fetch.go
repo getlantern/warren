@@ -149,8 +149,8 @@ func (n *Node) fetchBlob(ctx context.Context, b content.Blob) error {
 	defer n.stopFetching()
 	before := len(n.cfg.Store.Pieces(b.ID))
 	err = n.hub.Fetch(ctx, b)
-	if err != nil && ctx.Err() != nil {
-		err = context.Cause(ctx) // the node leaving (ErrLeft) or the caller's own cancel, as it was
+	if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && ctx.Err() != nil {
+		err = context.Cause(ctx) // the node leaving (ErrLeft) or the caller's own cancel, as it was; other failures keep theirs
 	}
 	if err == nil || len(n.cfg.Store.Pieces(b.ID)) > before {
 		n.used(b.ID) // just used, whole or in part (resumable): the last to go

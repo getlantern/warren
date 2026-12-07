@@ -284,8 +284,9 @@ func (g *Group) lateForClose(queued bool) bool {
 }
 
 // closedErr is err as a caller of a closing group should see it: the
-// node's ErrLeft, for a call that began before Close and reached the node
-// after it left, is ErrClosed.
+// node's ErrLeft (a call that began before Close reached the node after
+// it left) or ErrClosed (the host closed under a group that couldn't
+// leave) is ErrClosed.
 func (g *Group) closedErr(err error) error {
 	if err != nil && g.closing.Load() && (errors.Is(err, node.ErrLeft) || errors.Is(err, node.ErrClosed)) {
 		return ErrClosed // the node left, or the host closed under a group that couldn't
@@ -348,7 +349,14 @@ func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string,
 	}
 	cid, queued, err := g.n.PublishBlob(ctx, r, meta)
 	if err == nil && g.lateForClose(queued) {
+		_ = g.ref.store.Delete(cid) // its announcement will never be seen: what it sealed goes too
 		err = ErrClosed
+	}
+	if err == nil {
+		g.ref.store.announced(cid)
+	}
+	if errors.Is(err, ErrClosed) {
+		err = ErrClosed // not joined with the cleanup's own report
 	}
 	err = g.closedErr(err)
 	if err != nil {
@@ -509,7 +517,7 @@ type FileReader struct {
 
 func (r *FileReader) Read(p []byte) (int, error) {
 	n, err := r.BlobReader.Read(p)
-	return n, r.g.closedErr(err) // Close ending the node's life (node.ErrLeft) says ErrClosed; other failures keep their cause
+	return n, r.g.closedErr(err) // Close ending the node's life (node.ErrLeft, or ErrClosed with the host) says ErrClosed; other failures keep their cause
 }
 
 // run drives the group until ctx ends: ticks, syncs with members, writes
