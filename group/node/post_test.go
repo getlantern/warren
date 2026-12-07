@@ -118,7 +118,7 @@ func TestPostAppends(t *testing.T) {
 // TestPausedPostsFlushAfterRekey: while the roster calls for a rekey, posts
 // are held, then appended in order under the corrective rekey's epoch
 // once it arrives; past MaxQueued, a post is refused.
-func TestPausedPostsFlushAfterRekey(t *testing.T) {
+func TestPausedPostsFlushAfterRekey(t *testing.T) { // not parallel: it sets the package-level MaxQueued
 	x := newGroup(t)
 	x.admins(t)
 	if err := x.expose(x.r); err != nil {

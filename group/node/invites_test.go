@@ -1238,7 +1238,7 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 	}
 	// A single Connect waits for the listener's record, as in
 	// TestStalledInviteCaller.
-	eventually(t, "the invite's listener was never published", func() bool {
+	eventuallyFor(t, raceScale(10*time.Second), "the invite's listener was never published", func() bool {
 		var ok bool
 		h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
 		return ok
@@ -1266,7 +1266,7 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 		_, _ = join.Join(ctx, stallReads{stream, stalled}, join.JoinConfig{Invite: issued.Invite, Me: joiner, Name: "slow", Secret: conn.Secret})
 	}()
 	eventuallyFor(t, raceScale(10*time.Second), "the group stayed held while a joiner didn't read its answer", func() bool {
-		dctx, dcancel := context.WithTimeout(ctx, time.Second)
+		dctx, dcancel := context.WithTimeout(ctx, raceScale(time.Second))
 		defer dcancel()
 		added := false
 		err := o.Do(dctx, func(r *roster.Roster, _ *memberlog.Set) error {

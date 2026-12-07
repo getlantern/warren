@@ -1194,8 +1194,7 @@ func TestRemember(t *testing.T) {
 // for a later turn, not counted a failure, at the turn set (not stretched
 // by the stall); the stall waits a piece's time at the minimum rate, not
 // just the base stall.
-func TestMirrorTurnEnds(t *testing.T) {
-	t.Parallel()
+func TestMirrorTurnEnds(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x, mk := mirrorGroup(t)
 	a := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.Rate = 128 << 10 }) // a piece every 2s

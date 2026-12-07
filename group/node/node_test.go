@@ -528,8 +528,7 @@ func TestJoinFailureLeavesNothing(t *testing.T) {
 // TestStalledCallerReleasesGroup: a caller with an admitted key that never
 // proves membership holds the group busy only until its admission times
 // out, not for the whole session.
-func TestStalledCallerReleasesGroup(t *testing.T) {
-	t.Parallel()
+func TestStalledCallerReleasesGroup(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -586,8 +585,7 @@ func rawStreamTo(t *testing.T, a *Node, from, to *keys.Identity, g keys.Secret, 
 
 // TestBadPreambleEndsServe: a connection whose stream doesn't open with the
 // preamble isn't kept until the session would have timed out.
-func TestBadPreambleEndsServe(t *testing.T) {
-	t.Parallel()
+func TestBadPreambleEndsServe(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -865,8 +863,7 @@ func TestLingerBounded(t *testing.T) {
 
 // TestWrongStreamEndsServe: a stream asking for another destination ends
 // the connection at once, rather than keeping it until it goes idle.
-func TestWrongStreamEndsServe(t *testing.T) {
-	t.Parallel()
+func TestWrongStreamEndsServe(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)

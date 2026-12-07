@@ -97,8 +97,7 @@ func TestContentFetch(t *testing.T) {
 
 // TestContentNeedsMember: a content stream from a caller known only by a
 // sync key (no member's key) is refused.
-func TestContentNeedsMember(t *testing.T) {
-	t.Parallel()
+func TestContentNeedsMember(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -514,8 +513,7 @@ func TestReplacedWhileWaitingStaysOff(t *testing.T) {
 
 // TestRefusalsDontKeepConnection: content streams refused one after another
 // on a connection don't put off its end: it's fixed when first asked for.
-func TestRefusalsDontKeepConnection(t *testing.T) {
-	t.Parallel()
+func TestRefusalsDontKeepConnection(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
