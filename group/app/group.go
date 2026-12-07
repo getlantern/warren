@@ -349,8 +349,7 @@ func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string,
 	}
 	cid, queued, err := g.n.PublishBlob(ctx, r, meta)
 	if err == nil && g.lateForClose(queued) {
-		_ = g.ref.store.Delete(cid) // its announcement will never be seen: what it sealed goes too
-		err = ErrClosed
+		err = ErrClosed // a stranded group: its blob is left (guardedStore)
 	}
 	if err == nil {
 		g.ref.store.announced(cid)

@@ -467,9 +467,9 @@ type fence struct {
 	mu sync.RWMutex
 	// closed: the group's last save is done; nothing more is written or
 	// deleted (blobs are named by their content, so a late delete could
-	// take one a newer App holds; a blob a Share sealed but couldn't
-	// announce is left instead). stray: it couldn't leave (Group.strand),
-	// so its node runs on until the host closes.
+	// take one a newer App holds; see guardedStore for the one exception).
+	// stray: it couldn't leave (Group.strand), so its node runs on until
+	// the host closes.
 	closed, stray bool
 }
 
@@ -492,6 +492,14 @@ func (f *fence) close(stray bool) {
 	f.stray = f.stray || stray
 }
 
+// leftClosed reports whether the group closed after leaving (not
+// stranded): its node signs and evicts nothing more.
+func (f *fence) leftClosed() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.closed && !f.stray
+}
+
 func (f *fence) isStray() bool {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -502,9 +510,11 @@ func (f *fence) isStray() bool {
 // a Share still sealing, a peer's piece landing late, or a node stranded
 // on the host writes nothing once the group's last save is done. Blobs
 // are named by their content, so a late delete could take one a newer
-// App holds: deletes are fenced too, except of a blob this store sealed
-// and no announcement has named yet (its key is random and nobody else
-// has it), so a Share cut short by Close still removes what it sealed.
+// App holds: deletes are fenced too, with one exception. Once a group has
+// left (a normal close), a blob this store sealed that no announcement
+// named may still be deleted: nothing can announce it any more and nobody
+// else holds it (its key is random), so a Share cut short by Close still
+// removes what it sealed. A stranded group leaves such a blob.
 type guardedStore struct {
 	content.Store
 	fence *fence
@@ -533,12 +543,20 @@ func (s *guardedStore) Put(b content.Blob, i uint32, piece []byte, proof []conte
 func (s *guardedStore) Delete(id content.ID) error {
 	s.mu.Lock()
 	own := s.sealed[id]
-	delete(s.sealed, id)
 	s.mu.Unlock()
-	if own {
-		return s.Store.Delete(id) // sealed here, never announced: nobody else holds it
+	var err error
+	if own && s.fence.leftClosed() {
+		// Sealed here and the group left: nothing can announce it now, and
+		// nobody else holds it (its key is random). A stranded group's
+		// node runs on, so its deletes stay fenced (the blob is left).
+		err = s.Store.Delete(id)
+	} else {
+		err = s.fence.write(func() error { return s.Store.Delete(id) })
 	}
-	return s.fence.write(func() error { return s.Store.Delete(id) })
+	if err == nil {
+		s.announced(id) // gone: no longer ours to track
+	}
+	return err
 }
 
 // announced records that blob id, sealed here, is announced: a delete of

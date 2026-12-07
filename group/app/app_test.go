@@ -1064,9 +1064,10 @@ func TestFenceWaitsForWrites(t *testing.T) {
 }
 
 // TestClosedStoreDeletesOwnSeal: once the group is closed, its store
-// refuses deletes, except of a blob it sealed that no announcement named
-// (a Share cut short by Close removes what it sealed); one announced is
-// fenced like any other.
+// refuses deletes, except, after a normal leave, of a blob it sealed that
+// no announcement named (a Share cut short by Close removes what it
+// sealed); one announced is fenced like any other, and a stranded group
+// deletes nothing.
 func TestClosedStoreDeletesOwnSeal(t *testing.T) {
 	ref := &groupRef{}
 	gs := ref.guard(content.NewMemStore())
@@ -1078,16 +1079,20 @@ func TestClosedStoreDeletesOwnSeal(t *testing.T) {
 		}
 		return s.ID
 	}
-	own, announced := seal(), seal()
+	own, announced, stranded := seal(), seal(), seal()
 	gs.announced(announced)
 	ref.fence.close(false)
 	if err := gs.Delete(own); err != nil {
-		t.Fatalf("deleting its own unannounced seal after close: %v", err)
+		t.Fatalf("deleting its own unannounced seal after the group left: %v", err)
 	}
 	if err := gs.Delete(announced); !errors.Is(err, ErrClosed) {
 		t.Fatalf("deleting an announced blob after close: %v", err)
 	}
 	if err := gs.Delete(content.ID{9}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("deleting another blob after close: %v", err)
+	}
+	ref.fence.close(true) // stranded: its node runs on, so even its own seals stay
+	if err := gs.Delete(stranded); !errors.Is(err, ErrClosed) {
+		t.Fatalf("a stranded group deleted its own seal: %v", err)
 	}
 }
