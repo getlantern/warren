@@ -36,7 +36,7 @@ mostly in a deterministic simulator and on loopback, with some live
 measurements against public Mainline (see DESIGN.md); it has not been
 field-tested in a censored network or deployed in a shipping app. Private
 groups (`group/`) are the newest part and are still under review. DESIGN.md's
-roadmap says what is built and what is only planned.
+roadmap and "Next steps" sections say what is built and what is only planned.
 
 ## Packages
 
@@ -82,7 +82,10 @@ Testing and measurement:
 
 ## Build and test
 
-Requires the Go version named in `go.mod`.
+Requires the Go version named in `go.mod`. `cmd/dhtbench` and
+`cmd/ltfingerprint` also run the Python scripts under `tools/`, so they need
+`python3` with the libtorrent bindings and, by default, expect to be run from
+the repository root.
 
 ```sh
 go build ./...
@@ -106,3 +109,10 @@ This work is supported by the [Open Technology Fund](https://www.opentech.fund/)
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+`transport/hy2` depends on [sing](https://github.com/sagernet/sing) and
+[sing-quic](https://github.com/sagernet/sing-quic), which are licensed under
+the GNU General Public License, version 3 or later. A program that links
+`transport/hy2`, or a package that imports it (currently `group/node`), must
+meet the GPL's terms when it is distributed. The other packages have no GPL
+dependencies.
