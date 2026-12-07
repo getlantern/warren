@@ -269,9 +269,10 @@ func (w *vworld) bootstrap(n *Node) (measure, int) {
 
 // announce starts listening under priv and measures the time until the
 // provider has a holder for its record. The node adopts holders when a
-// publication completes: every put of the record acknowledged or timed out,
-// and at least one acknowledged. So this is not the time of the first
-// acknowledgment, and under loss it can include another put's timeout.
+// publication completes: every put of the record resolved (acknowledged,
+// answered with an error, or timed out) and at least one acknowledged. So
+// this is not the time of the first acknowledgment, and under loss it can
+// include another put's timeout.
 func (w *vworld) announce(n *Node, seed uint64) (measure, [32]byte) {
 	priv := key(fmt.Sprint("provider ", seed, " ", n.Addr))
 	t0 := w.s.Now
@@ -441,9 +442,11 @@ func (w *vworld) dial(caller, provider *Node, providerKey [32]byte) dial {
 	}
 	res.discover = took(true, answered.Sub(signaled))
 	res.stage = "punch"
-	w.until(punchCap, func() bool { return !complete.IsZero() || failedC || failedP })
+	// The dial ends when the caller's own session does, as endpoint's Connect
+	// returns: a provider that failed first tells the caller nothing.
+	w.until(punchCap, func() bool { return !complete.IsZero() || failedC || (failedP && connectedC) })
 	if complete.IsZero() {
-		if failedP && !failedC {
+		if failedP && connectedC {
 			res.stage = "punch: provider side failed"
 		} else if !failedC {
 			res.stage = "punch: no result within the harness cap"

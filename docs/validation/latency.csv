@@ -130,7 +130,7 @@ latency,300 ms RTT and 20% loss,cone/cone,8,1,320,1,1,540,1,1,2040,1,2821,1,3405
 latency,300 ms RTT and 20% loss,cone/cone,9,1,580,1,1,330,1,1,4600,1,5497,1,6281,0,direct,,1,6281,1,,
 latency,300 ms RTT and 20% loss,cone/cone,10,1,360,1,1,320,1,1,5640,1,2259,1,3033,0,direct,,1,3033,1,,
 latency,300 ms RTT and 20% loss,cone/cone,11,1,600,1,1,320,1,1,4320,0,,0,,,,signal: dht: no holder delivered an answer,1,19514,3,,
-latency,300 ms RTT and 20% loss,cone/cone,12,1,630,1,1,310,1,1,4290,1,8210,0,,,,punch: provider side failed,1,32320,4,,
+latency,300 ms RTT and 20% loss,cone/cone,12,1,630,1,1,310,1,1,4290,1,8210,0,,,relay,punch: provider side failed,1,21383,2,,
 latency,300 ms RTT and 20% loss,cone/cone,13,1,560,1,1,290,1,1,1940,1,4068,1,4689,0,direct,,1,4689,1,,
 latency,300 ms RTT and 20% loss,cone/cone,14,1,320,1,1,330,1,1,6000,1,5065,1,5678,0,direct,,1,5678,1,,
 latency,300 ms RTT and 20% loss,cone/cone,15,1,590,1,1,300,1,1,4310,0,,0,,,,signal: dht: no holder delivered an answer,1,25643,3,,

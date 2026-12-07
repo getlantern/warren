@@ -126,7 +126,7 @@ that point: a finished session must not answer a peer's retried packets.
 | Measure | Definition |
 |---|---|
 | Join | From a phone's `Bootstrap` (or `Rejoin`) call until 3 community contacts have answered it. 3 is what a dial reflects off. |
-| Announce | From the provider's `Listen` call until it has a holder for its signed record. The library adopts holders when a publication completes: every store request for the record has been acknowledged or has timed out, and at least one was acknowledged. This is later than the first acknowledgment, and under loss it can include the timeout of a request to another node. |
+| Announce | From the provider's `Listen` call until it has a holder for its signed record. The library adopts holders when a publication completes: every store request for the record has resolved (acknowledged, answered with an error, or timed out), and at least one was acknowledged. This is later than the first acknowledgment, and under loss it can include the timeout of a request to another node. |
 | Discovery | From the caller's `Signal` call, knowing only the provider's public key, until it holds the provider's answer. This covers the record lookup, the offer forwarded through a holder and the NAT, and the answer's return. It includes up to 1 second in which the provider gathers its own address. |
 | Connection | From the start of the dial until both ends report a path (`punch.Connected`), direct or relayed through a router. It includes discovery. |
 | Direct / relayed | Of the first dials that connected, how many used a direct path and how many a relay. |
@@ -261,7 +261,7 @@ WARREN_VALIDATION_SEEDS=20 WARREN_VALIDATION_OUT=$PWD/docs/validation \
 | 300 ms RTT (150 ± 30 ms one way) | cgnat-block/random | 20/20 (100%) | 2.91 s / 3.00 s | 0 / 20 | 20/20 (100%) | 2.91 s / 3.00 s | 1 / 1 | – |
 | 1 s RTT (500 ± 100 ms one way) | cone/cone | 20/20 (100%) | 7.52 s / 9.89 s | 15 / 5 | 20/20 (100%) | 7.52 s / 9.89 s | 1 / 1 | – |
 | 1 s RTT (500 ± 100 ms one way) | cgnat-block/random | 20/20 (100%) | 8.82 s / 9.72 s | 0 / 20 | 20/20 (100%) | 8.82 s / 9.72 s | 1 / 1 | – |
-| 300 ms RTT and 20% loss | cone/cone | 15/20 (75%) | 3.72 s / 10.05 s | 15 / 0 | 20/20 (100%) | 4.33 s / 25.64 s | 1 / 4 | punch: provider side failed ×1; signal: dht: no holder delivered an answer ×3; signal: dht: provider record not found ×1 |
+| 300 ms RTT and 20% loss | cone/cone | 15/20 (75%) | 3.72 s / 10.05 s | 15 / 0 | 20/20 (100%) | 4.33 s / 21.38 s | 1 / 3 | punch: provider side failed ×1; signal: dht: no holder delivered an answer ×3; signal: dht: provider record not found ×1 |
 | 300 ms RTT and 20% loss | cgnat-block/random | 15/20 (75%) | 5.70 s / 9.32 s | 0 / 15 | 20/20 (100%) | 6.10 s / 21.91 s | 1 / 3 | signal: dht: no holder delivered an answer ×5 |
 <!-- end generated: latency -->
 
@@ -274,8 +274,11 @@ Reading:
   relay, although the same pair connected directly in every trial at lower
   latency.
 - With 300 ms and 20% loss together, 30 of 40 first dials connected and all
-  40 connected with redials. One first dial failed at the punching stage,
-  on the provider's side.
+  40 connected with redials. One first dial failed at the punching stage:
+  the caller reported a relayed path, but the provider had timed out
+  without one. The harness counts that as a failed dial and redials one
+  second later. An application would learn of it only when the handshake
+  on top of the path fails, which the simulator does not model.
 
 ### 3. International blackhole
 
