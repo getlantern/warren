@@ -268,8 +268,7 @@ func eventuallyFor(t *testing.T, d time.Duration, msg string, ok func() bool) {
 
 // TestMutualCallsFailFast: two members calling each other at once don't
 // each wait on the other's session until the session times out.
-func TestMutualCallsFailFast(t *testing.T) {
-	t.Parallel()
+func TestMutualCallsFailFast(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -298,8 +297,7 @@ func TestMutualCallsFailFast(t *testing.T) {
 // caller tries a bounded number of times on the same connection, then
 // gives up, without waiting out its session or falling back to the sync
 // key.
-func TestBusyCalleeAnswers(t *testing.T) {
-	t.Parallel()
+func TestBusyCalleeAnswers(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)

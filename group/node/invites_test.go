@@ -1126,8 +1126,7 @@ func TestKilledInviteRefusedBeforeCleanup(t *testing.T) {
 
 // TestJoinSessionEndsAtDeadline: a join session ends at its invite's retry
 // deadline, though CallTimeout and SessionTimeout would hold it longer.
-func TestJoinSessionEndsAtDeadline(t *testing.T) {
-	t.Parallel()
+func TestJoinSessionEndsAtDeadline(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -1614,9 +1613,13 @@ func TestRestoreCancelled(t *testing.T) {
 // its record (one stored at a few nodes can be missed under load). A miss
 // reaches no one, so it costs none of the listener's inbound budget.
 func connectFound(ctx context.Context, h *Host, caller *keys.Identity, listener keys.PublicKey) (*endpoint.Conn, error) {
+	tries := 5
+	if raceEnabled {
+		tries = 25 // lookups are slower under the race detector: misses aren't proof of absence
+	}
 	for i := 0; ; i++ {
 		c, err := h.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
-		if !errors.Is(err, dht.ErrNoRecord) || i == 4 {
+		if !errors.Is(err, dht.ErrNoRecord) || i == tries-1 {
 			return c, err
 		}
 		select {
