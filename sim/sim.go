@@ -43,6 +43,9 @@ type Session struct {
 	// reports a timer it does not service would otherwise hang the run.
 	spins  int
 	lastAt time.Time
+	// Closed stops delivery to the session's sockets, as punch.Runner stops
+	// reading them once Punch returns. Its ports stay taken.
+	Closed bool
 }
 
 const sessionPorts = 128
@@ -115,8 +118,11 @@ func (s *Sim) Readdress(n *Node, public netip.Addr, local netip.AddrPort, nat NA
 	if n.NAT == nil {
 		panic("sim: Readdress is for hosts behind a NAT")
 	}
-	if other := s.byIP[public]; other != nil && other != n {
-		panic("sim: Readdress to a public IP another host holds")
+	// Hosts added with Add are indexed by address and port, not by IP.
+	for _, other := range s.nodes {
+		if other != n && other.Addr.Addr() == public {
+			panic("sim: Readdress to a public IP another host holds")
+		}
 	}
 	delete(s.byIP, n.Addr.Addr())
 	nat.Public = public
@@ -213,8 +219,10 @@ func (s *Sim) deliver(ev *event) {
 	}
 	for _, ss := range n.sessions {
 		if i := int(local.Port()) - int(ss.Base); i >= 0 && i < ss.Punch.Sockets() {
-			ss.Punch.HandlePacket(s.Now, i, ev.from, ev.data)
-			s.flushSession(ss)
+			if !ss.Closed {
+				ss.Punch.HandlePacket(s.Now, i, ev.from, ev.data)
+				s.flushSession(ss)
+			}
 			return
 		}
 	}

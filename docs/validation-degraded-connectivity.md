@@ -30,7 +30,7 @@ each failure, for up to 60 seconds (120 seconds after an address change).
 | Packet loss 0% | 40/40 | 40/40 | 40/40 |
 | Packet loss 5% | 40/40 | 40/40 | 40/40 |
 | Packet loss 20% | 28/40 | 28/40 | 40/40 |
-| Packet loss 40% | 5/40 | 5/40 | 15/40 |
+| Packet loss 40% | 5/40 | 5/40 | 13/40 |
 | 40 ms round trip, with jitter | 40/40 | 40/40 | 40/40 |
 | 300 ms round trip, with jitter | 40/40 | 40/40 | 40/40 |
 | 1 s round trip, with jitter | 40/40 | 40/40 | 40/40 |
@@ -44,7 +44,8 @@ each failure, for up to 60 seconds (120 seconds after an address change).
 | All seeds offline, phones already joined | 40/40 | 40/40 | 40/40 |
 | All seeds offline, cold start from the seed list | 0/40 | 0/40 | 0/40 |
 | All seeds offline, restart from a saved snapshot | 40/40 | 40/40 | 40/40 |
-| Provider, caller or both change address | 120/120 | 120/120 | 120/120 |
+| Provider, caller or both change address, `Rebound` called | 120/120 | 120/120 | 120/120 |
+| Provider changes address, `Rebound` not called | 14/40 | 14/40 | 40/40 |
 <!-- end generated: summary -->
 
 What the runs show:
@@ -53,8 +54,9 @@ What the runs show:
   median of 1.39 to 1.60 seconds against 0.53 to 0.69 seconds with no loss.
   At 20% loss the first dial failed in 12 of 40 trials; every trial
   connected within the 60-second redial window. **At 40% loss the library
-  mostly fails**: 5 of 40 first dials connected and 15 of 40 connected within
-  60 seconds. The failures are in signaling, not in hole punching.
+  mostly fails**: 5 of 40 first dials connected and 13 of 40 connected within
+  60 seconds. Every first dial that failed, failed in signaling, not in hole
+  punching.
 - **Latency and jitter.** Every trial connected at every latency. Time
   grows with the round trip: at 1 second, a connection took a median of 7.5
   to 8.8 seconds.
@@ -64,7 +66,7 @@ What the runs show:
   from a snapshot saved before it. A phone with nothing but the addresses
   of seeds abroad could not join at all. After the border reopened, a
   provider abroad was not reachable on the first dial at 1 minute, was
-  reached by redialing within a median of 6.9 to 9.9 seconds, and was
+  reached by redialing within a median of 7.0 to 10.0 seconds, and was
   reachable on the first dial at 5 and 30 minutes.
 - **Seed loss.** Losing every seed did not affect phones already in the
   network, or a phone restarting from a saved snapshot. A cold start that
@@ -72,6 +74,8 @@ What the runs show:
 - **Address change.** After a phone moved to a new address and told the
   library, the next dial, started one second later, connected in every
   trial. The connection was up a median of 1.5 to 4.5 seconds after the move.
+  When the provider moved and the library was not told, 14 of 40 first dials
+  connected, and redialing connected all 40.
 
 ## Method
 
@@ -90,10 +94,13 @@ The harness itself plays the application: it follows the same steps as
 `endpoint.Endpoint.Connect` and its inbound side, but it is test code, not
 the `endpoint` package.
 
-Two simulator additions were made for this work, both test-harness only:
+Three simulator additions were made for this work, all test-harness only:
 `Sim.Delay` replaces the built-in latency model so that latency and jitter
-can be set, and `Sim.Readdress` moves a host behind a NAT to a new public
-address with a fresh NAT.
+can be set, `Sim.Readdress` moves a host behind a NAT to a new public
+address with a fresh NAT, and `Session.Closed` stops delivery to a punch
+session's sockets. The harness closes a session when it reports that it
+connected or failed, because `punch.Runner` stops reading its sockets at
+that point: a finished session must not answer a peer's retried packets.
 
 ### Topology
 
@@ -119,7 +126,7 @@ address with a fresh NAT.
 | Measure | Definition |
 |---|---|
 | Join | From a phone's `Bootstrap` (or `Rejoin`) call until 3 community contacts have answered it. 3 is what a dial reflects off. |
-| Announce | From the provider's `Listen` call until the first holder has taken its signed record. |
+| Announce | From the provider's `Listen` call until it has a holder for its signed record. The library adopts holders when a publication completes: every store request for the record has been acknowledged or has timed out, and at least one was acknowledged. This is later than the first acknowledgment, and under loss it can include the timeout of a request to another node. |
 | Discovery | From the caller's `Signal` call, knowing only the provider's public key, until it holds the provider's answer. This covers the record lookup, the offer forwarded through a holder and the NAT, and the answer's return. It includes up to 1 second in which the provider gathers its own address. |
 | Connection | From the start of the dial until both ends report a path (`punch.Connected`), direct or relayed through a router. It includes discovery. |
 | Direct / relayed | Of the first dials that connected, how many used a direct path and how many a relay. |
@@ -198,7 +205,7 @@ WARREN_VALIDATION_SEEDS=20 WARREN_VALIDATION_OUT=$PWD/docs/validation \
 | 5% loss | cgnat-block/random | 20/20 (100%) | 1.60 s / 2.14 s | 0 / 20 | 20/20 (100%) | 1.60 s / 2.14 s | 1 / 1 | – |
 | 20% loss | cone/cone | 12/20 (60%) | 2.37 s / 10.41 s | 10 / 2 | 20/20 (100%) | 5.55 s / 13.23 s | 1 / 3 | signal: dht: no holder delivered an answer ×8 |
 | 20% loss | cgnat-block/random | 16/20 (80%) | 2.91 s / 8.55 s | 0 / 16 | 20/20 (100%) | 4.18 s / 14.40 s | 1 / 4 | signal: dht: no holder delivered an answer ×4 |
-| 40% loss | cone/cone | 4/20 (20%) | 4.25 s / 9.89 s | 2 / 2 | 8/20 (40%) | 9.89 s / 50.79 s | 6 / 60 | signal: dht: no holder delivered an answer ×14; signal: dht: provider record not found ×2 |
+| 40% loss | cone/cone | 4/20 (20%) | 4.25 s / 10.15 s | 2 / 2 | 6/20 (30%) | 8.44 s / 51.88 s | 6 / 60 | signal: dht: no holder delivered an answer ×14; signal: dht: provider record not found ×2 |
 | 40% loss | cgnat-block/random | 1/20 (5%) | 6.68 s / 6.68 s | 0 / 1 | 7/20 (35%) | 25.40 s / 46.00 s | 6 / 8 | signal: dht: no holder delivered an answer ×14; signal: dht: provider record not found ×5 |
 <!-- end generated: loss -->
 
@@ -211,11 +218,12 @@ Reading:
   way through a record holder. Redialing connected all 40.
 - At 40% loss the phones still joined (every phone within 60 seconds, 63 of
   80 on the first call) and the provider's record was announced in 39 of 40
-  trials, but only 5 of 40 first dials and 15 of 40 trials with redials
+  trials, but only 5 of 40 first dials and 13 of 40 trials with redials
   connected. A round trip succeeds 36% of the time at this loss rate, and a
   dial needs several in a row.
-- No trial failed at the punching stage in this sweep. Loss stopped dials
-  in signaling.
+- No first dial failed at the punching stage in this sweep: loss stopped
+  first dials in signaling. Later dials record only whether they connected,
+  so the data does not show where a failed redial stopped.
 
 ### 2. Added latency and jitter
 
@@ -250,11 +258,11 @@ WARREN_VALIDATION_SEEDS=20 WARREN_VALIDATION_OUT=$PWD/docs/validation \
 | 40 ms RTT (20 ± 4 ms one way) | cone/cone | 20/20 (100%) | 317 ms / 320 ms | 20 / 0 | 20/20 (100%) | 317 ms / 320 ms | 1 / 1 | – |
 | 40 ms RTT (20 ± 4 ms one way) | cgnat-block/random | 20/20 (100%) | 393 ms / 411 ms | 0 / 20 | 20/20 (100%) | 393 ms / 411 ms | 1 / 1 | – |
 | 300 ms RTT (150 ± 30 ms one way) | cone/cone | 20/20 (100%) | 2.06 s / 2.18 s | 20 / 0 | 20/20 (100%) | 2.06 s / 2.18 s | 1 / 1 | – |
-| 300 ms RTT (150 ± 30 ms one way) | cgnat-block/random | 20/20 (100%) | 2.90 s / 3.00 s | 0 / 20 | 20/20 (100%) | 2.90 s / 3.00 s | 1 / 1 | – |
+| 300 ms RTT (150 ± 30 ms one way) | cgnat-block/random | 20/20 (100%) | 2.91 s / 3.00 s | 0 / 20 | 20/20 (100%) | 2.91 s / 3.00 s | 1 / 1 | – |
 | 1 s RTT (500 ± 100 ms one way) | cone/cone | 20/20 (100%) | 7.52 s / 9.89 s | 15 / 5 | 20/20 (100%) | 7.52 s / 9.89 s | 1 / 1 | – |
 | 1 s RTT (500 ± 100 ms one way) | cgnat-block/random | 20/20 (100%) | 8.82 s / 9.72 s | 0 / 20 | 20/20 (100%) | 8.82 s / 9.72 s | 1 / 1 | – |
-| 300 ms RTT and 20% loss | cone/cone | 15/20 (75%) | 3.72 s / 10.05 s | 15 / 0 | 20/20 (100%) | 4.33 s / 19.51 s | 1 / 3 | punch: provider side failed ×1; signal: dht: no holder delivered an answer ×3; signal: dht: provider record not found ×1 |
-| 300 ms RTT and 20% loss | cgnat-block/random | 15/20 (75%) | 5.70 s / 9.32 s | 0 / 15 | 20/20 (100%) | 6.10 s / 21.86 s | 1 / 3 | signal: dht: no holder delivered an answer ×5 |
+| 300 ms RTT and 20% loss | cone/cone | 15/20 (75%) | 3.72 s / 10.05 s | 15 / 0 | 20/20 (100%) | 4.33 s / 25.64 s | 1 / 4 | punch: provider side failed ×1; signal: dht: no holder delivered an answer ×3; signal: dht: provider record not found ×1 |
+| 300 ms RTT and 20% loss | cgnat-block/random | 15/20 (75%) | 5.70 s / 9.32 s | 0 / 15 | 20/20 (100%) | 6.10 s / 21.91 s | 1 / 3 | signal: dht: no holder delivered an answer ×5 |
 <!-- end generated: latency -->
 
 Reading:
@@ -295,69 +303,69 @@ WARREN_VALIDATION_SEEDS=20 WARREN_VALIDATION_OUT=$PWD/docs/validation \
 | before the cut, domestic provider | cone/cone | – | – | – | – | – | 20/20 (100%) | 945 ms / 1.66 s |
 | before the cut, domestic provider | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 982 ms / 1.50 s |
 | before the cut, provider abroad | cone/cone | – | – | – | – | – | 20/20 (100%) | 1.14 s / 1.25 s |
-| before the cut, provider abroad | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 1.12 s / 1.25 s |
-| cut +1m, domestic provider | cone/cone | – | – | – | – | – | 20/20 (100%) | 1.38 s / 4.23 s |
-| cut +1m, domestic provider | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 1.33 s / 3.57 s |
-| cut +10m, domestic provider | cone/cone | – | – | – | – | – | 20/20 (100%) | 334 ms / 381 ms |
-| cut +10m, domestic provider | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 322 ms / 382 ms |
-| cut +1h, domestic provider | cone/cone | – | – | – | – | – | 20/20 (100%) | 345 ms / 397 ms |
-| cut +1h, domestic provider | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 334 ms / 382 ms |
+| before the cut, provider abroad | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 1.09 s / 1.22 s |
+| cut +1m, domestic provider | cone/cone | – | – | – | – | – | 20/20 (100%) | 1.33 s / 4.26 s |
+| cut +1m, domestic provider | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 1.27 s / 3.40 s |
+| cut +10m, domestic provider | cone/cone | – | – | – | – | – | 20/20 (100%) | 330 ms / 372 ms |
+| cut +10m, domestic provider | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 342 ms / 397 ms |
+| cut +1h, domestic provider | cone/cone | – | – | – | – | – | 20/20 (100%) | 318 ms / 397 ms |
+| cut +1h, domestic provider | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 338 ms / 395 ms |
 | cut +1h, provider abroad (unreachable by construction) | cone/cone | – | – | – | – | – | 0/20 (0%) | – |
 | cut +1h, provider abroad (unreachable by construction) | cgnat-block/random | – | – | – | – | – | 0/20 (0%) | – |
 | cut +1h, new caller cold-starts from the seeds abroad | cone/cone | 0/20 (0%) | 0/20 (0%) | – | – | – | 0/20 (0%) | – |
 | cut +1h, new caller cold-starts from the seeds abroad | cgnat-block/random | 0/20 (0%) | 0/20 (0%) | – | – | – | 0/20 (0%) | – |
-| cut +1h, caller restarts from a pre-cut snapshot | cone/cone | 20/20 (100%) | 20/20 (100%) | 130 ms / 1.14 s | – | – | 20/20 (100%) | 343 ms / 400 ms |
-| cut +1h, caller restarts from a pre-cut snapshot | cgnat-block/random | 20/20 (100%) | 20/20 (100%) | 90 ms / 1.11 s | – | – | 20/20 (100%) | 322 ms / 380 ms |
-| cut +3h, domestic provider | cone/cone | – | – | – | – | – | 20/20 (100%) | 352 ms / 398 ms |
-| cut +3h, domestic provider | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 334 ms / 399 ms |
+| cut +1h, caller restarts from a pre-cut snapshot | cone/cone | 20/20 (100%) | 20/20 (100%) | 90 ms / 1.05 s | – | – | 20/20 (100%) | 332 ms / 409 ms |
+| cut +1h, caller restarts from a pre-cut snapshot | cgnat-block/random | 20/20 (100%) | 20/20 (100%) | 120 ms / 1.06 s | – | – | 20/20 (100%) | 343 ms / 416 ms |
+| cut +3h, domestic provider | cone/cone | – | – | – | – | – | 20/20 (100%) | 344 ms / 393 ms |
+| cut +3h, domestic provider | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 335 ms / 391 ms |
 | reopened +1m, provider abroad | cone/cone | – | – | – | – | – | 0/20 (0%) | – |
 | reopened +1m, provider abroad | cgnat-block/random | – | – | – | – | – | 0/20 (0%) | – |
-| reopened +5m, provider abroad | cone/cone | – | – | – | – | – | 20/20 (100%) | 871 ms / 1.07 s |
-| reopened +5m, provider abroad | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 901 ms / 1.15 s |
-| reopened +30m, provider abroad | cone/cone | – | – | – | – | – | 20/20 (100%) | 881 ms / 1.15 s |
-| reopened +30m, provider abroad | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 911 ms / 1.17 s |
-| reopened +30m, domestic provider (after the dial above) | cone/cone | – | – | – | – | – | 20/20 (100%) | 892 ms / 1.39 s |
-| reopened +30m, domestic provider (after the dial above) | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 746 ms / 1.39 s |
+| reopened +5m, provider abroad | cone/cone | – | – | – | – | – | 20/20 (100%) | 880 ms / 989 ms |
+| reopened +5m, provider abroad | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 912 ms / 1.13 s |
+| reopened +30m, provider abroad | cone/cone | – | – | – | – | – | 20/20 (100%) | 879 ms / 966 ms |
+| reopened +30m, provider abroad | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 929 ms / 1.11 s |
+| reopened +30m, domestic provider (after the dial above) | cone/cone | – | – | – | – | – | 20/20 (100%) | 775 ms / 1.25 s |
+| reopened +30m, domestic provider (after the dial above) | cgnat-block/random | – | – | – | – | – | 20/20 (100%) | 750 ms / 1.36 s |
 
 **Connection establishment**
 
 | Condition | NAT (provider/caller) | Connected, first dial | Connect p50 / p95 | Direct / relayed | Connected within the redial window | Time with redials p50 / p95 | Dials (median / max) | First dial failed at |
 |---|---|---|---|---|---|---|---|---|
 | before the cut, domestic provider | cone/cone | 20/20 (100%) | 1.32 s / 2.06 s | 20 / 0 | 20/20 (100%) | 1.32 s / 2.06 s | 1 / 1 | – |
-| before the cut, domestic provider | cgnat-block/random | 20/20 (100%) | 2.44 s / 2.96 s | 0 / 20 | 20/20 (100%) | 2.44 s / 2.96 s | 1 / 1 | – |
+| before the cut, domestic provider | cgnat-block/random | 20/20 (100%) | 2.41 s / 2.96 s | 0 / 20 | 20/20 (100%) | 2.41 s / 2.96 s | 1 / 1 | – |
 | before the cut, provider abroad | cone/cone | 20/20 (100%) | 1.65 s / 1.93 s | 20 / 0 | 20/20 (100%) | 1.65 s / 1.93 s | 1 / 1 | – |
-| before the cut, provider abroad | cgnat-block/random | 20/20 (100%) | 2.27 s / 2.61 s | 0 / 20 | 20/20 (100%) | 2.27 s / 2.61 s | 1 / 1 | – |
-| cut +1m, domestic provider | cone/cone | 20/20 (100%) | 1.57 s / 4.41 s | 20 / 0 | 20/20 (100%) | 1.57 s / 4.41 s | 1 / 1 | – |
-| cut +1m, domestic provider | cgnat-block/random | 20/20 (100%) | 1.68 s / 3.88 s | 0 / 20 | 20/20 (100%) | 1.68 s / 3.88 s | 1 / 1 | – |
-| cut +10m, domestic provider | cone/cone | 20/20 (100%) | 505 ms / 586 ms | 20 / 0 | 20/20 (100%) | 505 ms / 586 ms | 1 / 1 | – |
-| cut +10m, domestic provider | cgnat-block/random | 20/20 (100%) | 655 ms / 724 ms | 0 / 20 | 20/20 (100%) | 655 ms / 724 ms | 1 / 1 | – |
-| cut +1h, domestic provider | cone/cone | 20/20 (100%) | 524 ms / 573 ms | 20 / 0 | 20/20 (100%) | 524 ms / 573 ms | 1 / 1 | – |
-| cut +1h, domestic provider | cgnat-block/random | 20/20 (100%) | 685 ms / 714 ms | 0 / 20 | 20/20 (100%) | 685 ms / 714 ms | 1 / 1 | – |
+| before the cut, provider abroad | cgnat-block/random | 20/20 (100%) | 2.19 s / 2.63 s | 0 / 20 | 20/20 (100%) | 2.19 s / 2.63 s | 1 / 1 | – |
+| cut +1m, domestic provider | cone/cone | 20/20 (100%) | 1.52 s / 4.42 s | 20 / 0 | 20/20 (100%) | 1.52 s / 4.42 s | 1 / 1 | – |
+| cut +1m, domestic provider | cgnat-block/random | 20/20 (100%) | 1.59 s / 3.69 s | 0 / 20 | 20/20 (100%) | 1.59 s / 3.69 s | 1 / 1 | – |
+| cut +10m, domestic provider | cone/cone | 20/20 (100%) | 528 ms / 583 ms | 20 / 0 | 20/20 (100%) | 528 ms / 583 ms | 1 / 1 | – |
+| cut +10m, domestic provider | cgnat-block/random | 20/20 (100%) | 680 ms / 748 ms | 0 / 20 | 20/20 (100%) | 680 ms / 748 ms | 1 / 1 | – |
+| cut +1h, domestic provider | cone/cone | 20/20 (100%) | 508 ms / 576 ms | 20 / 0 | 20/20 (100%) | 508 ms / 576 ms | 1 / 1 | – |
+| cut +1h, domestic provider | cgnat-block/random | 20/20 (100%) | 689 ms / 756 ms | 0 / 20 | 20/20 (100%) | 689 ms / 756 ms | 1 / 1 | – |
 | cut +1h, provider abroad (unreachable by construction) | cone/cone | 0/20 (0%) | – | 0 / 0 | 0/20 (0%) | – | 4 / 42 | signal: dht: no holder delivered an answer ×19; signal: dht: provider record not found ×1 |
 | cut +1h, provider abroad (unreachable by construction) | cgnat-block/random | 0/20 (0%) | – | 0 / 0 | 0/20 (0%) | – | 4 / 4 | signal: dht: no holder delivered an answer ×20 |
 | cut +1h, new caller cold-starts from the seeds abroad | cone/cone | 0/20 (0%) | – | 0 / 0 | 0/20 (0%) | – | 60 / 60 | signal: dht: provider record not found ×20 |
 | cut +1h, new caller cold-starts from the seeds abroad | cgnat-block/random | 0/20 (0%) | – | 0 / 0 | 0/20 (0%) | – | 60 / 60 | signal: dht: provider record not found ×20 |
-| cut +1h, caller restarts from a pre-cut snapshot | cone/cone | 20/20 (100%) | 530 ms / 591 ms | 20 / 0 | 20/20 (100%) | 530 ms / 591 ms | 1 / 1 | – |
-| cut +1h, caller restarts from a pre-cut snapshot | cgnat-block/random | 20/20 (100%) | 656 ms / 744 ms | 0 / 20 | 20/20 (100%) | 656 ms / 744 ms | 1 / 1 | – |
-| cut +3h, domestic provider | cone/cone | 20/20 (100%) | 542 ms / 596 ms | 20 / 0 | 20/20 (100%) | 542 ms / 596 ms | 1 / 1 | – |
-| cut +3h, domestic provider | cgnat-block/random | 20/20 (100%) | 674 ms / 776 ms | 0 / 20 | 20/20 (100%) | 674 ms / 776 ms | 1 / 1 | – |
-| reopened +1m, provider abroad | cone/cone | 0/20 (0%) | – | 0 / 0 | 20/20 (100%) | 6.92 s / 10.71 s | 5 / 8 | signal: dht: provider record not found ×20 |
-| reopened +1m, provider abroad | cgnat-block/random | 0/20 (0%) | – | 0 / 0 | 20/20 (100%) | 9.88 s / 10.64 s | 7 / 7 | signal: dht: provider record not found ×20 |
-| reopened +5m, provider abroad | cone/cone | 20/20 (100%) | 1.43 s / 1.64 s | 20 / 0 | 20/20 (100%) | 1.43 s / 1.64 s | 1 / 1 | – |
-| reopened +5m, provider abroad | cgnat-block/random | 20/20 (100%) | 2.21 s / 2.36 s | 0 / 20 | 20/20 (100%) | 2.21 s / 2.36 s | 1 / 1 | – |
-| reopened +30m, provider abroad | cone/cone | 20/20 (100%) | 1.46 s / 1.76 s | 20 / 0 | 20/20 (100%) | 1.46 s / 1.76 s | 1 / 1 | – |
-| reopened +30m, provider abroad | cgnat-block/random | 20/20 (100%) | 2.18 s / 2.47 s | 0 / 20 | 20/20 (100%) | 2.18 s / 2.47 s | 1 / 1 | – |
-| reopened +30m, domestic provider (after the dial above) | cone/cone | 20/20 (100%) | 1.31 s / 1.56 s | 20 / 0 | 20/20 (100%) | 1.31 s / 1.56 s | 1 / 1 | – |
-| reopened +30m, domestic provider (after the dial above) | cgnat-block/random | 20/20 (100%) | 2.19 s / 2.78 s | 0 / 20 | 20/20 (100%) | 2.19 s / 2.78 s | 1 / 1 | – |
+| cut +1h, caller restarts from a pre-cut snapshot | cone/cone | 20/20 (100%) | 515 ms / 590 ms | 20 / 0 | 20/20 (100%) | 515 ms / 590 ms | 1 / 1 | – |
+| cut +1h, caller restarts from a pre-cut snapshot | cgnat-block/random | 20/20 (100%) | 702 ms / 791 ms | 0 / 20 | 20/20 (100%) | 702 ms / 791 ms | 1 / 1 | – |
+| cut +3h, domestic provider | cone/cone | 20/20 (100%) | 539 ms / 584 ms | 20 / 0 | 20/20 (100%) | 539 ms / 584 ms | 1 / 1 | – |
+| cut +3h, domestic provider | cgnat-block/random | 20/20 (100%) | 658 ms / 762 ms | 0 / 20 | 20/20 (100%) | 658 ms / 762 ms | 1 / 1 | – |
+| reopened +1m, provider abroad | cone/cone | 0/20 (0%) | – | 0 / 0 | 20/20 (100%) | 7.01 s / 10.86 s | 5 / 8 | signal: dht: provider record not found ×20 |
+| reopened +1m, provider abroad | cgnat-block/random | 0/20 (0%) | – | 0 / 0 | 20/20 (100%) | 9.99 s / 10.62 s | 7 / 7 | signal: dht: provider record not found ×20 |
+| reopened +5m, provider abroad | cone/cone | 20/20 (100%) | 1.42 s / 1.67 s | 20 / 0 | 20/20 (100%) | 1.42 s / 1.67 s | 1 / 1 | – |
+| reopened +5m, provider abroad | cgnat-block/random | 20/20 (100%) | 2.16 s / 2.36 s | 0 / 20 | 20/20 (100%) | 2.16 s / 2.36 s | 1 / 1 | – |
+| reopened +30m, provider abroad | cone/cone | 20/20 (100%) | 1.42 s / 1.63 s | 20 / 0 | 20/20 (100%) | 1.42 s / 1.63 s | 1 / 1 | – |
+| reopened +30m, provider abroad | cgnat-block/random | 20/20 (100%) | 2.19 s / 2.38 s | 0 / 20 | 20/20 (100%) | 2.19 s / 2.38 s | 1 / 1 | – |
+| reopened +30m, domestic provider (after the dial above) | cone/cone | 20/20 (100%) | 1.16 s / 1.48 s | 20 / 0 | 20/20 (100%) | 1.16 s / 1.48 s | 1 / 1 | – |
+| reopened +30m, domestic provider (after the dial above) | cgnat-block/random | 20/20 (100%) | 2.19 s / 2.83 s | 0 / 20 | 20/20 (100%) | 2.19 s / 2.83 s | 1 / 1 | – |
 
 **Recovery**
 
 | Condition | NAT (provider/caller) | Recovered | Time to recover p50 / p95 |
 |---|---|---|---|
 | cut: caller phone enters isolation mode | cone/cone | 20/20 (100%) | 180.59 s / 184.64 s |
-| cut: caller phone enters isolation mode | cgnat-block/random | 20/20 (100%) | 183.12 s / 183.98 s |
-| reopened: caller phone leaves isolation mode | cone/cone | 20/20 (100%) | 65.04 s / 69.07 s |
-| reopened: caller phone leaves isolation mode | cgnat-block/random | 20/20 (100%) | 67.38 s / 68.27 s |
+| cut: caller phone enters isolation mode | cgnat-block/random | 20/20 (100%) | 183.24 s / 184.09 s |
+| reopened: caller phone leaves isolation mode | cone/cone | 20/20 (100%) | 65.03 s / 69.02 s |
+| reopened: caller phone leaves isolation mode | cgnat-block/random | 20/20 (100%) | 67.55 s / 68.43 s |
 <!-- end generated: partition -->
 
 Reading:
@@ -365,12 +373,12 @@ Reading:
 - **Domestic peers keep working.** Every dial between the two phones at
   home connected on the first attempt at 1 minute, 10 minutes, 1 hour and 3
   hours after the cut. One minute after the cut, discovery was slower
-  (median 1.3 to 1.4 seconds, p95 up to 4.2 seconds), which is consistent
+  (median about 1.3 seconds, p95 up to 4.3 seconds), which is consistent
   with lookups still trying contacts abroad. From 10 minutes on it was
   faster than before the cut, when some hops crossed the slower border
   links.
 - **Isolation mode** began a median of 181 to 183 seconds after the cut on
-  the caller phone, and ended a median of 65 to 67 seconds after the border
+  the caller phone, and ended a median of 65 to 68 seconds after the border
   reopened.
 - **A snapshot is what lets a phone rejoin.** A phone that restarted an hour
   into the cut, on a new address, rejoined from the contacts it had saved
@@ -380,7 +388,7 @@ Reading:
 - **A provider abroad** is unreachable during the cut, as it must be. One
   minute after reopening, the first dial failed in every trial (`provider
   record not found`), and redialing reached the provider within a median of
-  6.9 to 9.9 seconds. At 5 and 30 minutes the first dial connected in every
+  7.0 to 10.0 seconds. At 5 and 30 minutes the first dial connected in every
   trial.
 
 ### 4. Seed loss
@@ -482,9 +490,9 @@ WARREN_VALIDATION_SEEDS=20 WARREN_VALIDATION_OUT=$PWD/docs/validation \
 | provider changes address | cone/cone | 20/20 (100%) | 529 ms / 620 ms | 20 / 0 | 20/20 (100%) | 529 ms / 620 ms | 1 / 1 | – |
 | provider changes address | cgnat-block/random | 20/20 (100%) | 677 ms / 744 ms | 0 / 20 | 20/20 (100%) | 677 ms / 744 ms | 1 / 1 | – |
 | caller changes address | cone/cone | 20/20 (100%) | 507 ms / 627 ms | 20 / 0 | 20/20 (100%) | 507 ms / 627 ms | 1 / 1 | – |
-| caller changes address | cgnat-block/random | 20/20 (100%) | 3.52 s / 3.59 s | 0 / 20 | 20/20 (100%) | 3.52 s / 3.59 s | 1 / 1 | – |
+| caller changes address | cgnat-block/random | 20/20 (100%) | 3.54 s / 3.60 s | 0 / 20 | 20/20 (100%) | 3.54 s / 3.60 s | 1 / 1 | – |
 | both change address | cone/cone | 20/20 (100%) | 529 ms / 587 ms | 20 / 0 | 20/20 (100%) | 529 ms / 587 ms | 1 / 1 | – |
-| both change address | cgnat-block/random | 20/20 (100%) | 3.53 s / 3.60 s | 0 / 20 | 20/20 (100%) | 3.53 s / 3.60 s | 1 / 1 | – |
+| both change address | cgnat-block/random | 20/20 (100%) | 3.53 s / 3.61 s | 0 / 20 | 20/20 (100%) | 3.53 s / 3.61 s | 1 / 1 | – |
 | provider changes address, Rebound not called | cone/cone | 6/20 (30%) | 8.59 s / 12.66 s | 6 / 0 | 20/20 (100%) | 17.81 s / 29.75 s | 2 / 2 | signal: dht: no holder delivered an answer ×14 |
 | provider changes address, Rebound not called | cgnat-block/random | 8/20 (40%) | 12.70 s / 12.77 s | 0 / 8 | 20/20 (100%) | 17.93 s / 26.11 s | 2 / 2 | signal: dht: no holder delivered an answer ×12 |
 
@@ -495,9 +503,9 @@ WARREN_VALIDATION_SEEDS=20 WARREN_VALIDATION_OUT=$PWD/docs/validation \
 | provider changes address | cone/cone | 20/20 (100%) | 1.53 s / 1.62 s |
 | provider changes address | cgnat-block/random | 20/20 (100%) | 1.68 s / 1.74 s |
 | caller changes address | cone/cone | 20/20 (100%) | 1.51 s / 1.63 s |
-| caller changes address | cgnat-block/random | 20/20 (100%) | 4.53 s / 4.59 s |
+| caller changes address | cgnat-block/random | 20/20 (100%) | 4.54 s / 4.60 s |
 | both change address | cone/cone | 20/20 (100%) | 1.53 s / 1.59 s |
-| both change address | cgnat-block/random | 20/20 (100%) | 4.53 s / 4.60 s |
+| both change address | cgnat-block/random | 20/20 (100%) | 4.53 s / 4.61 s |
 | provider changes address, Rebound not called | cone/cone | 20/20 (100%) | 18.81 s / 30.75 s |
 | provider changes address, Rebound not called | cgnat-block/random | 20/20 (100%) | 18.93 s / 27.11 s |
 <!-- end generated: rebind -->

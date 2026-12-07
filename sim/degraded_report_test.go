@@ -274,7 +274,8 @@ var summaryRows = []struct {
 	{"All seeds offline, phones already joined", "seedloss", []string{seedLossVariants[1]}},
 	{"All seeds offline, cold start from the seed list", "seedloss", []string{seedLossVariants[2]}},
 	{"All seeds offline, restart from a saved snapshot", "seedloss", []string{seedLossVariants[3]}},
-	{"Provider, caller or both change address", "rebind", rebindVariants[:3]},
+	{"Provider, caller or both change address, `Rebound` called", "rebind", rebindVariants[:3]},
+	{"Provider changes address, `Rebound` not called", "rebind", rebindVariants[3:]},
 }
 
 func summaryTable(byScenario map[string][]trial) (string, error) {

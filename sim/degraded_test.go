@@ -169,6 +169,13 @@ func newVWorld(seed uint64, home, abroad, nseeds int, shutdown bool, settle time
 		}
 	}
 	w.s.OnPunch = func(ss *Session, e punch.Event) {
+		// punch.Runner stops reading once Punch returns, so a session that
+		// has connected or failed answers nothing more: not a retried
+		// nomination, not a relay probe. Its final sends are already out.
+		switch e.(type) {
+		case punch.Connected, punch.Failed:
+			ss.Closed = true
+		}
 		if w.onPunch != nil {
 			w.onPunch(ss, e)
 		}
@@ -261,7 +268,10 @@ func (w *vworld) bootstrap(n *Node) (measure, int) {
 }
 
 // announce starts listening under priv and measures the time until the
-// first holder has taken the provider's record.
+// provider has a holder for its record. The node adopts holders when a
+// publication completes: every put of the record acknowledged or timed out,
+// and at least one acknowledged. So this is not the time of the first
+// acknowledgment, and under loss it can include another put's timeout.
 func (w *vworld) announce(n *Node, seed uint64) (measure, [32]byte) {
 	priv := key(fmt.Sprint("provider ", seed, " ", n.Addr))
 	t0 := w.s.Now
@@ -897,14 +907,47 @@ func TestReaddress(t *testing.T) {
 		}()
 		w.s.Readdress(p, other.Addr.Addr(), p.Local, phoneNATs[0].cfg)
 	}()
-	if w.s.byIP[other.Addr.Addr()] != other || w.s.byIP[p.Addr.Addr()] != p {
+	// So is a router's, which is indexed by address and port rather than IP.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("Readdress onto a router's public IP did not panic")
+			}
+		}()
+		w.s.Readdress(p, w.home[0].Addr.Addr(), p.Local, phoneNATs[0].cfg)
+	}()
+	moved := p.Addr.Addr()
+	if w.s.byIP[other.Addr.Addr()] != other || w.s.byIP[moved] != p || w.s.byAddr[w.home[0].Addr] != w.home[0] {
 		t.Fatal("a refused Readdress changed who holds an address")
 	}
+	// Rebound forgets every earlier reflection, so one that reports the new
+	// public IP is a reply that reached the phone at its new address.
 	w.s.Do(p, func(now time.Time) { p.DHT.Rebound(now) })
-	delivered := w.s.Delivered
 	w.run(time.Minute)
-	if p.NAT.Mappings() == 0 || w.s.Delivered == delivered {
-		t.Fatal("phone exchanged nothing from its new address")
+	if !slices.ContainsFunc(p.DHT.Reflections(), func(r dht.Reflection) bool { return r.Mapped.Addr() == moved }) {
+		t.Fatalf("no reply reached the phone at its new address: reflections %v", p.DHT.Reflections())
+	}
+}
+
+// A closed session's sockets take nothing more, and an open one's still do.
+func TestClosedSessionReceivesNothing(t *testing.T) {
+	w := newVWorld(1, 20, 0, 2, false, 2*time.Minute)
+	reflected := map[*Session]bool{}
+	w.onPunch = func(ss *Session, e punch.Event) {
+		if _, ok := e.(punch.Reflected); ok {
+			reflected[ss] = true
+		}
+	}
+	n := w.addPhone(phoneNATs[0], true) // only a host behind a NAT is routed to by port
+	open := w.s.Attach(n, punch.New(punch.Config{Secret: make([]byte, 32), Rand: w.s.Rand()}))
+	closed := w.s.Attach(n, punch.New(punch.Config{Secret: make([]byte, 32), Rand: w.s.Rand()}))
+	for _, ss := range []*Session{open, closed} {
+		w.s.DoSession(ss, func(time.Time) { ss.Punch.Reflect([]netip.AddrPort{w.home[0].Addr}) })
+	}
+	closed.Closed = true
+	w.run(time.Second)
+	if !reflected[open] || reflected[closed] {
+		t.Fatalf("reflection reached the open session: %v, the closed one: %v", reflected[open], reflected[closed])
 	}
 }
 
