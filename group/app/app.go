@@ -555,8 +555,17 @@ func (s *guardedStore) Delete(id content.ID) error {
 	if own {
 		// Sealed here: once the group has left, nothing can announce it and
 		// nobody else holds it (its key is random). A stranded group's node
-		// runs on, so its deletes stay fenced (the blob is left).
-		err = s.fence.writeOrLeft(op)
+		// runs on, so its deletes stay fenced (the blob is left). Checked
+		// again under the fence: announced since, it's fenced as any other.
+		err = s.fence.writeOrLeft(func() error {
+			s.mu.Lock()
+			still := s.sealed[id]
+			s.mu.Unlock()
+			if !still && s.fence.closed {
+				return ErrClosed
+			}
+			return op()
+		})
 	} else {
 		err = s.fence.write(op)
 	}
