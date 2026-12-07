@@ -35,7 +35,8 @@ import (
 var ErrClosed = errors.New("endpoint: closed")
 
 // Config configures an Endpoint. Only DHT (with its ID) and DHTAddr are
-// needed; a zero value elsewhere means the default.
+// needed, and DHT6 as well when DHTAddr6 is set; a zero value elsewhere
+// means the default.
 type Config struct {
 	// DHT configures the IPv4 DHT node: its ID, its community, whether it
 	// is read-only.
@@ -49,8 +50,9 @@ type Config struct {
 	// per-family nodes, and connections race IPv6 against IPv4. DataIP6
 	// is the IP IPv6 data sockets bind on.
 	DHTAddr6 string
-	// DHT6 configures the IPv6 DHT node. Its ID differs from DHT's, since
-	// a BEP 42 ID derives from that family's external address.
+	// DHT6 configures the IPv6 DHT node, and nothing in it is taken from
+	// DHT: set its community and the rest as well. Its ID differs from
+	// DHT's, since a BEP 42 ID derives from that family's external address.
 	DHT6 dht.Config
 	// DataIP6 is the IP IPv6 data sockets bind on; empty means all
 	// interfaces.

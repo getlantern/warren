@@ -59,7 +59,14 @@ func TestIntegrationSnippets(t *testing.T) {
 		l = strings.TrimSuffix(l, "\r") // a CRLF checkout
 		trimmed := strings.TrimSpace(l)
 		fence := strings.HasPrefix(trimmed, "```")
+		info := strings.TrimSpace(strings.TrimPrefix(trimmed, "```")) // what follows a fence's backticks
 		switch {
+		case fence && strings.HasPrefix(info, "`"):
+			t.Fatalf("integration.md:%d: a fence of more than three backticks, which this test doesn't read", i+1)
+		case (in || other) && fence && info != "":
+			// Markdown closes a fence only on backticks alone, so it would
+			// keep this one open and render what follows as code.
+			t.Fatalf("integration.md:%d: %q inside the fence opened on line %d doesn't close it", i+1, trimmed, opened)
 		case other:
 			other = !fence
 		case in && fence:
@@ -78,7 +85,10 @@ func TestIntegrationSnippets(t *testing.T) {
 			t.Fatalf("integration.md:%d: a ~~~ fence, which this test doesn't read: use ```", i+1)
 		case fence && l != trimmed:
 			t.Fatalf("integration.md:%d: an indented fence, which this test doesn't read", i+1)
-		case fence && strings.TrimSpace(strings.TrimPrefix(l, "```")) != "go":
+		case fence && info != "go":
+			if w := strings.Fields(strings.ToLower(info)); len(w) > 0 && (w[0] == "go" || w[0] == "golang") {
+				t.Fatalf("integration.md:%d: a Go fence opened with %q, which this test doesn't read: use ```go", i+1, trimmed)
+			}
 			if source != "" {
 				t.Fatalf("integration.md:%d: a marker for %s above a fence that isn't Go", i+1, source)
 			}

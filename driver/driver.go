@@ -111,8 +111,10 @@ func (n *Node) SetTap(f Tap) {
 
 // ErrUnknownSession is returned by Answer for a session this node isn't
 // tracking: one no node delivered, or one since evicted. For a session it
-// tracks that was answered already or has expired, Answer returns the
-// underlying node's error, dht.ErrUnknownSession, a different value.
+// tracks, Answer returns the underlying node's error: dht.ErrUnknownSession,
+// a different value, for one answered already, expired, or under a key no
+// longer listened for, and dht.ErrNotListening once that node listens under
+// no key at all.
 var ErrUnknownSession = errors.New("driver: unknown signaling session")
 
 // Listen binds an IPv4 UDP socket (e.g. ":6881" or "127.0.0.1:0") and starts

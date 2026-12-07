@@ -99,7 +99,9 @@ type Config struct {
 	// (DESIGN.md, *Lookup parallelism*).
 	MaxCandidates int
 	// MaxTransactions bounds the queries the node has unanswered at once;
-	// zero means room for every lookup's, at least 512.
+	// zero means room for every lookup's (MaxLookups times MaxInflight,
+	// and some over), at least 512. Set or not, it is at most 32768,
+	// which a large MaxLookups can exceed.
 	MaxTransactions int
 	// MaxItems bounds the items the node stores for others; zero means
 	// 4096.

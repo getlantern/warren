@@ -70,6 +70,30 @@ func startHost() (*node.Host, error) {
 	})
 }
 
+// inviteAnnounced waits until the record h publishes for iv in the current
+// period has reached at least one holder, which is when a joiner can first
+// find it.
+func inviteAnnounced(ctx context.Context, h *node.Host, iv join.Invite) error {
+	for {
+		listener, err := iv.Listener(keys.PeriodOf(time.Now()))
+		if err != nil {
+			return err
+		}
+		var holders int
+		if err := h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { holders = len(d.HoldersFor(listener)) }); err != nil {
+			return err
+		}
+		if holders > 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 // A group's owner issues an invite link, and a newcomer who has nothing but
 // the link joins: the link carries the group's name, the key to call the
 // owner under, and bootstrap hints, but no group secret.
@@ -134,6 +158,14 @@ func ExampleHost_JoinByInvite() {
 		return
 	}
 	link := issued.Invite.Link() // hand this over out of band: a message, a QR code
+
+	// Invite returns before the invite's record has reached the DHT, and a
+	// join finds no one to call until it has. A link passed by hand takes
+	// far longer than that; this example, which uses it at once, waits.
+	if err := inviteAnnounced(ctx, ownerHost, issued.Invite); err != nil {
+		fmt.Println("announce:", err)
+		return
+	}
 
 	// The newcomer has only the link. Its host isn't bootstrapped:
 	// JoinByInvite does that from the link's hints.

@@ -596,6 +596,12 @@ A group's owner issues a link:
 	link := issued.Invite.Link() // hand this over out of band: a message, a QR code
 ```
 
+`Invite` returns once the node listens for the invite, before the invite's
+record has reached the DHT. A join attempted in that moment fails with
+`node.ErrNoListener`. A link passed by hand arrives long after, but a test
+that joins at once should wait, as the example does with
+`dht.Node.HoldersFor`.
+
 The newcomer, who has only the link, joins. Its host has not been
 bootstrapped: `JoinByInvite` does that from the hints:
 
@@ -828,10 +834,17 @@ works. Call `Endpoint.Rebind` from the platform's notification: iOS
 	fmt.Println("rebound")
 ```
 
-`Rebind` keeps routing tables and stored records. Outbound connections
-migrate: each punches a fresh path and moves onto it, and hysteria2 streams
-above carry on. An inbound connection can't migrate itself and resumes when
-its caller does.
+`Rebind` keeps the node's ID along with its routing tables and stored
+records. That suits a read-only device, which is in nobody's routing table.
+It doesn't suit a router whose public IP has changed: its ID was made for
+the old address, and members won't admit it to their community routing
+tables under it (see *Bootstrap snapshots*). Close such a router and start
+it again with an ID made by `Key.NewID` for the new address, passing its
+saved contacts to `Rejoin`.
+
+Outbound connections migrate: each punches a fresh path and moves onto it,
+and hysteria2 streams above carry on. An inbound connection can't migrate
+itself and resumes when its caller does.
 
 Where the platform reports nothing, `WatchNetwork` polls instead:
 

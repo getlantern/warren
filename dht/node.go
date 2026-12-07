@@ -14,8 +14,11 @@ import (
 )
 
 var (
-	// ErrBusy means the node is at its bound on concurrent lookups
-	// (Config.MaxLookups).
+	// ErrBusy means the node is at a bound of its own, and the operation
+	// can be tried again: its bound on concurrent lookups
+	// (Config.MaxLookups), or, for a Signal, on unanswered queries
+	// (Config.MaxTransactions), which stayed full while its offers waited
+	// to be sent.
 	ErrBusy = errors.New("dht: too many concurrent operations")
 	// ErrTooLarge is returned for a value over MaxValueSize.
 	ErrTooLarge = errors.New("dht: value exceeds 1000 bytes")
