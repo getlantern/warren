@@ -165,9 +165,13 @@ func summarize(trials []trial) string {
 			if len(stages) > 0 {
 				failed = strings.Join(stages, "; ")
 			}
-			slices.Sort(g.dials)
+			dials := "–"
+			if len(g.dials) > 0 {
+				slices.Sort(g.dials)
+				dials = fmt.Sprintf("%d / %d", g.dials[(len(g.dials)-1)/2], g.dials[len(g.dials)-1])
+			}
 			return []string{g.connect.rate(), g.connect.spread(), fmt.Sprintf("%d / %d", g.direct, g.relayed),
-				g.redial.rate(), g.redial.spread(), fmt.Sprintf("%d / %d", g.dials[(len(g.dials)-1)/2], g.dials[len(g.dials)-1]), failed}
+				g.redial.rate(), g.redial.spread(), dials, failed}
 		})
 	table("Recovery", "Recovered | Time to recover p50 / p95",
 		func(g *group) bool { return g.recovery.n > 0 },
@@ -189,23 +193,58 @@ func readTrials(path string) ([]trial, error) {
 		return nil, fmt.Errorf("%s: unexpected header", path)
 	}
 	var out []trial
-	for _, r := range rows[1:] {
+	for line, r := range rows[1:] {
+		var bad error
+		fail := func(name, why string) {
+			if bad == nil {
+				bad = fmt.Errorf("%s: row %d: %s %q: %s", path, line+2, name, r[slices.Index(trialHeader, name)], why)
+			}
+		}
 		col := func(name string) string { return r[slices.Index(trialHeader, name)] }
+		// count reads an optional non-negative integer; blank is zero.
+		count := func(name string) int {
+			if col(name) == "" {
+				return 0
+			}
+			n, err := strconv.Atoi(col(name))
+			if err != nil || n < 0 {
+				fail(name, "not a count")
+			}
+			return n
+		}
 		m := func(name string) measure {
-			if col(name+"_ok") == "" {
+			ok, ms := col(name+"_ok"), col(name+"_ms")
+			switch {
+			case ok == "" && ms == "":
+				return measure{}
+			case ok == "0" && ms == "":
+				return measure{have: true}
+			case ok != "1":
+				fail(name+"_ok", "want 1, 0 or blank, and no time unless 1")
 				return measure{}
 			}
-			ms, _ := strconv.ParseInt(col(name+"_ms"), 10, 64)
-			return measure{have: true, ok: col(name+"_ok") == "1", took: time.Duration(ms) * time.Millisecond}
+			v, err := strconv.ParseInt(ms, 10, 64)
+			if err != nil || v < 0 {
+				fail(name+"_ms", "not a duration in milliseconds")
+			}
+			return measure{have: true, ok: true, took: time.Duration(v) * time.Millisecond}
 		}
 		t := trial{scenario: col("scenario"), condition: col("condition"), nat: col("nat"),
 			providerJoin: m("provider_join"), callerJoin: m("caller_join"), announce: m("announce"),
 			discover: m("discover"), connect: m("connect"), redial: m("redial"), recovery: m("recovery"),
-			relayed: col("relayed") == "1", strategy: col("strategy"), stage: col("failure_stage")}
-		t.seed, _ = strconv.ParseUint(col("seed"), 10, 64)
-		t.providerJoinCalls, _ = strconv.Atoi(col("provider_join_calls"))
-		t.callerJoinCalls, _ = strconv.Atoi(col("caller_join_calls"))
-		t.dials, _ = strconv.Atoi(col("dials"))
+			relayed: col("relayed") == "1", strategy: col("strategy"), stage: col("failure_stage"),
+			providerJoinCalls: count("provider_join_calls"), callerJoinCalls: count("caller_join_calls"), dials: count("dials")}
+		seed, err := strconv.ParseUint(col("seed"), 10, 64)
+		if err != nil {
+			fail("seed", "not a seed")
+		}
+		t.seed = seed
+		if col("relayed") != "" && col("relayed") != "0" && col("relayed") != "1" {
+			fail("relayed", "want 1, 0 or blank")
+		}
+		if bad != nil {
+			return nil, bad
+		}
 		out = append(out, t)
 	}
 	return out, nil
@@ -300,5 +339,42 @@ func TestValidationDocMatchesData(t *testing.T) {
 		if err := os.WriteFile(validationDoc, []byte(doc), 0o644); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// A damaged cell is an error, not a zero, and a scenario with no dial
+// counts still summarizes.
+func TestReadTrialsRejectsDamage(t *testing.T) {
+	good := trial{scenario: "s", condition: "c", nat: "n", seed: 1, connect: took(true, time.Second), dials: 1}.record()
+	write := func(mutate func(r []string)) string {
+		r := slices.Clone(good)
+		mutate(r)
+		path := t.TempDir() + "/t.csv"
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cw := csv.NewWriter(f)
+		cw.Write(trialHeader)
+		cw.Write(r)
+		cw.Flush()
+		f.Close()
+		return path
+	}
+	col := func(name string) int { return slices.Index(trialHeader, name) }
+	trials, err := readTrials(write(func([]string) {}))
+	if err != nil || len(trials) != 1 || !slices.Equal(trials[0].record(), good) {
+		t.Fatalf("a sound row read back as %v, %v", trials, err)
+	}
+	for _, c := range []struct{ name, value string }{
+		{"connect_ms", "1s"}, {"connect_ok", "yes"}, {"dials", "x"}, {"seed", ""}, {"relayed", "2"}, {"connect_ms", ""},
+	} {
+		if _, err := readTrials(write(func(r []string) { r[col(c.name)] = c.value })); err == nil {
+			t.Errorf("%s=%q was accepted", c.name, c.value)
+		}
+	}
+	noDials := trial{scenario: "s", condition: "c", nat: "n", seed: 1, connect: took(true, time.Second)}
+	if out := summarize([]trial{noDials}); !strings.Contains(out, "| – | – |") {
+		t.Errorf("a trial with no dial count summarized to:\n%s", out)
 	}
 }

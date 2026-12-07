@@ -115,6 +115,9 @@ func (s *Sim) Readdress(n *Node, public netip.Addr, local netip.AddrPort, nat NA
 	if n.NAT == nil {
 		panic("sim: Readdress is for hosts behind a NAT")
 	}
+	if other := s.byIP[public]; other != nil && other != n {
+		panic("sim: Readdress to a public IP another host holds")
+	}
 	delete(s.byIP, n.Addr.Addr())
 	nat.Public = public
 	n.Addr = netip.AddrPortFrom(public, local.Port())

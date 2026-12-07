@@ -44,6 +44,8 @@ const (
 	joinRetry   = 10 * time.Second
 	redialCap   = 60 * time.Second
 	redialPause = time.Second
+	// maxDialsPerPhone is how many dials a simulated phone has ports for.
+	maxDialsPerPhone = 190
 	// joinContacts is how many community contacts count as joined: a dial
 	// reflects off three.
 	joinContacts = 3
@@ -80,6 +82,10 @@ type trial struct {
 	redial                             measure
 	dials                              int
 	recovery                           measure
+	// abort is set when the harness, not the library, cut the trial short:
+	// its numbers are not a measurement, and the sweep fails instead of
+	// writing them.
+	abort string
 }
 
 var trialHeader = []string{
@@ -303,6 +309,7 @@ func (w *vworld) dial(caller, provider *Node, providerKey [32]byte) dial {
 		callerOffer                  punch.Offer
 		op                           dht.OpID
 		reflected, signalFailed      bool
+		badAnswer                    bool
 		connectedC, connectedP       bool
 		failedC, failedP             bool
 		signaled, answered, complete time.Time
@@ -349,13 +356,16 @@ func (w *vworld) dial(caller, provider *Node, providerKey [32]byte) dial {
 			s.DoSession(ps, func(time.Time) { ps.Punch.Reflect(refl) })
 			s.At(s.Now.Add(gatherWait), reply)
 		case dht.Answered:
-			if n == caller && e.Op == op && answered.IsZero() {
-				answered = s.Now
-				if o, err := punch.UnmarshalOffer(e.Payload); err == nil {
-					s.DoSession(cs, func(now time.Time) { cs.Punch.Start(now, o) })
-				} else {
-					failedC = true
+			if n == caller && e.Op == op && answered.IsZero() && !badAnswer {
+				o, err := punch.UnmarshalOffer(e.Payload)
+				if err != nil {
+					// An answer that doesn't decode located nobody.
+					badAnswer = true
+					res.stage = "signal: bad answer"
+					return
 				}
+				answered = s.Now
+				s.DoSession(cs, func(now time.Time) { cs.Punch.Start(now, o) })
 			}
 		case dht.SignalFailed:
 			if n == caller && e.Op == op {
@@ -411,9 +421,9 @@ func (w *vworld) dial(caller, provider *Node, providerKey [32]byte) dial {
 		res.discover, res.connect = took(false, 0), took(false, 0)
 		return res
 	}
-	w.until(signalCap, func() bool { return !answered.IsZero() || signalFailed })
+	w.until(signalCap, func() bool { return !answered.IsZero() || signalFailed || badAnswer })
 	if answered.IsZero() {
-		if !signalFailed {
+		if !signalFailed && !badAnswer {
 			res.stage = "signal: no result within the harness cap"
 		}
 		res.discover, res.connect = took(false, 0), took(false, 0)
@@ -442,8 +452,11 @@ func (w *vworld) redial(t *trial, caller, provider *Node, providerKey [32]byte, 
 	began := w.s.Now
 	t.redial = took(false, 0)
 	for w.s.Now.Sub(began) < limit {
-		if len(caller.sessions) >= 190 || len(provider.sessions) >= 190 {
-			panic("sim: a phone is out of data-socket ports for another dial")
+		// Each dial takes 128 fresh ports on both phones, from 40000 up,
+		// and the simulator never releases them.
+		if len(caller.sessions) >= maxDialsPerPhone || len(provider.sessions) >= maxDialsPerPhone {
+			t.abort = "a phone is out of data-socket ports for another dial"
+			return
 		}
 		at := w.s.Now
 		d := w.dial(caller, provider, providerKey)
@@ -632,10 +645,19 @@ func runPartition(seed uint64, pair [2]int, homeRouters, abroadRouters int) []tr
 	w.run(2 * time.Minute)
 	snapshot := caller.DHT.Snapshot()
 
-	isolated := map[bool]time.Time{}
+	// entered is the caller phone's first move into isolation mode after
+	// the cut, and left its first move out of it after the reopening.
+	var cut, reopened, entered, left time.Time
 	watch := func(n *Node, e dht.Event) {
-		if c, ok := e.(dht.IsolationChanged); ok && n == caller {
-			isolated[c.Isolated] = w.s.Now
+		c, ok := e.(dht.IsolationChanged)
+		if !ok || n != caller {
+			return
+		}
+		switch {
+		case c.Isolated && !cut.IsZero() && reopened.IsZero() && entered.IsZero():
+			entered = w.s.Now
+		case !c.Isolated && !reopened.IsZero() && left.IsZero():
+			left = w.s.Now
 		}
 	}
 	w.s.OnEvent = func(n *Node, e dht.Event) {
@@ -654,7 +676,7 @@ func runPartition(seed uint64, pair [2]int, homeRouters, abroadRouters int) []tr
 	dialRow("before the cut, domestic provider", caller, provider, pk)
 	dialRow("before the cut, provider abroad", caller, foreign, fk)
 
-	cut := w.s.Now
+	cut = w.s.Now
 	w.s.Border = true
 	for _, after := range []string{"1m", "10m", "1h"} {
 		d, _ := time.ParseDuration(after)
@@ -663,7 +685,7 @@ func runPartition(seed uint64, pair [2]int, homeRouters, abroadRouters int) []tr
 	}
 	dialRow("cut +1h, provider abroad (unreachable by construction)", caller, foreign, fk)
 	r := row("cut: caller phone enters isolation mode")
-	r.recovery = took(!isolated[true].IsZero(), isolated[true].Sub(cut))
+	r.recovery = took(!entered.IsZero(), entered.Sub(cut))
 
 	// A phone installed during the shutdown knows only the seeds abroad.
 	r = row("cut +1h, new caller cold-starts from the seeds abroad")
@@ -690,9 +712,8 @@ func runPartition(seed uint64, pair [2]int, homeRouters, abroadRouters int) []tr
 	w.s.RunUntil(cut.Add(3 * time.Hour))
 	dialRow("cut +3h, domestic provider", caller, provider, pk)
 
-	reopened := w.s.Now
+	reopened = w.s.Now
 	w.s.Border = false
-	delete(isolated, false)
 	for _, after := range []string{"1m", "5m", "30m"} {
 		d, _ := time.ParseDuration(after)
 		w.s.RunUntil(reopened.Add(d))
@@ -700,7 +721,7 @@ func runPartition(seed uint64, pair [2]int, homeRouters, abroadRouters int) []tr
 	}
 	dialRow("reopened +30m, domestic provider (after the dial above)", caller, provider, pk)
 	r = row("reopened: caller phone leaves isolation mode")
-	r.recovery = took(!isolated[false].IsZero(), isolated[false].Sub(reopened))
+	r.recovery = took(!left.IsZero(), left.Sub(reopened))
 	return out
 }
 
@@ -772,11 +793,13 @@ func writeTrials(t *testing.T, scenario string, trials []trial) {
 // write the raw trials as CSV.
 func TestDegradedConnectivity(t *testing.T) {
 	seeds := validationSeeds(t)
-	full := seeds > 2
+	// Anything written out comes from the full-size border world, however
+	// many seeds were asked for: it is the one the document describes.
+	full := seeds > 2 || os.Getenv("WARREN_VALIDATION_OUT") != ""
 	if testing.Short() && !full {
 		t.Skip("minutes of virtual time per trial")
 	}
-	sweep := func(scenario string, conditions int, run func(c int, seed uint64, pair [2]int) []trial) []trial {
+	sweep := func(t *testing.T, scenario string, conditions int, run func(c int, seed uint64, pair [2]int) []trial) []trial {
 		var jobs []job
 		for c := range conditions {
 			for p, pair := range natPairs {
@@ -789,13 +812,18 @@ func TestDegradedConnectivity(t *testing.T) {
 			}
 		}
 		trials := runJobs(jobs)
+		for _, tr := range trials {
+			if tr.abort != "" {
+				t.Fatalf("%s, %s, %s, seed %d: %s; nothing written", scenario, tr.condition, tr.nat, tr.seed, tr.abort)
+			}
+		}
 		writeTrials(t, scenario, trials)
 		t.Log("\n" + summarize(trials))
 		return trials
 	}
 	t.Run("loss", func(t *testing.T) {
 		t.Parallel()
-		trials := sweep("loss", len(lossConditions), func(c int, seed uint64, pair [2]int) []trial {
+		trials := sweep(t, "loss", len(lossConditions), func(c int, seed uint64, pair [2]int) []trial {
 			return runImpaired("loss", lossConditions[c], seed, pair)
 		})
 		// The healthy network is the control every other row is read against.
@@ -807,17 +835,17 @@ func TestDegradedConnectivity(t *testing.T) {
 	})
 	t.Run("latency", func(t *testing.T) {
 		t.Parallel()
-		sweep("latency", len(latencyConditions), func(c int, seed uint64, pair [2]int) []trial {
+		sweep(t, "latency", len(latencyConditions), func(c int, seed uint64, pair [2]int) []trial {
 			return runImpaired("latency", latencyConditions[c], seed, pair)
 		})
 	})
 	t.Run("seedloss", func(t *testing.T) {
 		t.Parallel()
-		sweep("seedloss", len(seedLossVariants), runSeedLoss)
+		sweep(t, "seedloss", len(seedLossVariants), runSeedLoss)
 	})
 	t.Run("rebind", func(t *testing.T) {
 		t.Parallel()
-		sweep("rebind", len(rebindVariants), runRebind)
+		sweep(t, "rebind", len(rebindVariants), runRebind)
 	})
 	t.Run("partition", func(t *testing.T) {
 		t.Parallel()
@@ -825,7 +853,7 @@ func TestDegradedConnectivity(t *testing.T) {
 		if !full {
 			home, abroad = 30, 60 // the full sweep's world is too slow for every test run
 		}
-		sweep("partition", 1, func(_ int, seed uint64, pair [2]int) []trial {
+		sweep(t, "partition", 1, func(_ int, seed uint64, pair [2]int) []trial {
 			return runPartition(seed, pair, home, abroad)
 		})
 	})
@@ -859,6 +887,19 @@ func TestReaddress(t *testing.T) {
 	if p.NAT.Mappings() != 0 {
 		t.Fatalf("new NAT starts with %d mappings", p.NAT.Mappings())
 	}
+	// Another host's address is refused rather than silently taken over.
+	other := w.addPhone(phoneNATs[0], true)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("Readdress onto another host's public IP did not panic")
+			}
+		}()
+		w.s.Readdress(p, other.Addr.Addr(), p.Local, phoneNATs[0].cfg)
+	}()
+	if w.s.byIP[other.Addr.Addr()] != other || w.s.byIP[p.Addr.Addr()] != p {
+		t.Fatal("a refused Readdress changed who holds an address")
+	}
 	w.s.Do(p, func(now time.Time) { p.DHT.Rebound(now) })
 	delivered := w.s.Delivered
 	w.run(time.Minute)
@@ -879,5 +920,23 @@ func TestDelayHook(t *testing.T) {
 	}
 	if lo < 400*time.Millisecond || hi > 600*time.Millisecond || hi-lo < 150*time.Millisecond {
 		t.Fatalf("one-way delay ranged %v–%v, want it to fill 400–600 ms", lo, hi)
+	}
+}
+
+// A phone with no ports left for another dial ends the trial as aborted,
+// which the sweep refuses to write, rather than panicking in a worker.
+func TestRedialAbortsOutOfPorts(t *testing.T) {
+	w := newVWorld(1, 20, 0, 2, false, 2*time.Minute)
+	provider, caller := w.addPhone(phoneNATs[0], true), w.addPhone(phoneNATs[0], true)
+	w.bootstrap(provider)
+	w.bootstrap(caller)
+	_, pk := w.announce(provider, 1)
+	for range maxDialsPerPhone {
+		w.s.Attach(caller, punch.New(punch.Config{Secret: make([]byte, 32), Rand: w.s.Rand()}))
+	}
+	var tr trial
+	w.redial(&tr, caller, provider, pk, redialCap)
+	if tr.abort == "" || tr.dials != 0 || tr.redial.ok {
+		t.Fatalf("out of ports: abort %q, %d dials, redial %+v", tr.abort, tr.dials, tr.redial)
 	}
 }

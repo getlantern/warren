@@ -126,8 +126,10 @@ address with a fresh NAT.
 | Recovery | Address change: from the change until a connection is up. Border: from the cut or the reopening until the caller phone enters or leaves isolation mode. |
 
 Success rates are counts of trials. Times are over successful trials only,
-as median (p50) and 95th percentile (p95) by nearest rank. With 20 trials
-the p95 is the second-slowest. Join and announce times are read every 10 ms
+as median (p50) and 95th percentile (p95) by nearest rank. Over 20
+successes the p95 is the second-slowest. The join columns pool the provider's
+and the caller's joins, so they have up to 40 samples per row and the p95 is
+then the third-slowest. Join and announce times are read every 10 ms
 of virtual time; discovery and connection times are exact to the millisecond.
 
 ### Policy the harness plays
