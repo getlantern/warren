@@ -1107,3 +1107,53 @@ func TestClosedStoreDeletesOwnSeal(t *testing.T) {
 		t.Fatal("the stranded group's seal is gone")
 	}
 }
+
+// TestCloseWithCallbackWaitingOnHeldGroup: a callback reading its group
+// with no deadline, while app code holds the group across Close, doesn't
+// keep Close from returning: the host closing ends the callback's wait.
+func TestCloseWithCallbackWaitingOnHeldGroup(t *testing.T) {
+	old := drainWait
+	drainWait = 200 * time.Millisecond
+	defer func() { drainWait = old }()
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, rec := open(t, t.TempDir(), seed)
+	a.leaveFor = 300 * time.Millisecond
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	inCallback := make(chan struct{})
+	rec.mu.Lock()
+	rec.hook = func(e Event) {
+		if e.Kind == EventMessage {
+			<-held
+			close(inCallback)
+			_, _ = g.Messages(context.Background()) // waits on the held group
+		}
+	}
+	rec.mu.Unlock()
+	if _, err := g.Post(ctx, []byte("hi")); err != nil { // its event reaches the hook
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(done)
+		_ = g.n.Do(ctx, func(*roster.Roster, *memberlog.Set) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	defer func() { close(release); <-done }()
+	<-inCallback
+	time.Sleep(50 * time.Millisecond) // the callback waits on the held group
+	closed := make(chan error, 1)
+	go func() { closed <- a.Close() }()
+	select {
+	case <-closed:
+	case <-time.After(20 * time.Second):
+		t.Fatal("Close waited on a callback waiting on a held group")
+	}
+}

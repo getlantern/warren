@@ -1368,6 +1368,13 @@ func (n *Node) Do(ctx context.Context, fn func(*roster.Roster, *memberlog.Set) e
 	// rather than waiting on a callback nothing can cancel. While Do waits,
 	// no new session begins, so callers can't starve it (it may be applying
 	// a removal).
+	// The wait also ends with the node's life (ErrLeft once it leaves,
+	// ErrClosed once its host closes), so a caller with no deadline isn't
+	// held forever by whatever holds the group.
+	var ended <-chan struct{}
+	if n.life != nil {
+		ended = n.life.Done()
+	}
 	n.doWaiting.Add(1)
 	for !n.active.CompareAndSwap(false, true) {
 		select {
@@ -1375,6 +1382,9 @@ func (n *Node) Do(ctx context.Context, fn func(*roster.Roster, *memberlog.Set) e
 		case <-ctx.Done():
 			n.doWaiting.Add(-1)
 			return ctx.Err()
+		case <-ended:
+			n.doWaiting.Add(-1)
+			return context.Cause(n.life)
 		}
 	}
 	n.doWaiting.Add(-1)
@@ -1716,12 +1726,11 @@ func (n *Node) SyncAll(ctx context.Context) error {
 			members = append(members, m)
 		}
 	}
-	slices.SortFunc(members, func(a, b keys.PublicKey) int {
-		if c := seen[b].Compare(seen[a]); c != 0 {
-			return c
-		}
-		return slices.Compare(a[:], b[:])
-	})
+	// Ties (members not yet reached) in a fresh random order each sweep: a
+	// fixed one would let the first few, unreachable, spend every sweep's
+	// deadline, and the rest never be tried.
+	rand.Shuffle(len(members), func(i, j int) { members[i], members[j] = members[j], members[i] })
+	slices.SortStableFunc(members, func(a, b keys.PublicKey) int { return seen[b].Compare(seen[a]) })
 	var errs []error
 	for _, m := range members {
 		if err := n.Call(ctx, m); err != nil {

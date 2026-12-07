@@ -1139,3 +1139,36 @@ func TestUnsavedDoesntWait(t *testing.T) {
 		t.Fatal("Unsaved waited for the group")
 	}
 }
+
+// TestDoEndsWithLife: a Do waiting for the group, with no deadline of its
+// own, ends when the node's life does (the host closing under a group
+// something holds), rather than wait on the holder forever.
+func TestDoEndsWithLife(t *testing.T) {
+	x := newGroup(t)
+	h := host(t, network(t, 5))
+	n := x.join(t, h, x.m1, x.r)
+	held, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = n.Do(context.Background(), func(*roster.Roster, *memberlog.Set) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	defer close(release)
+	waiting := make(chan error, 1)
+	go func() {
+		waiting <- n.Do(context.Background(), func(*roster.Roster, *memberlog.Set) error { return nil })
+	}()
+	time.Sleep(50 * time.Millisecond) // waiting on the holder
+	go func() { _ = h.Close() }()
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("a waiting Do after the host closed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a waiting Do outlived the node's life")
+	}
+}
