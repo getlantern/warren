@@ -191,6 +191,7 @@ func post(t *testing.T, n *Node, id *keys.Identity, msg string) {
 }
 
 func TestMembersSyncOverNetwork(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -243,7 +244,22 @@ func TestMembersSyncOverNetwork(t *testing.T) {
 
 func eventually(t *testing.T, msg string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+	eventuallyFor(t, 10*time.Second, msg, ok)
+}
+
+// raceScale is d, or several times it under the race detector, for a test
+// whose limits bound CPU-heavy work (raceEnabled).
+func raceScale(d time.Duration) time.Duration {
+	if raceEnabled {
+		return 5 * d
+	}
+	return d
+}
+
+// eventuallyFor is eventually waiting up to d.
+func eventuallyFor(t *testing.T, d time.Duration, msg string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(d); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal(msg)
 		}
@@ -253,6 +269,7 @@ func eventually(t *testing.T, msg string, ok func() bool) {
 // TestMutualCallsFailFast: two members calling each other at once don't
 // each wait on the other's session until the session times out.
 func TestMutualCallsFailFast(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -282,6 +299,7 @@ func TestMutualCallsFailFast(t *testing.T) {
 // gives up, without waiting out its session or falling back to the sync
 // key.
 func TestBusyCalleeAnswers(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -320,6 +338,7 @@ func TestBusyCalleeAnswers(t *testing.T) {
 // TestNewMemberViaSyncKey: a member the callee hasn't heard of yet isn't
 // answered under its rendezvous key, and gets in under the sync key.
 func TestNewMemberViaSyncKey(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	b := x.join(t, host(t, seed), x.m2, x.r) // before the newcomer's add
@@ -345,6 +364,7 @@ func TestNewMemberViaSyncKey(t *testing.T) {
 
 // TestStrangerRefused: a key the roster doesn't hold reaches no session.
 func TestStrangerRefused(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	b := x.join(t, host(t, seed), x.m2, x.r)
@@ -362,6 +382,7 @@ func TestStrangerRefused(t *testing.T) {
 // TestPublishAndReadDirectory: a member's published liveness is read by
 // another.
 func TestPublishAndReadDirectory(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	fixed := time.Now()
@@ -385,6 +406,7 @@ func TestPublishAndReadDirectory(t *testing.T) {
 // TestTickRotates: a new period adds its next rendezvous key and drops the
 // one two periods back.
 func TestTickRotates(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	now := time.Now()
@@ -426,6 +448,7 @@ func TestTickRotates(t *testing.T) {
 // else; the host routes each check to the group listening under the key
 // called.
 func TestAdmits(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	now := time.Now()
@@ -483,6 +506,7 @@ func TestAdmits(t *testing.T) {
 // TestJoinFailureLeavesNothing: a join that can't listen isn't left on the
 // host.
 func TestJoinFailureLeavesNothing(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -505,6 +529,7 @@ func TestJoinFailureLeavesNothing(t *testing.T) {
 // proves membership holds the group busy only until its admission times
 // out, not for the whole session.
 func TestStalledCallerReleasesGroup(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -562,6 +587,7 @@ func rawStreamTo(t *testing.T, a *Node, from, to *keys.Identity, g keys.Secret, 
 // TestBadPreambleEndsServe: a connection whose stream doesn't open with the
 // preamble isn't kept until the session would have timed out.
 func TestBadPreambleEndsServe(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -580,6 +606,7 @@ func TestBadPreambleEndsServe(t *testing.T) {
 // TestCallDoesntWaitOutASession: a call made while the group is in a
 // session gives up busy rather than waiting for the session's lock.
 func TestCallDoesntWaitOutASession(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	x.join(t, host(t, seed), x.m1, x.r)
@@ -606,6 +633,7 @@ func TestCallDoesntWaitOutASession(t *testing.T) {
 
 // TestCallAfterClose: a closed host places no calls.
 func TestCallAfterClose(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -624,6 +652,7 @@ func TestCallAfterClose(t *testing.T) {
 // TestRotateWithFullListeners: with the endpoint's listener table full, a
 // new period still drops the old keys and takes the new one.
 func TestRotateWithFullListeners(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	now := time.Now()
@@ -654,6 +683,7 @@ func TestRotateWithFullListeners(t *testing.T) {
 // TestSyncAllCarriesOn: SyncAll reaches the members it can even when one
 // doesn't answer, and returns that one's error.
 func TestSyncAllCarriesOn(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -681,6 +711,7 @@ func TestSyncAllCarriesOn(t *testing.T) {
 // TestPublishSightings: a member publishes the members it reached this
 // period, so others see them in the directory though they never published.
 func TestPublishSightings(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	fixed := time.Now()
@@ -707,6 +738,7 @@ func TestPublishSightings(t *testing.T) {
 // TestTwoGroupsOnOneHost: a host routes each call to the group listening
 // under the key called, not just the first group it joined.
 func TestTwoGroupsOnOneHost(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x, y := newGroup(t), newGroup(t) // the same members, two groups
 	h := host(t, seed)
@@ -733,6 +765,7 @@ func TestTwoGroupsOnOneHost(t *testing.T) {
 
 // TestSyncAllOrder: SyncAll calls the members reached most recently first.
 func TestSyncAllOrder(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -763,6 +796,7 @@ func TestSyncAllOrder(t *testing.T) {
 // TestDoWaitsForSession: Do doesn't reach the roster and logs while a
 // session holds them, or while another Do does.
 func TestDoWaitsForSession(t *testing.T) {
+	t.Parallel()
 	n := &Node{cfg: Config{Me: me(2), Group: newGroup(t).g, Roster: copyRoster(t, newGroup(t).r)}}
 	if !n.begin() {
 		t.Fatal("begin")
@@ -799,6 +833,7 @@ func TestDoWaitsForSession(t *testing.T) {
 // TestLingerBounded: linger gives up on a peer that stops reading or never
 // answers, at CallTimeout or when its context ends.
 func TestLingerBounded(t *testing.T) {
+	t.Parallel()
 	n := &Node{cfg: Config{CallTimeout: 200 * time.Millisecond}}
 	bounded := func(name string, d time.Duration, f func()) {
 		t.Helper()
@@ -831,6 +866,7 @@ func TestLingerBounded(t *testing.T) {
 // TestWrongStreamEndsServe: a stream asking for another destination ends
 // the connection at once, rather than keeping it until it goes idle.
 func TestWrongStreamEndsServe(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -848,6 +884,7 @@ func TestWrongStreamEndsServe(t *testing.T) {
 
 // TestJoinTwiceRefused: a host can't join one group as one member twice.
 func TestJoinTwiceRefused(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -869,6 +906,7 @@ func TestJoinTwiceRefused(t *testing.T) {
 // TestDoMakesBusy: while Do holds the roster, a session can't begin (and
 // doesn't wait), and once Do returns, one can.
 func TestDoMakesBusy(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	n := &Node{cfg: Config{Me: me(2), Group: x.g, Roster: copyRoster(t, x.r)}}
 	inDo, release, out := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -905,6 +943,7 @@ func TestDoMakesBusy(t *testing.T) {
 // TestNoFallbackForAbsentMember: a member that isn't listening at all isn't
 // called again under the sync key, which dials the same listener.
 func TestNoFallbackForAbsentMember(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r) // m2 never joins
@@ -922,6 +961,7 @@ func TestNoFallbackForAbsentMember(t *testing.T) {
 // TestDoNotStarved: while a Do waits, no new session begins, so callers
 // keeping the group busy can't hold off the app.
 func TestDoNotStarved(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	n := &Node{cfg: Config{Me: me(2), Group: x.g, Roster: copyRoster(t, x.r)}}
 	if !n.begin() {

@@ -92,6 +92,15 @@ func (x *group) call(t *testing.T, caller, callee *member, callerKey keys.Public
 	return x.callWith(t, caller, callee, callerKey, nil)
 }
 
+// raceScale is d, or several times it under the race detector: a session
+// over thousands of roster operations is CPU-bound (raceEnabled).
+func raceScale(d time.Duration) time.Duration {
+	if raceEnabled {
+		return 5 * d
+	}
+	return d
+}
+
 // callWith is call, the caller signing over callerSecret if set: a proof
 // made for another connection.
 func (x *group) callWith(t *testing.T, caller, callee *member, callerKey keys.PublicKey, callerSecret []byte) (keys.PublicKey, keys.PublicKey, error, error) {
@@ -102,7 +111,7 @@ func (x *group) callWith(t *testing.T, caller, callee *member, callerKey keys.Pu
 	if callerSecret != nil {
 		cs = callerSecret
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), raceScale(10*time.Second))
 	defer cancel()
 	type res struct {
 		peer keys.PublicKey

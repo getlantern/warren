@@ -29,6 +29,7 @@ func rekey(t *testing.T, ctx context.Context, n *Node) {
 // on the old secret under that secret (kept for Grace), and the member
 // follows to the new one.
 func TestRekeyPropagates(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -58,6 +59,7 @@ func TestRekeyPropagates(t *testing.T) {
 // on the old secret and reaches the owner under it, within Grace, getting
 // the rekey.
 func TestOfflineMemberWithinGrace(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -79,6 +81,7 @@ func TestOfflineMemberWithinGrace(t *testing.T) {
 // TestGraceExpires: past Grace, the owner stops listening under the
 // superseded secret and admitting members' keys from it.
 func TestGraceExpires(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	now := time.Now()
@@ -114,6 +117,7 @@ func TestGraceExpires(t *testing.T) {
 // the middle secret for Grace too, so a member admitted while it was
 // current (and holding no other) still reaches it.
 func TestIntermediateSecretKept(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r) // on G0
@@ -165,6 +169,7 @@ func TestIntermediateSecretKept(t *testing.T) {
 // TestJoinTwiceRefusedAfterRekey: once a node follows a rekey, joining the
 // same group as the same member on the new secret is still refused.
 func TestJoinTwiceRefusedAfterRekey(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -182,6 +187,7 @@ func TestJoinTwiceRefusedAfterRekey(t *testing.T) {
 // new secret takes the old secret's listeners, so joins after it still
 // work.
 func TestCurrentSecretTakesPriority(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -215,6 +221,7 @@ func TestCurrentSecretTakesPriority(t *testing.T) {
 // current secret refuses joins rather than hand out a secret it doesn't
 // listen under.
 func TestNoJoinsWithoutCurrentListener(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -236,6 +243,7 @@ func TestNoJoinsWithoutCurrentListener(t *testing.T) {
 // TestDirectoryAfterRekey: after a rekey, members publish to and read the
 // new secret's directory.
 func TestDirectoryAfterRekey(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	fixed := time.Now()
@@ -273,6 +281,7 @@ func TestDirectoryAfterRekey(t *testing.T) {
 // admin demoted concurrently, which the demotion rule drops) adds no
 // listener, though the node can open its secret.
 func TestRejectedRekeyNotListened(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	a2 := me(57)
@@ -321,6 +330,7 @@ func TestRejectedRekeyNotListened(t *testing.T) {
 // intermediate secret while it doesn't yet hold the current one (a rekey
 // made without it, pending a deliver) still keeps the intermediate one.
 func TestIntermediateKeptBeforeCurrentDelivered(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	newcomer := me(58)
@@ -380,6 +390,7 @@ func TestIntermediateKeptBeforeCurrentDelivered(t *testing.T) {
 // TestSightingsPublishedUnderTheirSecret: a member reached under the old
 // secret isn't published as seen under the new one.
 func TestSightingsPublishedUnderTheirSecret(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	fixed := time.Now()
@@ -411,6 +422,7 @@ func TestSightingsPublishedUnderTheirSecret(t *testing.T) {
 // started holds the old secret but doesn't listen under it: the roster's
 // history is past its window, so only a replacement it sees runs one.
 func TestHistoryNotListened(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	old := x.g
@@ -436,6 +448,7 @@ func TestHistoryNotListened(t *testing.T) {
 // once that rekey stops counting (a concurrent demotion of its author
 // arrives), so rejected rekeys can't hold listeners.
 func TestStoppedCountingDropped(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	a2 := me(59)
@@ -497,6 +510,7 @@ func TestStoppedCountingDropped(t *testing.T) {
 // first, whatever order they were kept in, so a full table gives up the
 // one whose window ends soonest.
 func TestSecretsOrderedByWindow(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	n := &Node{current: keys.Secret{9}}
 	n.superseded = []supersededSecret{

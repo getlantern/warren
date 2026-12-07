@@ -49,6 +49,7 @@ func announced(t *testing.T, ctx context.Context, n *Node, from keys.PublicKey, 
 // announcement, with no content stream opened by hand: the fetch's dialing
 // opens one.
 func TestFetch(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -72,6 +73,7 @@ func TestFetch(t *testing.T) {
 // TestOpenStreams: a reader serves a blob's plaintext as it's fetched,
 // from wherever it's sought to.
 func TestOpenStreams(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -111,6 +113,7 @@ func TestOpenStreams(t *testing.T) {
 // TestFetchFromAFetcher: once the publisher has left, a third member
 // fetches the blob from the one that fetched it.
 func TestFetchFromAFetcher(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -145,6 +148,7 @@ func TestFetchFromAFetcher(t *testing.T) {
 // TestReaderClose: closing a reader ends its fetch, and a read after it
 // fails rather than waiting.
 func TestReaderClose(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	b := x.join(t, host(t, seed), x.m2, x.r)
@@ -177,6 +181,7 @@ func TestReaderClose(t *testing.T) {
 // TestFetchRedials: while a fetch runs, a content stream that ends is
 // dialed again.
 func TestFetchRedials(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -212,6 +217,7 @@ func TestFetchRedials(t *testing.T) {
 // TestAnnouncementByAuthor: an announcement is looked for in the author's
 // log the app names; another member's isn't searched.
 func TestAnnouncementByAuthor(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -228,6 +234,7 @@ func TestAnnouncementByAuthor(t *testing.T) {
 // TestAnnouncementAfterRemoval: an announcement past a removal's cutoff
 // isn't found: the logs are brought up to the roster first.
 func TestAnnouncementAfterRemoval(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -251,6 +258,7 @@ func TestAnnouncementAfterRemoval(t *testing.T) {
 // TestLeaveEndsFetches: leaving ends the fetches and readers running, with
 // their dialing, whatever their contexts.
 func TestLeaveEndsFetches(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	b := x.join(t, host(t, seed), x.m2, x.r)
@@ -293,6 +301,7 @@ func TestLeaveEndsFetches(t *testing.T) {
 // (one reached more recently takes its place) has its worker, and stream,
 // ended: no more than the picked number run.
 func TestDialingFollowsPicks(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -349,6 +358,7 @@ func ownAnnouncement(t *testing.T, ctx context.Context, n *Node, id content.ID) 
 // TestOpenHeld: a reader of a blob held already reads it whole: its fetch
 // finishing at once doesn't end the reader.
 func TestOpenHeld(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -370,6 +380,7 @@ func TestOpenHeld(t *testing.T) {
 // TestOpenConflicting: an announcement giving a held blob's ID and key with
 // another size is refused, rather than read cut short.
 func TestOpenConflicting(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -399,6 +410,7 @@ func TestOpenConflicting(t *testing.T) {
 // TestReadAfterClose: a read after Close fails, even within the piece read
 // last.
 func TestReadAfterClose(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -421,6 +433,7 @@ func TestReadAfterClose(t *testing.T) {
 // TestDialingRotates: with more members than picks, fetches bringing
 // nothing rotate the picks, so a holder ranked below reaches the fetch.
 func TestDialingRotates(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	holder := x.join(t, host(t, seed), x.owner, x.r)
@@ -449,6 +462,7 @@ func TestDialingRotates(t *testing.T) {
 // TestDialingRotatesThroughAll: with picks for one at a time, stalls walk
 // the line through every member, so a holder reached last is reached.
 func TestDialingRotatesThroughAll(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	x.admins(t) // me(4) and me(5) join the roster
 	f, err := x.r.Fold()
@@ -486,6 +500,7 @@ func TestDialingRotatesThroughAll(t *testing.T) {
 // size 0 is refused rather than read as empty; a blob that is empty reads
 // as empty.
 func TestOpenZeroSize(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -515,6 +530,7 @@ func TestOpenZeroSize(t *testing.T) {
 // fetch finished fails the read, rather than leaving it waiting for a
 // fetch that has ended.
 func TestReadGoneAfterFetch(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -545,6 +561,7 @@ func TestReadGoneAfterFetch(t *testing.T) {
 // TestServingSwitch: a member started not serving gives a fetch nothing;
 // serving again, the fetch finishes.
 func TestServingSwitch(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.NoServe = true })
@@ -573,6 +590,7 @@ func TestServingSwitch(t *testing.T) {
 // TestBudget: past its budget a member deletes the least recently used of
 // what it fetched, never what it published.
 func TestBudget(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -626,6 +644,7 @@ func TestBudget(t *testing.T) {
 // streams the first opened, rather than each opening connections of its
 // own: a member may open only a few to another a minute.
 func TestFetchesReuseStreams(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -657,6 +676,7 @@ func TestFetchesReuseStreams(t *testing.T) {
 // TestEvictWaitsOutPublishing: no eviction runs while a publish is: what
 // it sealed isn't announced yet, so it would look evictable.
 func TestEvictWaitsOutPublishing(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1 })
@@ -685,6 +705,7 @@ func TestEvictWaitsOutPublishing(t *testing.T) {
 // TestBudgetCountsStoredBytes: a short blob is charged what's stored, not
 // a full piece: within the budget, it's kept.
 func TestBudgetCountsStoredBytes(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1000 })
@@ -704,6 +725,7 @@ func TestBudgetCountsStoredBytes(t *testing.T) {
 // TestReaderCloseEvicts: closing a reader enforces the budget, as a fetch
 // ending does.
 func TestReaderCloseEvicts(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -739,6 +761,7 @@ func TestReaderCloseEvicts(t *testing.T) {
 // TestEvictAskedWhileEvicting: an eviction asked for while one runs is
 // recorded, to run after it.
 func TestEvictAskedWhileEvicting(t *testing.T) {
+	t.Parallel()
 	n := &Node{cfg: Config{Budget: 1, Store: content.NewMemStore()}}
 	n.usage.evicting = true
 	if err := n.evict(context.Background()); err != nil {
@@ -752,6 +775,7 @@ func TestEvictAskedWhileEvicting(t *testing.T) {
 // TestIdleKeepsStreams: while no fetch runs, the streams kept for the next
 // aren't rotated away by the stall rule.
 func TestIdleKeepsStreams(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -780,6 +804,7 @@ func TestIdleKeepsStreams(t *testing.T) {
 // all be told, eviction deletes nothing: any blob might be its only copy of
 // one it published.
 func TestEvictWaitsOutUnknownOwn(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	b := x.joinWith(t, host(t, seed), x.m2, x.r, func(c *Config) { c.Budget = 1 })
@@ -829,6 +854,7 @@ func mirrorGroup(t *testing.T) (*group, *keys.Identity) {
 // TestMirror: a mirror fetches what members hold without being asked, and
 // serves it once its publisher has gone.
 func TestMirror(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x, mk := mirrorGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -858,6 +884,7 @@ func TestMirror(t *testing.T) {
 // TestMirrorBudget: a mirror with room for one blob of two keeps one and
 // doesn't fetch back what it evicted.
 func TestMirrorBudget(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x, mk := mirrorGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -894,6 +921,7 @@ func TestMirrorBudget(t *testing.T) {
 
 // TestMembersDontMirror: a member fetches nothing it isn't asked to.
 func TestMembersDontMirror(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -938,6 +966,7 @@ func listing(t *testing.T, ctx context.Context, h *transfer.Hub, me, p keys.Publ
 // stored, or evicted while what's free of it can't hold them, are left; a
 // partial one isn't.
 func TestMirrorNext(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	store := content.NewMemStore()
@@ -1013,6 +1042,7 @@ func TestMirrorNext(t *testing.T) {
 // TestMirrorFetchStalls: a mirror's fetch of a blob no one serves gives up
 // once nothing new is stored for the stall time.
 func TestMirrorFetchStalls(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x, mk := mirrorGroup(t)
 	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) { c.mirrorStall = 500 * time.Millisecond })
@@ -1042,6 +1072,7 @@ func TestMirrorFetchStalls(t *testing.T) {
 
 // TestIsMirror: a mirror is one only as of a refresh that folded.
 func TestIsMirror(t *testing.T) {
+	t.Parallel()
 	n := &Node{cfg: Config{Me: me(6)}}
 	for _, c := range []struct {
 		v    *rolesView
@@ -1061,6 +1092,7 @@ func TestIsMirror(t *testing.T) {
 // TestFetchedBackForgetsEviction: a blob fetched whole again is no longer
 // counted evicted.
 func TestFetchedBackForgetsEviction(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -1108,6 +1140,7 @@ func TestFetchedBackForgetsEviction(t *testing.T) {
 // room, the oldest down to the bound less a 16th, exactly, ties or not;
 // what was recorded last stays.
 func TestRemember(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	keep := maxFailed - maxFailed/16
 	fill := func(same bool) map[int]time.Time {
@@ -1162,6 +1195,7 @@ func TestRemember(t *testing.T) {
 // by the stall); the stall waits a piece's time at the minimum rate, not
 // just the base stall.
 func TestMirrorTurnEnds(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x, mk := mirrorGroup(t)
 	a := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.Rate = 128 << 10 }) // a piece every 2s
@@ -1204,6 +1238,7 @@ func TestMirrorTurnEnds(t *testing.T) {
 // the fetch as no longer a mirror (not a failure to remember), since it
 // closed the streams too.
 func TestMirrorFetchEndsOnFailedRefresh(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x, mk := mirrorGroup(t)
 	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
@@ -1239,6 +1274,7 @@ func TestMirrorFetchEndsOnFailedRefresh(t *testing.T) {
 // TestMirrorClaim: a mirror's claim on a blob refuses one evicted that
 // what's free of the budget can't hold, and pins one it can.
 func TestMirrorClaim(t *testing.T) {
+	t.Parallel()
 	store := content.NewMemStore()
 	const ps = content.MinPieceSize
 	held := content.Blob{ID: content.ID{1}, Size: ps, PieceSize: ps}
@@ -1269,6 +1305,7 @@ func TestMirrorClaim(t *testing.T) {
 // straight again while another can be, even listed by every peer; with
 // nothing else, it is.
 func TestMirrorNextAfterTurn(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	store := content.NewMemStore()
@@ -1297,6 +1334,7 @@ func TestMirrorNextAfterTurn(t *testing.T) {
 // stall, so a blob no one serves is remembered as failed even when its
 // stall time outlasts the turn.
 func TestMirrorTurnWithoutPieces(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x, mk := mirrorGroup(t)
 	m := x.joinWith(t, host(t, seed), mk, x.r, func(c *Config) {
@@ -1313,6 +1351,7 @@ func TestMirrorTurnWithoutPieces(t *testing.T) {
 // TestMirrorRotate: every mirrorRotate a mirror sends the members it's
 // dialing to the back of the line, progress or not, so others get turns.
 func TestMirrorRotate(t *testing.T) {
+	t.Parallel()
 	n := &Node{}
 	a, b := me(30).Public(), me(31).Public()
 	n.fetcher.dialing = map[keys.PublicKey]*dialWorker{a: nil, b: nil}
@@ -1332,6 +1371,7 @@ func TestMirrorRotate(t *testing.T) {
 // TestMirrorRefetchesDamaged: a blob held whole by count, but with a piece
 // known bad, isn't whole to a mirror: it's fetched again.
 func TestMirrorRefetchesDamaged(t *testing.T) {
+	t.Parallel()
 	store := content.NewMemStore()
 	n := &Node{cfg: Config{Store: store}}
 	n.hub = transfer.New(transfer.Config{Store: store})
@@ -1355,6 +1395,7 @@ func TestMirrorRefetchesDamaged(t *testing.T) {
 // that then stops counting is still its own: past the budget, eviction
 // takes an unrelated blob and keeps it.
 func TestWithheldOwnBlobKept(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	a := x.admins(t)
 	if err := x.expose(x.r); err != nil {
@@ -1414,6 +1455,7 @@ func TestWithheldOwnBlobKept(t *testing.T) {
 // past its budget: its log may lack the announcement of a blob the store
 // holds, published after the backup.
 func TestRestoringEvictsNothing(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	stored := int64(content.PieceLen(content.DefaultPieceSize, content.DefaultPieceSize, 0))
 	n := x.joinWith(t, host(t, network(t, 5)), x.m1, x.r, func(c *Config) { c.Budget, c.Restored = stored, true })
