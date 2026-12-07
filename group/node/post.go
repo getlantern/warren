@@ -58,7 +58,8 @@ func (n *Node) EndRestore(ctx context.Context) error {
 // (Restoring), or the member doesn't hold that key yet (pending a
 // deliver), it is held instead and appended, in
 // order, once it can be: queued reports that it wasn't appended by the
-// time Post returns (it's held, or TakeHeld has handed it over), and
+// time Post returns (it's held, or TakeHeld has handed it over; or a
+// flush on another goroutine is appending and saving it just then), and
 // ErrQueueFull a hold past MaxQueued. A mirror or a removed member can't
 // post (roster.ErrNotAllowed), nor can a body over memberlog.MaxBody be.
 // While this member's own log holds entries past what shows, a post is

@@ -157,7 +157,7 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 			continue
 		}
 		if err := a.add(g); err != nil {
-			a.detach(g.n, g.ref) // a second membership of a group already running: kept on disk as it is, not run
+			_ = a.detach(g.n, g.ref) // a second membership of a group already running: kept on disk as it is, not run
 			a.loadErrs = append(a.loadErrs, err)
 		}
 	}
@@ -219,8 +219,8 @@ func (a *App) started(ctx context.Context, dir string, me *keys.Identity, n *nod
 		err = a.add(g)
 	}
 	if err != nil {
-		a.detach(n, ref)
-		if !keep || errors.Is(err, ErrAlreadyMember) {
+		stranded := a.detach(n, ref)
+		if !stranded && (!keep || errors.Is(err, ErrAlreadyMember)) { // a stranded node still runs on it: kept
 			_ = os.RemoveAll(dir) // a second membership isn't run: the first stays
 		}
 		return nil, err
@@ -397,11 +397,14 @@ func (a *App) leaveBound() time.Duration {
 // leaveBound whatever the caller's context, and closes its fence, so it
 // writes nothing more to its directory even if it couldn't leave (its
 // node then runs on until the host closes, stray).
-func (a *App) detach(n *node.Node, ref *groupRef) {
+// It reports whether the node couldn't leave.
+func (a *App) detach(n *node.Node, ref *groupRef) (stranded bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), a.leaveBound())
 	defer cancel()
 	err := n.Leave(ctx)
-	ref.fence.close(err != nil && !errors.Is(err, node.ErrLeft))
+	stranded = err != nil && !errors.Is(err, node.ErrLeft)
+	ref.fence.close(stranded)
+	return stranded
 }
 
 // starting counts in a Create or Join, unless the App is closing, with
