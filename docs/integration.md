@@ -49,6 +49,7 @@ Most integrations need only the first three rows.
 | `overlay` | A community's key and member node IDs | `overlay.NewKey`, `Key.NewID` |
 | `dht` | The DHT core's configuration and events | `dht.Config`, `dht.IsolationChanged`, `dht.ParseSnapshot` |
 | `driver` | A DHT node on UDP sockets without the connection layer: routers, storing and reading records | `driver.Listen`, `Node.Bootstrap`, `Node.PutMutable`, `Node.Snapshot` |
+| `group/app` | Private groups for an app: each kept in a directory, run, and reported as events | `app.Open`, `App.Create`, `App.Join`, `Group.Post`, `Group.Share` |
 | `group/node` | Private groups on an endpoint | `node.NewHost`, `Host.Join`, `Node.Invite`, `Host.JoinByInvite` |
 | `group/keys`, `group/roster`, `group/memberlog`, `group/join`, `group/content` | The pieces `group/node` is built from: identities, membership, logs, invites, blobs | `keys.NewIdentity`, `roster.Found`, `join.ParseLink` |
 | `utpshape` | uTP shaping for any `net.PacketConn` | `utpshape.New` |
@@ -77,6 +78,7 @@ What you import decides what you link (`go list -deps` on each package):
 | `group/keys`, `group/roster`, `group/memberlog`, `group/join` | `filippo.io/edwards25519`, `golang.org/x/crypto` |
 | `group/content` | those, and `zeebo/blake3` |
 | `group/node` | all of the above: it runs its sessions over `transport/hy2` |
+| `group/app` | `group/node`'s, and nothing more |
 
 warren is licensed under GPL-3.0-or-later, as `sing` and `sing-quic` are.
 An app that links warren must be distributed on terms compatible with that.
@@ -683,10 +685,14 @@ fetch encrypted blobs piece by piece (`Node.PublishBlob`, `Node.Fetch`,
 `Node.Open`). Removal rekeys the group.
 [groups-design.md](groups-design.md) is the specification.
 
-On `main` these are building blocks. Your app owns persistence: the roster,
-the logs, the member identity, and the content store (`content.DirStore`
-keeps blobs in a directory, `content.MemStore` in memory). It also calls
-`Node.Tick` every few minutes. The human protocol review of the group design
+`group/app` runs them for an app. It keeps each group in a directory you
+name (the member identity, the roster and logs, the invites it issued, and
+its content in a `content.DirStore`), saves every entry this device signs
+before a peer can read it, runs each group's ticks and syncs, and reports
+what changes as events (`app.Config.OnEvent`). An app that uses
+`group/node` directly owns all of that itself: persistence (with
+`node.Config.Wrote` and `node.Config.Held` for what this device signs),
+and calling `Node.Tick` every few minutes. The human protocol review of the group design
 is still open ([a3-review-brief.md](a3-review-brief.md)), so treat the group
 protocol as unreviewed.
 
@@ -696,8 +702,8 @@ protocol as unreviewed.
 
 warren is plain Go. A Go app imports the packages and calls them, as in the
 examples. Everything is in-process: there is no daemon, no configuration
-file, and nothing written to disk except by `content.DirStore` in a
-directory you name.
+file, and nothing written to disk except in a directory you name: by
+`group/app`, or by `content.DirStore` if you use it directly.
 
 There are no gomobile, C or other language bindings. The API uses types
 that gomobile can't export (`[32]byte`, `netip.AddrPort`, `crypto.Signer`,
