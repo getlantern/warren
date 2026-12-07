@@ -126,8 +126,8 @@ func (n *Node) post(ctx context.Context, kind memberlog.Kind, body []byte) (queu
 	return !held.written.Load(), nil
 }
 
-// heldPost is a post held for publishing; written once a flush appends
-// it. kind and body: mu held.
+// heldPost is a post held for publishing; written once a flush has
+// appended it and called Config.Wrote for it. kind and body: mu held.
 type heldPost struct {
 	kind    memberlog.Kind
 	body    []byte
@@ -277,10 +277,12 @@ func (n *Node) flush() {
 			n.flushErr = err
 			return
 		}
-		n.queue[0].written.Store(true)
+		p := n.queue[0]
 		n.queue[0] = nil // so the backing array doesn't keep the body
 		n.queue = n.queue[1:]
-		if !n.wrote(r, logs) {
+		saved := n.wrote(r, logs)
+		p.written.Store(true) // after Wrote: a Post reading it sees the save's outcome (Unsaved) too
+		if !saved {
 			return // the rest wait until what's written is saved
 		}
 	}

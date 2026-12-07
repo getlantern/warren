@@ -157,7 +157,7 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 			continue
 		}
 		if err := a.add(g); err != nil {
-			_ = g.shutdown() // a second membership of a group already running: kept on disk, not run; bounded, whatever Open's ctx
+			a.detach(g.n, g.ref) // a second membership of a group already running: kept on disk as it is, not run
 			a.loadErrs = append(a.loadErrs, err)
 		}
 	}
@@ -219,7 +219,7 @@ func (a *App) started(ctx context.Context, dir string, me *keys.Identity, n *nod
 		err = a.add(g)
 	}
 	if err != nil {
-		_ = n.Leave(context.Background())
+		a.detach(n, ref)
 		if !keep || errors.Is(err, ErrAlreadyMember) {
 			_ = os.RemoveAll(dir) // a second membership isn't run: the first stays
 		}
@@ -391,6 +391,17 @@ func (a *App) leaveBound() time.Duration {
 		call = node.DefaultCallTimeout
 	}
 	return sess + call + 5*time.Second
+}
+
+// detach takes a membership the App won't run off the host, within
+// leaveBound whatever the caller's context, and closes its fence, so it
+// writes nothing more to its directory even if it couldn't leave (its
+// node then runs on until the host closes, stray).
+func (a *App) detach(n *node.Node, ref *groupRef) {
+	ctx, cancel := context.WithTimeout(context.Background(), a.leaveBound())
+	defer cancel()
+	err := n.Leave(ctx)
+	ref.fence.close(err != nil && !errors.Is(err, node.ErrLeft))
 }
 
 // starting counts in a Create or Join, unless the App is closing, with
