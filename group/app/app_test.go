@@ -1079,7 +1079,7 @@ func TestClosedStoreDeletesOwnSeal(t *testing.T) {
 		}
 		return s.ID
 	}
-	own, announced, stranded := seal(), seal(), seal()
+	own, announced := seal(), seal()
 	gs.announced(announced)
 	ref.fence.close(false)
 	if err := gs.Delete(own); err != nil {
@@ -1091,8 +1091,19 @@ func TestClosedStoreDeletesOwnSeal(t *testing.T) {
 	if err := gs.Delete(content.ID{9}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("deleting another blob after close: %v", err)
 	}
-	ref.fence.close(true) // stranded: its node runs on, so even its own seals stay
-	if err := gs.Delete(stranded); !errors.Is(err, ErrClosed) {
+	// Stranded (strand closes the fence as stray first): its node runs on,
+	// so even its own seals stay.
+	sref := &groupRef{}
+	sgs := sref.guard(content.NewMemStore())
+	s, err := content.SealTo(sgs, bytes.NewReader(bytes.Repeat([]byte("y"), 100<<10)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sref.fence.close(true)
+	if err := sgs.Delete(s.ID); !errors.Is(err, ErrClosed) {
 		t.Fatalf("a stranded group deleted its own seal: %v", err)
+	}
+	if _, ok := sgs.Info(s.ID); !ok {
+		t.Fatal("the stranded group's seal is gone")
 	}
 }

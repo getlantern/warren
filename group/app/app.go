@@ -462,7 +462,9 @@ func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Co
 // across both the check and its filesystem operation, never across a wait
 // for the network or a caller's reader, and close takes it (write) to set
 // the flags. So once Close returns, nothing an earlier call began can
-// still write in a directory a newer App may own.
+// still write in a directory a newer App may own, but for one delete: a
+// Share cut short by a normal close removing the blob it sealed and never
+// announced (guardedStore), which nobody else holds.
 type fence struct {
 	mu sync.RWMutex
 	// closed: the group's last save is done; nothing more is written or
@@ -492,12 +494,16 @@ func (f *fence) close(stray bool) {
 	f.stray = f.stray || stray
 }
 
-// leftClosed reports whether the group closed after leaving (not
-// stranded): its node signs and evicts nothing more.
-func (f *fence) leftClosed() bool {
+// writeOrLeft runs op unless the group is closed and stranded: op may
+// run after a normal close (the group left, its node signs and evicts
+// nothing more), checked and run under one hold.
+func (f *fence) writeOrLeft(op func() error) error {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	return f.closed && !f.stray
+	if f.closed && f.stray {
+		return ErrClosed
+	}
+	return op()
 }
 
 func (f *fence) isStray() bool {
@@ -544,14 +550,15 @@ func (s *guardedStore) Delete(id content.ID) error {
 	s.mu.Lock()
 	own := s.sealed[id]
 	s.mu.Unlock()
+	op := func() error { return s.Store.Delete(id) }
 	var err error
-	if own && s.fence.leftClosed() {
-		// Sealed here and the group left: nothing can announce it now, and
-		// nobody else holds it (its key is random). A stranded group's
-		// node runs on, so its deletes stay fenced (the blob is left).
-		err = s.Store.Delete(id)
+	if own {
+		// Sealed here: once the group has left, nothing can announce it and
+		// nobody else holds it (its key is random). A stranded group's node
+		// runs on, so its deletes stay fenced (the blob is left).
+		err = s.fence.writeOrLeft(op)
 	} else {
-		err = s.fence.write(func() error { return s.Store.Delete(id) })
+		err = s.fence.write(op)
 	}
 	if err == nil {
 		s.announced(id) // gone: no longer ours to track

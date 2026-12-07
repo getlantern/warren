@@ -354,9 +354,6 @@ func (g *Group) Share(ctx context.Context, r io.Reader, meta []byte) (id string,
 	if err == nil {
 		g.ref.store.announced(cid)
 	}
-	if errors.Is(err, ErrClosed) {
-		err = ErrClosed // not joined with the cleanup's own report
-	}
 	err = g.closedErr(err)
 	if err != nil {
 		return "", false, err
