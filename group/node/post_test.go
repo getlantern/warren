@@ -1098,3 +1098,30 @@ func TestHostCloseCause(t *testing.T) {
 		t.Fatalf("cause %v, want ErrClosed", context.Cause(ctx))
 	}
 }
+
+// TestUnsavedDoesntWait: Unsaved answers while something holds the group
+// (an app holding Do across Close mustn't block its caller).
+func TestUnsavedDoesntWait(t *testing.T) {
+	x := newGroup(t)
+	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
+	held, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = n.Do(context.Background(), func(*roster.Roster, *memberlog.Set) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	defer close(release)
+	done := make(chan error, 1)
+	go func() { done <- n.Unsaved() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("unsaved: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Unsaved waited for the group")
+	}
+}

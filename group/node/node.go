@@ -429,6 +429,9 @@ type Node struct {
 	// unsaved is why Config.Wrote last failed, nil once it succeeds: no
 	// entry is signed meanwhile. mu held.
 	unsaved error
+	// unsavedNow mirrors unsaved for Unsaved, which mustn't wait for the
+	// group (an app holding Do across Close would hold Unsaved's caller).
+	unsavedNow atomic.Pointer[error]
 	// logsAt is the roster's size (it only grows) when Post or a flush
 	// last gave the logs its fold, so an unchanged roster isn't applied
 	// again: Set.Update re-walks every log. mu held.
