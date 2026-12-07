@@ -157,7 +157,7 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 			continue
 		}
 		if err := a.add(g); err != nil {
-			_ = g.n.Leave(ctx) // a second membership of a group already running: kept on disk, not run
+			_ = g.shutdown() // a second membership of a group already running: kept on disk, not run; bounded, whatever Open's ctx
 			a.loadErrs = append(a.loadErrs, err)
 		}
 	}

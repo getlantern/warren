@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/getlantern/warren/group/keys"
 	"github.com/getlantern/warren/group/memberlog"
@@ -120,18 +121,17 @@ func (n *Node) post(ctx context.Context, kind memberlog.Kind, body []byte) (queu
 		return false, err
 	}
 	// Do's refresh may have appended it already (or TakeHeld handed it
-	// over since, which isn't appending it).
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return !held.written, nil
+	// over since, which isn't appending it). Read without the group: a
+	// holder of the group (an app's Do across Close) mustn't hold Post.
+	return !held.written.Load(), nil
 }
 
 // heldPost is a post held for publishing; written once a flush appends
-// it. mu held.
+// it. kind and body: mu held.
 type heldPost struct {
 	kind    memberlog.Kind
 	body    []byte
-	written bool
+	written atomic.Bool
 }
 
 // Held is a held post TakeHeld hands over: an app entry (memberlog.App,
@@ -277,7 +277,7 @@ func (n *Node) flush() {
 			n.flushErr = err
 			return
 		}
-		n.queue[0].written = true
+		n.queue[0].written.Store(true)
 		n.queue[0] = nil // so the backing array doesn't keep the body
 		n.queue = n.queue[1:]
 		if !n.wrote(r, logs) {
