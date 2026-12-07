@@ -47,7 +47,6 @@ type Group struct {
 	roles    map[keys.PublicKey]roster.Role // the members when last checked
 	saved    saveMark                       // the state the last successful save wrote
 	unsaved  bool                           // the node's Unsaved when last checked
-	saveMu   sync.Mutex                     // one save at a time
 	ref      *groupRef                      // its closed is set once shutdown has saved the group for the last time
 	// closing is set when shutdown begins: Post, Share, Invite and
 	// EndRestore are refused from then on, rather than wait for it.
@@ -662,17 +661,18 @@ func (g *Group) changed(ctx context.Context) error {
 	return err
 }
 
-// save writes the group's state to its directory.
+// save writes the group's state to its directory. No lock of its own:
+// every write runs under the group (DoHeld, Config.Wrote) and its fence,
+// which orders them, and a lock held while waiting for the group would
+// hold the run loop, and Close, on an app holding Node().Do.
 func (g *Group) save(ctx context.Context) error {
-	g.saveMu.Lock()
-	defer g.saveMu.Unlock()
 	return g.writeState(ctx)
 }
 
 // writeState writes the group's state with the group held (DoHeld), as
 // node's Config.Wrote does: writes happen in the order of what they saw,
 // and each is marked saved before the group is released, so an older
-// state never replaces, or is taken for, a newer one. saveMu held.
+// state never replaces, or is taken for, a newer one.
 func (g *Group) writeState(ctx context.Context) error {
 	return g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
 		return g.wrote(r, logs, held)
@@ -742,9 +742,7 @@ func (g *Group) shutdown() error {
 	if err := g.n.Leave(ctx); err != nil && !errors.Is(err, node.ErrLeft) {
 		return errors.Join(err, g.strand())
 	}
-	held := g.n.TakeHeld()
-	g.saveMu.Lock()
-	defer g.saveMu.Unlock()
+	held := g.n.TakeHeld() // left: no save writes now (DoHeld says ErrLeft), and Leave waited out any under way
 	s, err := takeSnapshot(g.r, g.logs, held, g.n.Restoring())
 	if err != nil {
 		return err
@@ -768,8 +766,6 @@ func (g *Group) strand() error {
 	defer g.ref.fence.close(true) // if the group couldn't be had, after all
 	ctx, cancel := context.WithTimeout(context.Background(), min(10*time.Second, g.app.leaveBound()))
 	defer cancel()
-	// No saveMu: every write is under the group already, and a save that
-	// holds saveMu may be waiting for the same group (unbounded).
 	return g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
 		err := g.wrote(r, logs, held)
 		g.ref.fence.close(true) // with the last write, under the group: no call runs between
