@@ -246,7 +246,7 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 	}
 	// A listener that failed is retried at the next tick: the invite is
 	// recorded and held, so the link stands.
-	_ = g.changed(ctx) // an invite isn't signed by this member's log: a failed save is retried at the next tick
+	_ = g.signed() // bounded, whatever ctx: the invite stands, and a failed save is retried at the next tick
 	return is.Invite.Link(), nil
 }
 
@@ -330,7 +330,7 @@ func (g *Group) EndRestore(ctx context.Context) error {
 }
 
 // signed reports and saves what changed right after this device signed
-// something (a post, a shared file, the end of a restore), whatever the
+// something (a post, a shared file, an invite, the end of a restore), whatever the
 // caller's context: what it signed is saved already (node.Config.Wrote);
 // this saves the rest, the restore's end included.
 func (g *Group) signed() error {
@@ -662,8 +662,10 @@ func (g *Group) changed(ctx context.Context) error {
 }
 
 // save writes the group's state to its directory. No lock of its own:
-// every write runs under the group (DoHeld, Config.Wrote) and its fence,
-// which orders them, and a lock held while waiting for the group would
+// every write while the group runs is under the group (DoHeld,
+// Config.Wrote) and its fence, which order them; shutdown's last write
+// comes after Leave, which waited out any under way, and no save writes
+// once the node has left. A lock held while waiting for the group would
 // hold the run loop, and Close, on an app holding Node().Do.
 func (g *Group) save(ctx context.Context) error {
 	return g.writeState(ctx)
