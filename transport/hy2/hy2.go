@@ -75,8 +75,9 @@ func (UTP) Wrap(pc net.PacketConn, key []byte) net.PacketConn { return utpshape.
 func (UTP) Overhead() int { return utpshape.HeaderLen }
 
 // Options configures one end of a hysteria2 connection. Both ends must
-// agree on Obfs (or Shaper), ObfsKey and Password: FromSecret derives all
-// three from a session secret.
+// agree on Obfs (or Shaper), ObfsKey and Password: FromSecret derives
+// ObfsKey and Password from a session secret and sets Obfs to the mode it
+// is given, which the two ends must choose alike.
 type Options struct {
 	// Obfs is the obfuscation used when Shaper is nil; the zero value is
 	// ObfsUTP.

@@ -53,19 +53,41 @@ func TestIntegrationSnippets(t *testing.T) {
 	sources := map[string][]string{}
 	var source string // the file the last marker named
 	var snippet []string
-	var in bool
-	var checked int
+	var in, other bool // inside a Go fence, or a fence of another language
+	var opened, checked int
 	for i, l := range strings.Split(string(doc), "\n") {
+		l = strings.TrimSuffix(l, "\r") // a CRLF checkout
+		trimmed := strings.TrimSpace(l)
+		fence := strings.HasPrefix(trimmed, "```")
 		switch {
-		case in && strings.HasPrefix(l, "```"):
+		case other:
+			other = !fence
+		case in && fence:
 			in = false
-			if !contains(sources[source], lines(strings.Join(snippet, "\n"))) {
+			part := lines(strings.Join(snippet, "\n"))
+			if len(part) == 0 {
+				t.Errorf("integration.md:%d: an empty snippet", i+1)
+			} else if !contains(sources[source], part) {
 				t.Errorf("integration.md:%d: snippet isn't in %s:\n%s", i+1, source, strings.Join(snippet, "\n"))
 			}
 			checked++
 			source, snippet = "", nil
 		case in:
 			snippet = append(snippet, l)
+		case strings.HasPrefix(trimmed, "~~~"):
+			t.Fatalf("integration.md:%d: a ~~~ fence, which this test doesn't read: use ```", i+1)
+		case fence && l != trimmed:
+			t.Fatalf("integration.md:%d: an indented fence, which this test doesn't read", i+1)
+		case fence && strings.TrimSpace(strings.TrimPrefix(l, "```")) != "go":
+			if source != "" {
+				t.Fatalf("integration.md:%d: a marker for %s above a fence that isn't Go", i+1, source)
+			}
+			other, opened = true, i+1
+		case fence:
+			if source == "" {
+				t.Fatalf("integration.md:%d: a Go snippet with no %q line before it", i+1, marker)
+			}
+			in, opened = true, i+1
 		case strings.HasPrefix(l, marker):
 			source = strings.TrimSuffix(strings.TrimPrefix(l, marker), " -->")
 			if !strings.HasSuffix(source, "_test.go") {
@@ -78,14 +100,12 @@ func TestIntegrationSnippets(t *testing.T) {
 				}
 				sources[source] = lines(string(b))
 			}
-		case strings.HasPrefix(l, "```go"):
-			if source == "" {
-				t.Fatalf("integration.md:%d: a Go snippet with no %q line before it", i+1, marker)
-			}
-			in = true
-		case strings.TrimSpace(l) != "":
+		case trimmed != "":
 			source = "" // a marker must sit right above its snippet
 		}
+	}
+	if in || other {
+		t.Fatalf("integration.md:%d: this fence is never closed, so what follows it wasn't checked", opened)
 	}
 	if checked == 0 {
 		t.Fatal("no snippets found")

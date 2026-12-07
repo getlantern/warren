@@ -30,7 +30,8 @@ import (
 	"github.com/getlantern/warren/punch"
 )
 
-// ErrClosed is returned by Accept once the endpoint is closed.
+// ErrClosed is returned by Accept, Connect and Conn.Migrate once the
+// endpoint is closed.
 var ErrClosed = errors.New("endpoint: closed")
 
 // Config configures an Endpoint. Only DHT (with its ID) and DHTAddr are

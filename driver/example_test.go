@@ -112,9 +112,9 @@ func ExampleNode_Snapshot() {
 	// survives restarts
 }
 
-// An app publishes a small signed value under its key (BEP 44), and anyone
+// An app stores a small signed value under its key (BEP 44), and anyone
 // who knows the key and salt reads the newest one.
-func ExampleNode_PublishMutable() {
+func ExampleNode_PutMutable() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	routers, stop, err := startRouters(ctx, 10)
@@ -131,8 +131,9 @@ func ExampleNode_PublishMutable() {
 		fmt.Println("sign:", err)
 		return
 	}
-	// PutMutable stores it once and reports how many nodes took it;
-	// PublishMutable keeps it stored until the node closes.
+	// PutMutable stores it once and reports how many nodes took it. Nodes
+	// drop an item two hours after its last put, so a value meant to last
+	// goes through PublishMutable instead, which puts it again periodically.
 	done, err := routers[0].PutMutable(ctx, item, nil)
 	if err != nil {
 		fmt.Println("put:", err)

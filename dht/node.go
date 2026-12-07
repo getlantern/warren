@@ -74,7 +74,7 @@ type PutDone struct {
 	Op       OpID
 	Target   krpc.NodeID
 	Stored   int // nodes that acknowledged the put
-	Domestic int // of those, the domestic copies (Config.DomesticCopies)
+	Domestic int // of those, the nodes Config.Domestic calls domestic
 }
 
 // PartitionChanged reports that partition detection began or stopped

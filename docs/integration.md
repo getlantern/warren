@@ -67,10 +67,19 @@ go get github.com/getlantern/warren@main
 The module needs Go 1.26 or later. No version is tagged yet, so pin a commit
 and expect the API to change before 1.0.
 
-The `endpoint`, `driver`, `dht` and `overlay` packages depend only on the
-standard library and `golang.org/x`. Importing `transport/hy2` adds
-`sagernet/sing-quic` (hysteria2 and QUIC). The group packages add BLAKE3 and
-edwards25519.
+What you import decides what you link (`go list -deps` on each package):
+
+| Import | Adds, beyond the standard library |
+|---|---|
+| `dht`, `driver`, `overlay` | nothing |
+| `endpoint` | `golang.org/x/sys` |
+| `transport/hy2` | `sagernet/sing-quic` and `sagernet/sing` (hysteria2), their QUIC, TLS and compression libraries, and the NAT port-mapping libraries `sing` links |
+| `group/keys`, `group/roster`, `group/memberlog`, `group/join` | `filippo.io/edwards25519`, `golang.org/x/crypto` |
+| `group/content` | those, and `zeebo/blake3` |
+| `group/node` | all of the above: it runs its sessions over `transport/hy2` |
+
+warren is licensed under GPL-3.0-or-later, as `sing` and `sing-quic` are.
+An app that links warren must be distributed on terms compatible with that.
 
 ## End to end: bootstrap, announce, discover, connect, exchange data
 
@@ -371,8 +380,9 @@ for its own signed records:
 		fmt.Println("sign:", err)
 		return
 	}
-	// PutMutable stores it once and reports how many nodes took it;
-	// PublishMutable keeps it stored until the node closes.
+	// PutMutable stores it once and reports how many nodes took it. Nodes
+	// drop an item two hours after its last put, so a value meant to last
+	// goes through PublishMutable instead, which puts it again periodically.
 	done, err := routers[0].PutMutable(ctx, item, nil)
 	if err != nil {
 		fmt.Println("put:", err)
@@ -541,6 +551,14 @@ On an endpoint these are `Endpoint.DHT().Snapshot` and
 `Endpoint.DHT().Rejoin`. Saved contacts are untrusted candidates: each
 enters the routing table only after it answers.
 
+Reuse the saved ID only where it is still valid. A router's ID is bound to
+its public IP (BEP 42), and members admit a node to their community routing
+table only if its ID matches the address it sends from. A router that
+restarts on a different public IP must make a new ID with `Key.NewID` for
+the new address, and can still pass the saved contacts to `Rejoin`. The
+example reuses the ID because loopback addresses are exempt from the check.
+A read-only phone is in nobody's routing table, so it can keep its ID.
+
 **What is and isn't built:**
 
 - The snapshot format (libtorrent's saved DHT state, at most 256 contacts)
@@ -681,10 +699,21 @@ callbacks), so an app whose core is not Go needs a thin wrapper of its own
 that it exports instead. An app whose tunnel core is already Go, as many
 VPN and proxy clients' are, links warren into that core.
 
-`go build ./...` succeeds for `linux`, `windows`, `android/arm64` and
-`ios/arm64` as well as macOS. The test suite has run on macOS, and the
-endpoint's memory test in the iOS simulator (`tools/iossim/run.sh`). The
-repository has no CI yet.
+`CGO_ENABLED=0 go build ./...` succeeds for `linux/amd64`, `linux/arm`,
+`windows/amd64` and `android/arm64` as well as macOS. For `ios/arm64`, the
+library packages build without cgo:
+
+```sh
+GOOS=ios GOARCH=arm64 go build $(go list ./... | grep -v '/cmd/\|/docs$')
+```
+
+The command-line tools in `cmd/` are programs, which Go links for iOS only
+with cgo and the iPhoneOS SDK, so a plain `GOOS=ios go build ./...` fails
+on them. With cgo enabled and `CC` pointed at the SDK's clang, as
+`tools/iossim/run.sh` does for the simulator, everything builds.
+
+The test suite has run on macOS, and the endpoint's memory test in the iOS
+simulator (`tools/iossim/run.sh`). The repository has no CI yet.
 
 ### Inside a mobile network extension
 
@@ -887,6 +916,8 @@ that matters more than speed.
 **Not built**
 
 - No release is tagged, and the API may change.
+- warren is GPL-3.0-or-later, so it can't be linked into an app distributed
+  on incompatible terms.
 - No bundled seed lists, country address ranges, or shippable snapshots.
 - No per-socket hook for VPN protection or interface binding.
 - No gomobile or C bindings.
