@@ -111,10 +111,11 @@ func (n *Node) SetTap(f Tap) {
 
 // ErrUnknownSession is returned by Answer for a session this node isn't
 // tracking: one no node delivered, or one since evicted. For a session it
-// tracks, Answer returns the underlying node's error: dht.ErrUnknownSession,
-// a different value, for one answered already, expired, or under a key no
-// longer listened for, and dht.ErrNotListening once that node listens under
-// no key at all.
+// tracks, Answer returns the underlying node's error. That node checks
+// first that it listens under some key (dht.ErrNotListening) and that the
+// payload fits (dht.ErrPayloadTooLarge), and only then the session:
+// dht.ErrUnknownSession, a different value from this one, for a session
+// answered already, expired, or under a key no longer listened for.
 var ErrUnknownSession = errors.New("driver: unknown signaling session")
 
 // Listen binds an IPv4 UDP socket (e.g. ":6881" or "127.0.0.1:0") and starts
