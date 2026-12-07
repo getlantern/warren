@@ -1078,3 +1078,23 @@ func TestLeaveCause(t *testing.T) {
 		t.Fatalf("cause %v, want ErrLeft", context.Cause(ctx))
 	}
 }
+
+// TestHostCloseCause: what a host's close cuts short (a node still on it)
+// says ErrClosed.
+func TestHostCloseCause(t *testing.T) {
+	x := newGroup(t)
+	h := host(t, network(t, 5))
+	n := x.join(t, h, x.m1, x.r)
+	ctx, stop, err := n.lived(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-ctx.Done()
+	if !errors.Is(context.Cause(ctx), ErrClosed) {
+		t.Fatalf("cause %v, want ErrClosed", context.Cause(ctx))
+	}
+}

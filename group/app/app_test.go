@@ -945,14 +945,14 @@ func TestClosedGroupWritesNothing(t *testing.T) {
 		t.Fatalf("the save hook after Close: %v", err)
 	}
 	if g.ref.fence.isStray() {
-		t.Fatal("a group that left was marked stray: its content store would refuse a Share's cleanup")
+		t.Fatal("a group that left was marked stray")
 	}
 	gs := a.nodeConfig(g.dir, content.NewMemStore(), g.ref).Store.(*guardedStore)
 	if _, err := gs.Create(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("a closed group's store took a new blob: %v", err)
 	}
-	if err := gs.Delete(content.ID{1}); err != nil {
-		t.Fatalf("a closed group's store refused a cleanup: %v", err)
+	if err := gs.Delete(content.ID{1}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("a closed group's store deleted: %v", err)
 	}
 	if err := g.closedErr(fmt.Errorf("posting: %w", node.ErrLeft)); !errors.Is(err, ErrClosed) {
 		t.Fatalf("a call that reached the node after it left: %v", err)
@@ -1030,7 +1030,7 @@ func TestClosedAfterFailedLeave(t *testing.T) {
 }
 
 // TestFenceWaitsForWrites: closing waits for a write under way, then
-// refuses new ones; a group that left may still remove, a stranded one not.
+// refuses new ones.
 func TestFenceWaitsForWrites(t *testing.T) {
 	var f fence
 	inWrite, release := make(chan struct{}), make(chan struct{})
@@ -1057,11 +1057,8 @@ func TestFenceWaitsForWrites(t *testing.T) {
 	if err := f.write(func() error { return nil }); !errors.Is(err, ErrClosed) {
 		t.Fatalf("a write after close: %v", err)
 	}
-	if err := f.remove(func() error { return nil }); err != nil {
-		t.Fatalf("a remove after a normal close: %v", err)
-	}
 	f.close(true)
-	if err := f.remove(func() error { return nil }); !errors.Is(err, ErrClosed) {
-		t.Fatalf("a remove after stranding: %v", err)
+	if !f.isStray() {
+		t.Fatal("not stray after stranding")
 	}
 }

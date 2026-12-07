@@ -465,10 +465,11 @@ func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Co
 // still write in a directory a newer App may own.
 type fence struct {
 	mu sync.RWMutex
-	// closed: the group's last save is done; nothing more is written.
-	// stray: it couldn't leave (Group.strand), so its node runs on until
-	// the host closes; deletes are refused too (eviction). A group that
-	// left may still delete a blob a Share sealed but couldn't announce.
+	// closed: the group's last save is done; nothing more is written or
+	// deleted (blobs are named by their content, so a late delete could
+	// take one a newer App holds; a blob a Share sealed but couldn't
+	// announce is left instead). stray: it couldn't leave (Group.strand),
+	// so its node runs on until the host closes.
 	closed, stray bool
 }
 
@@ -477,16 +478,6 @@ func (f *fence) write(op func() error) error {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	if f.closed {
-		return ErrClosed
-	}
-	return op()
-}
-
-// remove runs op, a delete, unless the group is stranded.
-func (f *fence) remove(op func() error) error {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if f.stray {
 		return ErrClosed
 	}
 	return op()
@@ -533,7 +524,7 @@ func (s *guardedStore) Put(b content.Blob, i uint32, piece []byte, proof []conte
 }
 
 func (s *guardedStore) Delete(id content.ID) error {
-	return s.fence.remove(func() error { return s.Store.Delete(id) })
+	return s.fence.write(func() error { return s.Store.Delete(id) })
 }
 
 type guardedWriter struct {
@@ -546,11 +537,13 @@ func (w *guardedWriter) Put(i uint32, piece []byte) error {
 }
 
 func (w *guardedWriter) Commit(b content.Blob) error {
-	err := w.fence.write(func() error { return w.BlobWriter.Commit(b) })
-	if errors.Is(err, ErrClosed) {
-		_ = w.Abort() // its staging files, nothing committed
-	}
-	return err
+	return w.fence.write(func() error { return w.BlobWriter.Commit(b) })
+}
+
+// Abort removes the staging files, unless the group is closed: then they
+// stay for the store's next opening to sweep (content.NewDirStore).
+func (w *guardedWriter) Abort() error {
+	return w.fence.write(func() error { return w.BlobWriter.Abort() })
 }
 
 // groupRef is the Group a node's Config.Wrote saves, set once the Group

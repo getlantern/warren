@@ -287,8 +287,8 @@ func (g *Group) lateForClose(queued bool) bool {
 // node's ErrLeft, for a call that began before Close and reached the node
 // after it left, is ErrClosed.
 func (g *Group) closedErr(err error) error {
-	if err != nil && g.closing.Load() && errors.Is(err, node.ErrLeft) {
-		return ErrClosed
+	if err != nil && g.closing.Load() && (errors.Is(err, node.ErrLeft) || errors.Is(err, node.ErrClosed)) {
+		return ErrClosed // the node left, or the host closed under a group that couldn't
 	}
 	return err
 }

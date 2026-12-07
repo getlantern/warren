@@ -163,7 +163,8 @@ func NewHost(cfg endpoint.Config) (*Host, error) {
 		return nil, err
 	}
 	h.ep = ep
-	h.ctx, h.cancel = context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
+	h.ctx, h.cancel = ctx, func() { cancel(ErrClosed) } // what the host's end cuts short says ErrClosed
 	go h.accept(h.ctx)
 	return h, nil
 }
@@ -300,7 +301,8 @@ type Config struct {
 	// but after a failure the node signs no entry (ErrUnsaved, Unsaved) and
 	// runs no session, either way (a peer would read the entry), until
 	// Wrote succeeds: it's called again before each attempt to sign and at
-	// every refresh.
+	// every refresh (Tick, Do), not when a session begins, so sessions
+	// resume at the first refresh after the disk recovers.
 	Wrote func(r *roster.Roster, logs *memberlog.Set, held []Held) error
 	// Held is posts held for publishing before a restart (TakeHeld,
 	// DoHeld), oldest first: the node starts with them held, appended in
