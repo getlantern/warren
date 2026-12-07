@@ -291,19 +291,19 @@ func (r *Roster) sub(ids map[ID]bool) *Roster {
 
 // Result is a folded roster.
 type Result struct {
-	Order   []*Op // the total order
-	Counts  map[ID]bool
-	Roles   map[keys.PublicKey]Role
-	Removed map[keys.PublicKey]ID // each removed key's counting remove
+	Order   []*Op                   // the total order
+	Counts  map[ID]bool             // whether each operation counts
+	Roles   map[keys.PublicKey]Role // each key's role
+	Removed map[keys.PublicKey]ID   // each removed key's counting remove
 	// Grants lists, per key, the counting role operations that promoted or
 	// demoted it, in total order.
 	Grants map[keys.PublicKey][]*Op
 	// As is each counting op's author's role when it counted, as far as the
 	// author knew: an admin not yet aware of its grant counts as a member.
 	As      map[ID]Role
-	Owner   keys.PublicKey
-	Current ID // the key-making operation whose keys are current
-	Passes  int
+	Owner   keys.PublicKey // the group's owner
+	Current ID             // the key-making operation whose keys are current
+	Passes  int            // how many passes the fold took
 	// Invites is each recorded invite's state, by its public key.
 	Invites map[keys.PublicKey]*InviteState
 }

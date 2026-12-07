@@ -44,6 +44,8 @@ type ID [32]byte
 // Role is a key's role in the group.
 type Role uint8
 
+// The roles. None is a key that isn't in the group. A Mirror gets the group
+// secret but no epoch keys, so it stores and serves content it can't read.
 const (
 	None Role = iota
 	Member

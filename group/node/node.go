@@ -248,11 +248,15 @@ func (h *Host) accept(ctx context.Context) {
 // Config is one group a host joins. Once joined, its Roster and Logs are
 // shared with the group's sessions: use Node.Do to reach them.
 type Config struct {
+	// Me is this member's identity in the group.
 	Me *keys.Identity
 	// Group is the group secret the node starts on. It follows the
 	// roster's current secret from then on (Node.Group), keeping
 	// superseded ones for Grace.
-	Group  keys.Secret
+	Group keys.Secret
+	// Roster is the group's membership as this member holds it, and Logs
+	// the members' logs, brought up to the roster's fold
+	// (memberlog.Set.Update).
 	Roster *roster.Roster
 	Logs   *memberlog.Set
 	// Now is the clock that places the group in a period; nil means

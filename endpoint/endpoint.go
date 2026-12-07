@@ -30,9 +30,16 @@ import (
 	"github.com/getlantern/warren/punch"
 )
 
+// ErrClosed is returned by Accept, Connect and Conn.Migrate once the
+// endpoint is closed.
 var ErrClosed = errors.New("endpoint: closed")
 
+// Config configures an Endpoint. Only DHT (with its ID) and DHTAddr are
+// needed, and DHT6 as well when DHTAddr6 is set; a zero value elsewhere
+// means the default.
 type Config struct {
+	// DHT configures the IPv4 DHT node: its ID, its community, whether it
+	// is read-only.
 	DHT dht.Config
 	// DHTAddr is the DHT socket's bind address, e.g. ":6881".
 	DHTAddr string
@@ -43,8 +50,13 @@ type Config struct {
 	// per-family nodes, and connections race IPv6 against IPv4. DataIP6
 	// is the IP IPv6 data sockets bind on.
 	DHTAddr6 string
-	DHT6     dht.Config
-	DataIP6  net.IP
+	// DHT6 configures the IPv6 DHT node, and nothing in it is taken from
+	// DHT: set its community and the rest as well. Its ID differs from
+	// DHT's, since a BEP 42 ID derives from that family's external address.
+	DHT6 dht.Config
+	// DataIP6 is the IP IPv6 data sockets bind on; empty means all
+	// interfaces.
+	DataIP6 net.IP
 	// HeadStart is how long both sides give an IPv6 path before also
 	// punching IPv4 (happy eyeballs); the first connected path wins.
 	HeadStart time.Duration
@@ -77,8 +89,13 @@ type Config struct {
 	// fewer, then falls back to its relay. Zero means a quarter of the
 	// process's soft open-file limit, between 16 and 512.
 	MaxPunchSockets int
-	PunchDeadline   time.Duration
-	GatherWait      time.Duration
+	// PunchDeadline is how long one punch may take before it fails or
+	// falls back to its relay; zero means 6 seconds.
+	PunchDeadline time.Duration
+	// GatherWait is the longest a punch waits to learn its data socket's
+	// public address from DHT contacts before going on with what it has;
+	// zero means a second.
+	GatherWait time.Duration
 	// StallTimeout is how long the provider may stay silent after this
 	// endpoint sent it something before an outbound connection counts as
 	// stalled and migrates on its own (5 seconds if zero; negative turns
@@ -202,6 +219,9 @@ func parseResume(b []byte) (id [16]byte, seq uint64, ok bool) {
 	return [16]byte(b[:16]), binary.BigEndian.Uint64(b[16:]), true
 }
 
+// Endpoint is a DHT node plus what connects peers over it: it listens under
+// public keys (Listen, Accept) and connects to them (Connect). It is safe
+// for concurrent use.
 type Endpoint struct {
 	cfg     Config
 	node    *driver.Node
@@ -413,6 +433,8 @@ func (e *Endpoint) firstOffer(caller, listener [32]byte, secret []byte, now time
 	return o, true
 }
 
+// New binds the DHT sockets and starts the node. It joins no network: call
+// DHT().Bootstrap, or DHT().Rejoin with saved contacts, next.
 func New(cfg Config) (*Endpoint, error) {
 	if cfg.MaxInbound == 0 {
 		cfg.MaxInbound = 8
@@ -464,6 +486,8 @@ func New(cfg Config) (*Endpoint, error) {
 // DHT exposes the underlying node, e.g. for Bootstrap.
 func (e *Endpoint) DHT() *driver.Node { return e.node }
 
+// Close stops the DHT node, and with it listening, and closes inbound
+// connections not yet accepted.
 func (e *Endpoint) Close() error {
 	e.mu.Lock()
 	e.closed = true
@@ -666,6 +690,9 @@ func (e *Endpoint) RemoveListener(ctx context.Context, pub [32]byte) error {
 	return e.node.RemoveListener(ctx, pub)
 }
 
+// Accept returns the next inbound connection: a caller that Authorize and
+// AuthorizeListener let in, on a path already punched. It fails with
+// ErrClosed once the endpoint is closed.
 func (e *Endpoint) Accept(ctx context.Context) (*Conn, error) {
 	for {
 		select {

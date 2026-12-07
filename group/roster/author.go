@@ -32,8 +32,8 @@ func Found(founder *keys.Identity, name string, shards uint32) (*Roster, error) 
 // Writer writes honest operations into a roster as one member, sealing
 // what the design says each operation seals, from the member's own view.
 type Writer struct {
-	R  *Roster
-	Me *keys.Identity
+	R  *Roster        // the roster written to
+	Me *keys.Identity // the member writing
 	// Now is the clock an invite's expiry is checked against; nil means
 	// time.Now.
 	Now func() time.Time

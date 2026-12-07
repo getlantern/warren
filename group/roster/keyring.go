@@ -70,8 +70,8 @@ func sealContext(o *Op) string {
 // sealed to it, each checked against the commitment of the operation that
 // made it, and named by that operation's ID.
 type Keyring struct {
-	Secrets map[ID]keys.Secret
-	Epochs  map[ID]keys.EpochKey
+	Secrets map[ID]keys.Secret   // group secrets, by the operation that made each
+	Epochs  map[ID]keys.EpochKey // epoch keys, likewise
 }
 
 // Keyring opens every box in the roster sealed to id, counting operations
