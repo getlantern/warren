@@ -242,7 +242,7 @@ func (g *Group) Invite(ctx context.Context, uses int, ttl time.Duration) (string
 	if is == nil {
 		return "", g.closedErr(err)
 	}
-	if g.ref.stray.Load() {
+	if g.ref.fence.isStray() {
 		return "", ErrClosed // issued after a stranded group's last save: no restart would know it
 	}
 	// A listener that failed is retried at the next tick: the invite is
@@ -280,7 +280,7 @@ func (g *Group) Post(ctx context.Context, text []byte) (queued bool, err error) 
 // racing Close are best-effort (Node). A group that left refuses them
 // itself (closedErr).
 func (g *Group) lateForClose(queued bool) bool {
-	return g.ref.stray.Load() && (queued || g.n.Unsaved() != nil)
+	return g.ref.fence.isStray() && (queued || g.n.Unsaved() != nil)
 }
 
 // closedErr is err as a caller of a closing group should see it: the
@@ -509,10 +509,7 @@ type FileReader struct {
 
 func (r *FileReader) Read(p []byte) (int, error) {
 	n, err := r.BlobReader.Read(p)
-	if errors.Is(err, context.Canceled) && r.g.closing.Load() {
-		err = ErrClosed // Close ended the node's life; other failures keep their cause
-	}
-	return n, err
+	return n, r.g.closedErr(err) // Close ending the node's life (node.ErrLeft) says ErrClosed; other failures keep their cause
 }
 
 // run drives the group until ctx ends: ticks, syncs with members, writes
@@ -683,11 +680,11 @@ func (g *Group) writeState(ctx context.Context) error {
 // Config.Wrote too, called when this device's log gains an entry, so the
 // save after a post finds nothing left to write.
 func (g *Group) wrote(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
-	if g.ref.closed.Load() {
-		// Saved for the last time: a newer App may own the directory now.
-		// Refused, the node signs nothing more (node.ErrUnsaved).
-		return ErrClosed
-	}
+	return g.ref.fence.write(func() error { return g.writeFile(r, logs, held) })
+}
+
+// writeFile is wrote inside the fence.
+func (g *Group) writeFile(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
 	restoring := g.n.Restoring() // under the group, as EndRestore clears it
 	s, err := takeSnapshot(r, logs, held, restoring)
 	if err == nil {
@@ -731,7 +728,7 @@ func markOf(r *roster.Roster, logs *memberlog.Set, held []node.Held, restoring b
 // nothing changes between the save and the end.
 func (g *Group) shutdown() error {
 	g.closing.Store(true)
-	defer g.ref.closed.Store(true) // after the last save: nothing writes state or invites from then on
+	defer g.ref.fence.close(false) // after the last save, and once writes under way end: nothing writes to the directory from then on
 	// Leave waits for a session under way, and none begins meanwhile, so
 	// it ends within a session's bound and its admission. Once left, the
 	// node refuses everything (node.ErrLeft), so a call that started
@@ -764,18 +761,14 @@ func (g *Group) shutdown() error {
 // Share that sealed its blob before the marks but had its announcement
 // refused after leaves the blob in the store.
 func (g *Group) strand() error {
-	defer func() { // if the group couldn't be had, after all: stray first, so a post refused for closed reports ErrClosed
-		g.ref.stray.Store(true)
-		g.ref.closed.Store(true)
-	}()
+	defer g.ref.fence.close(true) // if the group couldn't be had, after all
 	ctx, cancel := context.WithTimeout(context.Background(), min(10*time.Second, g.app.leaveBound()))
 	defer cancel()
 	// No saveMu: every write is under the group already, and a save that
 	// holds saveMu may be waiting for the same group (unbounded).
 	return g.n.DoHeld(ctx, func(r *roster.Roster, logs *memberlog.Set, held []node.Held) error {
 		err := g.wrote(r, logs, held)
-		g.ref.stray.Store(true) // with the last write, under the group: no call runs between
-		g.ref.closed.Store(true)
+		g.ref.fence.close(true) // with the last write, under the group: no call runs between
 		return err
 	})
 }

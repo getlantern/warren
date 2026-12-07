@@ -169,9 +169,9 @@ func (n *Node) lived(ctx context.Context) (context.Context, context.CancelFunc, 
 		}
 		return nil, nil, ErrLeft
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(n.life, cancel)
-	return ctx, func() { stop(); cancel() }, nil
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(n.life, func() { cancel(context.Cause(n.life)) }) // ErrLeft, once the node leaves
+	return ctx, func() { stop(); cancel(nil) }, nil
 }
 
 func blobOf(a *content.Announcement) content.Blob {

@@ -453,64 +453,104 @@ func (a *App) dirFor(me *keys.Identity) string {
 // its content in store and its invites saved beside it.
 func (a *App) nodeConfig(dir string, store content.Store, ref *groupRef) node.Config {
 	return node.Config{CallTimeout: a.cfg.CallTimeout, SessionTimeout: a.cfg.SessionTimeout,
-		Store: &guardedStore{Store: store, closed: &ref.closed, stray: &ref.stray}, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), closed: &ref.closed},
+		Store: &guardedStore{Store: store, fence: &ref.fence}, Invites: &inviteStore{dir: filepath.Join(dir, invitesDir), fence: &ref.fence},
 		Wrote: ref.wrote}
 }
 
-// guardedStore is a group's content store that stops writing once the
-// group's last save is done (groupRef.closed): a Share still sealing, a
-// peer's piece landing late, or a node stranded on the host mustn't write
-// in a directory a newer App may own. Deletes stay allowed
-// for a group that left (a Share cleaning up what it couldn't announce),
-// and stop for a stranded one (eviction).
+// fence admits a group's writes to its directory until the group closes,
+// and makes closing wait for those under way: each writer holds it (read)
+// across both the check and its filesystem operation, never across a wait
+// for the network or a caller's reader, and close takes it (write) to set
+// the flags. So once Close returns, nothing an earlier call began can
+// still write in a directory a newer App may own.
+type fence struct {
+	mu sync.RWMutex
+	// closed: the group's last save is done; nothing more is written.
+	// stray: it couldn't leave (Group.strand), so its node runs on until
+	// the host closes; deletes are refused too (eviction). A group that
+	// left may still delete a blob a Share sealed but couldn't announce.
+	closed, stray bool
+}
+
+// write runs op unless the group is closed.
+func (f *fence) write(op func() error) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.closed {
+		return ErrClosed
+	}
+	return op()
+}
+
+// remove runs op, a delete, unless the group is stranded.
+func (f *fence) remove(op func() error) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.stray {
+		return ErrClosed
+	}
+	return op()
+}
+
+// close marks the group closed (and stray, if it couldn't leave), once
+// every write under way is done.
+func (f *fence) close(stray bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	f.stray = f.stray || stray
+}
+
+func (f *fence) isStray() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.stray
+}
+
+// guardedStore is a group's content store whose changes pass its fence:
+// a Share still sealing, a peer's piece landing late, or a node stranded
+// on the host writes nothing once the group's last save is done.
 type guardedStore struct {
 	content.Store
-	closed, stray *atomic.Bool
+	fence *fence
 }
 
 func (s *guardedStore) Create() (content.BlobWriter, error) {
-	if s.closed.Load() {
-		return nil, ErrClosed
-	}
-	w, err := s.Store.Create()
+	var w content.BlobWriter
+	err := s.fence.write(func() error {
+		var err error
+		w, err = s.Store.Create()
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return &guardedWriter{BlobWriter: w, closed: s.closed}, nil
+	return &guardedWriter{BlobWriter: w, fence: s.fence}, nil
 }
 
 func (s *guardedStore) Put(b content.Blob, i uint32, piece []byte, proof []content.Hash) error {
-	if s.closed.Load() {
-		return ErrClosed
-	}
-	return s.Store.Put(b, i, piece, proof)
+	return s.fence.write(func() error { return s.Store.Put(b, i, piece, proof) })
 }
 
 func (s *guardedStore) Delete(id content.ID) error {
-	if s.stray.Load() {
-		return ErrClosed
-	}
-	return s.Store.Delete(id)
+	return s.fence.remove(func() error { return s.Store.Delete(id) })
 }
 
 type guardedWriter struct {
 	content.BlobWriter
-	closed *atomic.Bool
+	fence *fence
 }
 
 func (w *guardedWriter) Put(i uint32, piece []byte) error {
-	if w.closed.Load() {
-		return ErrClosed
-	}
-	return w.BlobWriter.Put(i, piece)
+	return w.fence.write(func() error { return w.BlobWriter.Put(i, piece) })
 }
 
 func (w *guardedWriter) Commit(b content.Blob) error {
-	if w.closed.Load() {
-		_ = w.Abort()
-		return ErrClosed
+	err := w.fence.write(func() error { return w.BlobWriter.Commit(b) })
+	if errors.Is(err, ErrClosed) {
+		_ = w.Abort() // its staging files, nothing committed
 	}
-	return w.BlobWriter.Commit(b)
+	return err
 }
 
 // groupRef is the Group a node's Config.Wrote saves, set once the Group
@@ -522,31 +562,24 @@ type groupRef struct {
 	g         atomic.Pointer[Group]
 	dir       string
 	restoring bool
-	// closed is set once the group's shutdown has saved it for the last
-	// time: from then on nothing writes its state file, invite receipts or
-	// content (guardedStore).
-	closed atomic.Bool
-	// stray is set when the group couldn't leave (Group.strand): its node
-	// runs on until the host closes. Its content store then refuses
-	// deletes too (eviction); a group that left may still delete a blob a
-	// Share sealed but couldn't announce.
-	stray atomic.Bool
+	// fence admits the group's writes to dir (its state file, invite
+	// receipts, content) until shutdown closes it.
+	fence fence
 }
 
 func (r *groupRef) wrote(ro *roster.Roster, logs *memberlog.Set, held []node.Held) error {
-	if r.closed.Load() {
-		// Saved for the last time: a newer App may own the directory now.
-		// Refused, the node signs nothing more (node.ErrUnsaved).
-		return ErrClosed
-	}
-	if g := r.g.Load(); g != nil {
-		return g.wrote(ro, logs, held)
-	}
-	s, err := takeSnapshot(ro, logs, held, r.restoring)
-	if err != nil {
-		return err
-	}
-	return s.write(r.dir)
+	// Refused once closed (a newer App may own dir), the node signs
+	// nothing more (node.ErrUnsaved).
+	return r.fence.write(func() error {
+		if g := r.g.Load(); g != nil {
+			return g.writeFile(ro, logs, held)
+		}
+		s, err := takeSnapshot(ro, logs, held, r.restoring)
+		if err != nil {
+			return err
+		}
+		return s.write(r.dir)
+	})
 }
 
 // emit queues events for OnEvent, after any queued before.

@@ -944,7 +944,7 @@ func TestClosedGroupWritesNothing(t *testing.T) {
 	if err := g.wrote(g.r, g.logs, nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the save hook after Close: %v", err)
 	}
-	if g.ref.stray.Load() {
+	if g.ref.fence.isStray() {
 		t.Fatal("a group that left was marked stray: its content store would refuse a Share's cleanup")
 	}
 	gs := a.nodeConfig(g.dir, content.NewMemStore(), g.ref).Store.(*guardedStore)
@@ -1009,11 +1009,11 @@ func TestClosedAfterFailedLeave(t *testing.T) {
 	if err := g.ref.wrote(g.r, g.logs, nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the save hook after Close: %v", err)
 	}
-	store := &inviteStore{dir: filepath.Join(g.dir, invitesDir), closed: &g.ref.closed}
+	store := &inviteStore{dir: filepath.Join(g.dir, invitesDir), fence: &g.ref.fence}
 	if err := store.Delete(keys.PublicKey{1}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the invite store after Close: %v", err)
 	}
-	if !g.ref.stray.Load() {
+	if !g.ref.fence.isStray() {
 		t.Fatal("a group that couldn't leave wasn't marked stray")
 	}
 	gs, ok := a.nodeConfig(g.dir, content.NewMemStore(), g.ref).Store.(*guardedStore)
@@ -1026,5 +1026,42 @@ func TestClosedAfterFailedLeave(t *testing.T) {
 	after, err := os.ReadFile(filepath.Join(g.dir, stateFile))
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("the state file changed after Close (%v)", err)
+	}
+}
+
+// TestFenceWaitsForWrites: closing waits for a write under way, then
+// refuses new ones; a group that left may still remove, a stranded one not.
+func TestFenceWaitsForWrites(t *testing.T) {
+	var f fence
+	inWrite, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = f.write(func() error {
+			close(inWrite)
+			<-release
+			return nil
+		})
+	}()
+	<-inWrite
+	closed := make(chan struct{})
+	go func() {
+		f.close(false)
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("close didn't wait for the write under way")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-closed
+	if err := f.write(func() error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("a write after close: %v", err)
+	}
+	if err := f.remove(func() error { return nil }); err != nil {
+		t.Fatalf("a remove after a normal close: %v", err)
+	}
+	f.close(true)
+	if err := f.remove(func() error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("a remove after stranding: %v", err)
 	}
 }

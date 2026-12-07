@@ -299,8 +299,8 @@ type Config struct {
 	// forget. The call that appended it succeeds whatever Wrote returns,
 	// but after a failure the node signs no entry (ErrUnsaved, Unsaved) and
 	// runs no session, either way (a peer would read the entry), until
-	// Wrote succeeds: it's called again before each attempt, before each
-	// session, and at every refresh.
+	// Wrote succeeds: it's called again before each attempt to sign and at
+	// every refresh.
 	Wrote func(r *roster.Roster, logs *memberlog.Set, held []Held) error
 	// Held is posts held for publishing before a restart (TakeHeld,
 	// DoHeld), oldest first: the node starts with them held, appended in
@@ -570,21 +570,25 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.restoring.Store(cfg.Restored) // before anything here signs: see Config.Restored
+	// Queued once the node is listening (after its first tick), so a Join
+	// that fails appends none of them to the caller's Logs.
+	var held []*heldPost
 	for _, p := range cfg.Held {
 		if p.Kind != memberlog.App && p.Kind != memberlog.Blob {
 			return nil, fmt.Errorf("%w %d", ErrNoSuchKind, p.Kind)
 		}
-		n.queue = append(n.queue, &heldPost{kind: p.Kind, body: append([]byte(nil), p.Body...)})
+		held = append(held, &heldPost{kind: p.Kind, body: append([]byte(nil), p.Body...)})
 	}
 	n.cfg.Held = nil // copied: the caller's buffers aren't kept
 	n.synced = map[keys.PublicKey]bool{}
-	n.life, n.endLife = context.WithCancel(h.ctx)
+	life, end := context.WithCancelCause(h.ctx)
+	n.life, n.endLife = life, func() { end(ErrLeft) } // what's cut short by it says ErrLeft (lived)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})
 	}
-	// Registered before the first refresh, which may append held posts
-	// (and call Config.Wrote): a duplicate is refused before it signs
-	// anything. Not ready until Join ends, so nothing is routed to it.
+	// Registered before the first refresh: a duplicate is refused before
+	// it touches anything. Not ready until Join ends, so nothing is routed
+	// to it.
 	h.mu.Lock()
 	for _, g := range h.groups {
 		if g.cfg.Roster.Group() == cfg.Roster.Group() && g.cfg.Me.Public() == cfg.Me.Public() {
@@ -603,6 +607,12 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	if _, err := n.tick(ctx); err != nil {
 		n.leave()
 		return nil, err
+	}
+	if len(held) > 0 {
+		n.mu.Lock()
+		n.queue = append(held, n.queue...) // first, in order: nothing posted through n yet
+		n.refresh()                        // appends them, if it may
+		n.mu.Unlock()
 	}
 	n.restoreInvites(ctx)
 	n.ready.Store(true)
@@ -1297,9 +1307,11 @@ func (n *Node) begin() bool {
 		return false
 	}
 	n.mu.Lock() // held otherwise only by a refresh, briefly
-	if !n.saved(n.cfg.Roster, n.cfg.Logs) {
+	if n.unsaved != nil {
 		// What this member signed last isn't saved: no peer reads it until
-		// it is, or a restart could forget an entry a peer holds.
+		// it is, or a restart could forget an entry a peer holds. Not
+		// retried here: a handler Host.Close waits for mustn't stall on
+		// the disk. Refresh and the next signing retry it.
 		n.end()
 		return false
 	}

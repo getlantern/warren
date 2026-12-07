@@ -1031,6 +1031,10 @@ func TestUnsavedRunsNoSession(t *testing.T) {
 		t.Fatalf("an unsaved member called out: %v", err)
 	}
 	fail.Store(false)
+	_ = a.Do(ctx, func(*roster.Roster, *memberlog.Set) error { return nil }) // a refresh retries the save (begin doesn't)
+	if a.Unsaved() != nil {
+		t.Fatalf("still unsaved after a refresh: %v", a.Unsaved())
+	}
 	if err := b.Call(ctx, x.m1.Public()); err != nil || !has() {
 		t.Fatalf("once saved, the peer didn't get the entry: %v", err)
 	}
@@ -1053,5 +1057,24 @@ func TestDuplicateJoinSignsNothing(t *testing.T) {
 	}
 	if l := logs.Log(x.m1.Public()); wrote != 0 || (l != nil && len(l.Entries()) != 0) {
 		t.Fatalf("the refused join signed: %d saves", wrote)
+	}
+}
+
+// TestLeaveCause: what the node's life cuts short says ErrLeft, so a
+// caller can tell it from its own cancel.
+func TestLeaveCause(t *testing.T) {
+	x := newGroup(t)
+	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
+	ctx, stop, err := n.lived(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if err := n.Leave(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-ctx.Done()
+	if !errors.Is(context.Cause(ctx), ErrLeft) {
+		t.Fatalf("cause %v, want ErrLeft", context.Cause(ctx))
 	}
 }

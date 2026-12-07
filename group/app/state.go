@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 
 	"github.com/getlantern/warren/group/content"
 	"github.com/getlantern/warren/group/join"
@@ -304,8 +303,8 @@ func writeAtomic(path string, data []byte) error {
 // inviteStore keeps the invites a node issues as files in dir, one an
 // invite (node.InviteStore).
 type inviteStore struct {
-	dir    string
-	closed *atomic.Bool // the group's groupRef.closed, if set: nothing written once it is
+	dir   string
+	fence *fence // the group's, if set: nothing written once it closes
 }
 
 func (s *inviteStore) path(k keys.PublicKey) string {
@@ -313,24 +312,28 @@ func (s *inviteStore) path(k keys.PublicKey) string {
 }
 
 func (s *inviteStore) Save(is *join.Issued) error {
-	if s.closed != nil && s.closed.Load() {
-		return ErrClosed
-	}
 	b, err := is.MarshalBinary()
 	if err != nil {
 		return err
 	}
-	return writeAtomic(s.path(is.Invite.Key), b)
+	return s.fenced(func() error { return writeAtomic(s.path(is.Invite.Key), b) })
 }
 
 func (s *inviteStore) Delete(k keys.PublicKey) error {
-	if s.closed != nil && s.closed.Load() {
-		return ErrClosed
+	return s.fenced(func() error {
+		if err := os.Remove(s.path(k)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
+}
+
+// fenced runs op through the group's fence, if the store has one.
+func (s *inviteStore) fenced(op func() error) error {
+	if s.fence == nil {
+		return op()
 	}
-	if err := os.Remove(s.path(k)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
+	return s.fence.write(op)
 }
 
 // load reads every saved invite back.
