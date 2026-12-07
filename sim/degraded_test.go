@@ -442,8 +442,12 @@ func (w *vworld) dial(caller, provider *Node, providerKey [32]byte) dial {
 	}
 	res.discover = took(true, answered.Sub(signaled))
 	res.stage = "punch"
-	// The dial ends when the caller's own session does, as endpoint's Connect
-	// returns: a provider that failed first tells the caller nothing.
+	// A dial ends when the caller's session fails or when both sessions have
+	// a result. A provider that failed first tells the caller nothing, so the
+	// caller's session runs on. A caller that connected first has a path only
+	// if the provider reports one too, so the dial waits for the provider:
+	// a connection is timed to the later of the two, and a one-sided one is
+	// a failed dial once the provider's session has failed.
 	w.until(punchCap, func() bool { return !complete.IsZero() || failedC || (failedP && connectedC) })
 	if complete.IsZero() {
 		if failedP && connectedC {

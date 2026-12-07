@@ -152,6 +152,14 @@ visible:
 - **Dials.** After a failed dial the caller dials again 1 second later, for
   up to 60 seconds from the first dial (120 seconds from the change in the
   address-change scenario).
+- **When a dial ends.** A dial ends when the caller's punch session fails,
+  or when both sessions have a result. A connection needs both ends to
+  report a path and is timed to the later of the two. If the caller reports
+  a path and the provider's session then fails, the dial is counted as
+  failed at that point, and the 1-second pause before the redial starts
+  there. An application would learn of a one-sided path only from the
+  failure of the handshake on top of it, which the simulator does not
+  model.
 - **Timing.** A phone dials 30 seconds after it began to bootstrap. The
   provider has been listening for at least 60 seconds.
 - **Waits.** Each side waits up to 1 second to learn its own public address
