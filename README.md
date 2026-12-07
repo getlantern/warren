@@ -108,11 +108,10 @@ This work is supported by the [Open Technology Fund](https://www.opentech.fund/)
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+GNU General Public License, version 3 or (at your option) any later version.
+See [LICENSE](LICENSE).
 
-`transport/hy2` depends on [sing](https://github.com/sagernet/sing) and
+This matches warren's GPL dependencies: `transport/hy2` uses
+[sing](https://github.com/sagernet/sing) and
 [sing-quic](https://github.com/sagernet/sing-quic), which are licensed under
-the GNU General Public License, version 3 or later. A program that links
-`transport/hy2`, or a package that imports it (currently `group/node`), must
-meet the GPL's terms when it is distributed. The other packages have no GPL
-dependencies.
+the same terms.
