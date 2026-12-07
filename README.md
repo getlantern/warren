@@ -63,7 +63,7 @@ Private groups (design in [docs/groups-design.md](docs/groups-design.md)):
 
 | Package | What it is |
 |---|---|
-| `group/node` | A group member's runtime: listens under the member's rendezvous keys, admits only roster members, syncs and moves content |
+| `group/node` | A group member's runtime: listens under the member's rendezvous keys, where it admits only roster members, and under the keys of invites it has issued, where a caller who is not yet a member gets the join exchange and nothing else; syncs and moves content |
 | `group/keys`, `group/roster`, `group/join` | Group key material and derivations, signed membership operations, and joining by invite |
 | `group/memberlog`, `group/sync`, `group/session` | Signed, encrypted per-member logs, the exchange two members run on connect, and the members-only session that carries it |
 | `group/content`, `group/swarm`, `group/transfer` | Encrypted blobs verified piece by piece, the fetch scheduler, and piece transfer between members |
@@ -82,10 +82,17 @@ Testing and measurement:
 
 ## Build and test
 
-Requires the Go version named in `go.mod`. `cmd/dhtbench` and
-`cmd/ltfingerprint` also run the Python scripts under `tools/`, so they need
-`python3` with the libtorrent bindings and, by default, expect to be run from
-the repository root.
+Requires the Go version named in `go.mod`.
+
+`cmd/ltfingerprint`, and `cmd/dhtbench` when it is given `-python` for its
+libtorrent comparison (without it only warren runs), also run the Python
+scripts under `tools/`. They need a Python 3 interpreter with the libtorrent
+bindings: `-python` names it, and `cmd/ltfingerprint` defaults to `python3`.
+The interpreter is started in isolated mode (`-I`), which ignores the user
+site-packages directory and the `PYTHON*` environment variables, so install
+the bindings system-wide or in a virtual environment and pass that
+environment's interpreter. By default both commands expect to be run from the
+repository root.
 
 ```sh
 go build ./...
