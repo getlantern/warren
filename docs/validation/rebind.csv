@@ -1,0 +1,161 @@
+scenario,condition,nat,seed,provider_join_ok,provider_join_ms,provider_join_calls,caller_join_ok,caller_join_ms,caller_join_calls,announce_ok,announce_ms,discover_ok,discover_ms,connect_ok,connect_ms,relayed,strategy,failure_stage,redial_ok,redial_ms,dials,recovery_ok,recovery_ms
+rebind,provider changes address,cone/cone,1,,,,,,,,,1,361,1,558,0,direct,,1,558,1,1,1558
+rebind,provider changes address,cone/cone,2,,,,,,,,,1,371,1,562,0,direct,,1,562,1,1,1562
+rebind,provider changes address,cone/cone,3,,,,,,,,,1,374,1,545,0,direct,,1,545,1,1,1545
+rebind,provider changes address,cone/cone,4,,,,,,,,,1,270,1,392,0,direct,,1,392,1,1,1392
+rebind,provider changes address,cone/cone,5,,,,,,,,,1,310,1,498,0,direct,,1,498,1,1,1498
+rebind,provider changes address,cone/cone,6,,,,,,,,,1,473,1,678,0,direct,,1,678,1,1,1678
+rebind,provider changes address,cone/cone,7,,,,,,,,,1,370,1,578,0,direct,,1,578,1,1,1578
+rebind,provider changes address,cone/cone,8,,,,,,,,,1,284,1,494,0,direct,,1,494,1,1,1494
+rebind,provider changes address,cone/cone,9,,,,,,,,,1,332,1,515,0,direct,,1,515,1,1,1515
+rebind,provider changes address,cone/cone,10,,,,,,,,,1,335,1,513,0,direct,,1,513,1,1,1513
+rebind,provider changes address,cone/cone,11,,,,,,,,,1,367,1,566,0,direct,,1,566,1,1,1566
+rebind,provider changes address,cone/cone,12,,,,,,,,,1,287,1,485,0,direct,,1,485,1,1,1485
+rebind,provider changes address,cone/cone,13,,,,,,,,,1,401,1,604,0,direct,,1,604,1,1,1604
+rebind,provider changes address,cone/cone,14,,,,,,,,,1,354,1,528,0,direct,,1,528,1,1,1528
+rebind,provider changes address,cone/cone,15,,,,,,,,,1,344,1,559,0,direct,,1,559,1,1,1559
+rebind,provider changes address,cone/cone,16,,,,,,,,,1,324,1,529,0,direct,,1,529,1,1,1529
+rebind,provider changes address,cone/cone,17,,,,,,,,,1,420,1,620,0,direct,,1,620,1,1,1620
+rebind,provider changes address,cone/cone,18,,,,,,,,,1,309,1,495,0,direct,,1,495,1,1,1495
+rebind,provider changes address,cone/cone,19,,,,,,,,,1,305,1,456,0,direct,,1,456,1,1,1456
+rebind,provider changes address,cone/cone,20,,,,,,,,,1,366,1,550,0,direct,,1,550,1,1,1550
+rebind,provider changes address,cgnat-block/random,1001,,,,,,,,,1,403,1,717,1,relay,,1,717,1,1,1717
+rebind,provider changes address,cgnat-block/random,1002,,,,,,,,,1,332,1,677,1,relay,,1,677,1,1,1677
+rebind,provider changes address,cgnat-block/random,1003,,,,,,,,,1,321,1,642,1,relay,,1,642,1,1,1642
+rebind,provider changes address,cgnat-block/random,1004,,,,,,,,,1,414,1,785,1,relay,,1,785,1,1,1785
+rebind,provider changes address,cgnat-block/random,1005,,,,,,,,,1,297,1,644,1,relay,,1,644,1,1,1644
+rebind,provider changes address,cgnat-block/random,1006,,,,,,,,,1,306,1,646,1,relay,,1,646,1,1,1646
+rebind,provider changes address,cgnat-block/random,1007,,,,,,,,,1,288,1,620,1,relay,,1,620,1,1,1620
+rebind,provider changes address,cgnat-block/random,1008,,,,,,,,,1,385,1,744,1,relay,,1,744,1,1,1744
+rebind,provider changes address,cgnat-block/random,1009,,,,,,,,,1,340,1,664,1,relay,,1,664,1,1,1664
+rebind,provider changes address,cgnat-block/random,1010,,,,,,,,,1,262,1,629,1,relay,,1,629,1,1,1629
+rebind,provider changes address,cgnat-block/random,1011,,,,,,,,,1,344,1,685,1,relay,,1,685,1,1,1685
+rebind,provider changes address,cgnat-block/random,1012,,,,,,,,,1,333,1,642,1,relay,,1,642,1,1,1642
+rebind,provider changes address,cgnat-block/random,1013,,,,,,,,,1,329,1,675,1,relay,,1,675,1,1,1675
+rebind,provider changes address,cgnat-block/random,1014,,,,,,,,,1,348,1,713,1,relay,,1,713,1,1,1713
+rebind,provider changes address,cgnat-block/random,1015,,,,,,,,,1,340,1,713,1,relay,,1,713,1,1,1713
+rebind,provider changes address,cgnat-block/random,1016,,,,,,,,,1,380,1,699,1,relay,,1,699,1,1,1699
+rebind,provider changes address,cgnat-block/random,1017,,,,,,,,,1,342,1,657,1,relay,,1,657,1,1,1657
+rebind,provider changes address,cgnat-block/random,1018,,,,,,,,,1,275,1,682,1,relay,,1,682,1,1,1682
+rebind,provider changes address,cgnat-block/random,1019,,,,,,,,,1,423,1,712,1,relay,,1,712,1,1,1712
+rebind,provider changes address,cgnat-block/random,1020,,,,,,,,,1,338,1,693,1,relay,,1,693,1,1,1693
+rebind,caller changes address,cone/cone,1,,,,,,,,,1,400,1,557,0,direct,,1,557,1,1,1557
+rebind,caller changes address,cone/cone,2,,,,,,,,,1,361,1,544,0,direct,,1,544,1,1,1544
+rebind,caller changes address,cone/cone,3,,,,,,,,,1,328,1,427,0,direct,,1,427,1,1,1427
+rebind,caller changes address,cone/cone,4,,,,,,,,,1,231,1,473,0,direct,,1,473,1,1,1473
+rebind,caller changes address,cone/cone,5,,,,,,,,,1,317,1,499,0,direct,,1,499,1,1,1499
+rebind,caller changes address,cone/cone,6,,,,,,,,,1,405,1,628,0,direct,,1,628,1,1,1628
+rebind,caller changes address,cone/cone,7,,,,,,,,,1,351,1,558,0,direct,,1,558,1,1,1558
+rebind,caller changes address,cone/cone,8,,,,,,,,,1,291,1,518,0,direct,,1,518,1,1,1518
+rebind,caller changes address,cone/cone,9,,,,,,,,,1,324,1,492,0,direct,,1,492,1,1,1492
+rebind,caller changes address,cone/cone,10,,,,,,,,,1,317,1,507,0,direct,,1,507,1,1,1507
+rebind,caller changes address,cone/cone,11,,,,,,,,,1,314,1,459,0,direct,,1,459,1,1,1459
+rebind,caller changes address,cone/cone,12,,,,,,,,,1,347,1,595,0,direct,,1,595,1,1,1595
+rebind,caller changes address,cone/cone,13,,,,,,,,,1,417,1,627,0,direct,,1,627,1,1,1627
+rebind,caller changes address,cone/cone,14,,,,,,,,,1,380,1,508,0,direct,,1,508,1,1,1508
+rebind,caller changes address,cone/cone,15,,,,,,,,,1,332,1,491,0,direct,,1,491,1,1,1491
+rebind,caller changes address,cone/cone,16,,,,,,,,,1,370,1,557,0,direct,,1,557,1,1,1557
+rebind,caller changes address,cone/cone,17,,,,,,,,,1,372,1,561,0,direct,,1,561,1,1,1561
+rebind,caller changes address,cone/cone,18,,,,,,,,,1,295,1,488,0,direct,,1,488,1,1,1488
+rebind,caller changes address,cone/cone,19,,,,,,,,,1,306,1,501,0,direct,,1,501,1,1,1501
+rebind,caller changes address,cone/cone,20,,,,,,,,,1,300,1,443,0,direct,,1,443,1,1,1443
+rebind,caller changes address,cgnat-block/random,1001,,,,,,,,,1,354,1,3521,1,relay,,1,3521,1,1,4521
+rebind,caller changes address,cgnat-block/random,1002,,,,,,,,,1,362,1,3549,1,relay,,1,3549,1,1,4549
+rebind,caller changes address,cgnat-block/random,1003,,,,,,,,,1,349,1,3525,1,relay,,1,3525,1,1,4525
+rebind,caller changes address,cgnat-block/random,1004,,,,,,,,,1,383,1,3620,1,relay,,1,3620,1,1,4620
+rebind,caller changes address,cgnat-block/random,1005,,,,,,,,,1,290,1,3479,1,relay,,1,3479,1,1,4479
+rebind,caller changes address,cgnat-block/random,1006,,,,,,,,,1,333,1,3555,1,relay,,1,3555,1,1,4555
+rebind,caller changes address,cgnat-block/random,1007,,,,,,,,,1,297,1,3506,1,relay,,1,3506,1,1,4506
+rebind,caller changes address,cgnat-block/random,1008,,,,,,,,,1,384,1,3595,1,relay,,1,3595,1,1,4595
+rebind,caller changes address,cgnat-block/random,1009,,,,,,,,,1,356,1,3570,1,relay,,1,3570,1,1,4570
+rebind,caller changes address,cgnat-block/random,1010,,,,,,,,,1,270,1,3445,1,relay,,1,3445,1,1,4445
+rebind,caller changes address,cgnat-block/random,1011,,,,,,,,,1,320,1,3505,1,relay,,1,3505,1,1,4505
+rebind,caller changes address,cgnat-block/random,1012,,,,,,,,,1,363,1,3573,1,relay,,1,3573,1,1,4573
+rebind,caller changes address,cgnat-block/random,1013,,,,,,,,,1,349,1,3559,1,relay,,1,3559,1,1,4559
+rebind,caller changes address,cgnat-block/random,1014,,,,,,,,,1,383,1,3569,1,relay,,1,3569,1,1,4569
+rebind,caller changes address,cgnat-block/random,1015,,,,,,,,,1,336,1,3488,1,relay,,1,3488,1,1,4488
+rebind,caller changes address,cgnat-block/random,1016,,,,,,,,,1,374,1,3573,1,relay,,1,3573,1,1,4573
+rebind,caller changes address,cgnat-block/random,1017,,,,,,,,,1,339,1,3593,1,relay,,1,3593,1,1,4593
+rebind,caller changes address,cgnat-block/random,1018,,,,,,,,,1,264,1,3503,1,relay,,1,3503,1,1,4503
+rebind,caller changes address,cgnat-block/random,1019,,,,,,,,,1,328,1,3524,1,relay,,1,3524,1,1,4524
+rebind,caller changes address,cgnat-block/random,1020,,,,,,,,,1,261,1,3469,1,relay,,1,3469,1,1,4469
+rebind,both change address,cone/cone,1,,,,,,,,,1,335,1,517,0,direct,,1,517,1,1,1517
+rebind,both change address,cone/cone,2,,,,,,,,,1,356,1,567,0,direct,,1,567,1,1,1567
+rebind,both change address,cone/cone,3,,,,,,,,,1,300,1,497,0,direct,,1,497,1,1,1497
+rebind,both change address,cone/cone,4,,,,,,,,,1,308,1,499,0,direct,,1,499,1,1,1499
+rebind,both change address,cone/cone,5,,,,,,,,,1,329,1,519,0,direct,,1,519,1,1,1519
+rebind,both change address,cone/cone,6,,,,,,,,,1,417,1,562,0,direct,,1,562,1,1,1562
+rebind,both change address,cone/cone,7,,,,,,,,,1,382,1,571,0,direct,,1,571,1,1,1571
+rebind,both change address,cone/cone,8,,,,,,,,,1,271,1,507,0,direct,,1,507,1,1,1507
+rebind,both change address,cone/cone,9,,,,,,,,,1,393,1,551,0,direct,,1,551,1,1,1551
+rebind,both change address,cone/cone,10,,,,,,,,,1,276,1,468,0,direct,,1,468,1,1,1468
+rebind,both change address,cone/cone,11,,,,,,,,,1,367,1,538,0,direct,,1,538,1,1,1538
+rebind,both change address,cone/cone,12,,,,,,,,,1,292,1,468,0,direct,,1,468,1,1,1468
+rebind,both change address,cone/cone,13,,,,,,,,,1,387,1,531,0,direct,,1,531,1,1,1531
+rebind,both change address,cone/cone,14,,,,,,,,,1,374,1,529,0,direct,,1,529,1,1,1529
+rebind,both change address,cone/cone,15,,,,,,,,,1,332,1,579,0,direct,,1,579,1,1,1579
+rebind,both change address,cone/cone,16,,,,,,,,,1,345,1,548,0,direct,,1,548,1,1,1548
+rebind,both change address,cone/cone,17,,,,,,,,,1,420,1,593,0,direct,,1,593,1,1,1593
+rebind,both change address,cone/cone,18,,,,,,,,,1,261,1,371,0,direct,,1,371,1,1,1371
+rebind,both change address,cone/cone,19,,,,,,,,,1,299,1,435,0,direct,,1,435,1,1,1435
+rebind,both change address,cone/cone,20,,,,,,,,,1,363,1,587,0,direct,,1,587,1,1,1587
+rebind,both change address,cgnat-block/random,1001,,,,,,,,,1,351,1,3521,1,relay,,1,3521,1,1,4521
+rebind,both change address,cgnat-block/random,1002,,,,,,,,,1,339,1,3586,1,relay,,1,3586,1,1,4586
+rebind,both change address,cgnat-block/random,1003,,,,,,,,,1,345,1,3530,1,relay,,1,3530,1,1,4530
+rebind,both change address,cgnat-block/random,1004,,,,,,,,,1,398,1,3590,1,relay,,1,3590,1,1,4590
+rebind,both change address,cgnat-block/random,1005,,,,,,,,,1,322,1,3489,1,relay,,1,3489,1,1,4489
+rebind,both change address,cgnat-block/random,1006,,,,,,,,,1,335,1,3577,1,relay,,1,3577,1,1,4577
+rebind,both change address,cgnat-block/random,1007,,,,,,,,,1,288,1,3475,1,relay,,1,3475,1,1,4475
+rebind,both change address,cgnat-block/random,1008,,,,,,,,,1,364,1,3583,1,relay,,1,3583,1,1,4583
+rebind,both change address,cgnat-block/random,1009,,,,,,,,,1,303,1,3485,1,relay,,1,3485,1,1,4485
+rebind,both change address,cgnat-block/random,1010,,,,,,,,,1,331,1,3568,1,relay,,1,3568,1,1,4568
+rebind,both change address,cgnat-block/random,1011,,,,,,,,,1,348,1,3535,1,relay,,1,3535,1,1,4535
+rebind,both change address,cgnat-block/random,1012,,,,,,,,,1,426,1,3604,1,relay,,1,3604,1,1,4604
+rebind,both change address,cgnat-block/random,1013,,,,,,,,,1,325,1,3532,1,relay,,1,3532,1,1,4532
+rebind,both change address,cgnat-block/random,1014,,,,,,,,,1,350,1,3488,1,relay,,1,3488,1,1,4488
+rebind,both change address,cgnat-block/random,1015,,,,,,,,,1,355,1,3545,1,relay,,1,3545,1,1,4545
+rebind,both change address,cgnat-block/random,1016,,,,,,,,,1,360,1,3551,1,relay,,1,3551,1,1,4551
+rebind,both change address,cgnat-block/random,1017,,,,,,,,,1,324,1,3483,1,relay,,1,3483,1,1,4483
+rebind,both change address,cgnat-block/random,1018,,,,,,,,,1,289,1,3497,1,relay,,1,3497,1,1,4497
+rebind,both change address,cgnat-block/random,1019,,,,,,,,,1,425,1,3617,1,relay,,1,3617,1,1,4617
+rebind,both change address,cgnat-block/random,1020,,,,,,,,,1,291,1,3478,1,relay,,1,3478,1,1,4478
+rebind,"provider changes address, Rebound not called",cone/cone,1,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17887,2,1,18887
+rebind,"provider changes address, Rebound not called",cone/cone,2,,,,,,,,,1,8415,1,8590,0,direct,,1,8590,1,1,9590
+rebind,"provider changes address, Rebound not called",cone/cone,3,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17826,2,1,18826
+rebind,"provider changes address, Rebound not called",cone/cone,4,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17638,2,1,18638
+rebind,"provider changes address, Rebound not called",cone/cone,5,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,25712,2,1,26712
+rebind,"provider changes address, Rebound not called",cone/cone,6,,,,,,,,,1,12455,1,12661,0,direct,,1,12661,1,1,13661
+rebind,"provider changes address, Rebound not called",cone/cone,7,,,,,,,,,1,8436,1,8624,0,direct,,1,8624,1,1,9624
+rebind,"provider changes address, Rebound not called",cone/cone,8,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17607,2,1,18607
+rebind,"provider changes address, Rebound not called",cone/cone,9,,,,,,,,,1,8425,1,8577,0,direct,,1,8577,1,1,9577
+rebind,"provider changes address, Rebound not called",cone/cone,10,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,25869,2,1,26869
+rebind,"provider changes address, Rebound not called",cone/cone,11,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17788,2,1,18788
+rebind,"provider changes address, Rebound not called",cone/cone,12,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,25737,2,1,26737
+rebind,"provider changes address, Rebound not called",cone/cone,13,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17811,2,1,18811
+rebind,"provider changes address, Rebound not called",cone/cone,14,,,,,,,,,1,8417,1,8604,0,direct,,1,8604,1,1,9604
+rebind,"provider changes address, Rebound not called",cone/cone,15,,,,,,,,,1,8362,1,8531,0,direct,,1,8531,1,1,9531
+rebind,"provider changes address, Rebound not called",cone/cone,16,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,29919,2,1,30919
+rebind,"provider changes address, Rebound not called",cone/cone,17,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,25828,2,1,26828
+rebind,"provider changes address, Rebound not called",cone/cone,18,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,21533,2,1,22533
+rebind,"provider changes address, Rebound not called",cone/cone,19,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,21714,2,1,22714
+rebind,"provider changes address, Rebound not called",cone/cone,20,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,29753,2,1,30753
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1001,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17981,2,1,18981
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1002,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,25972,2,1,26972
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1003,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17950,2,1,18950
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1004,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,22119,2,1,23119
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1005,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,21896,2,1,22896
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1006,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,22005,2,1,23005
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1007,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,21794,2,1,22794
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1008,,,,,,,,,1,12412,1,12767,1,relay,,1,12767,1,1,13767
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1009,,,,,,,,,1,8418,1,8820,1,relay,,1,8820,1,1,9820
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1010,,,,,,,,,1,12379,1,12773,1,relay,,1,12773,1,1,13773
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1011,,,,,,,,,1,12447,1,12770,1,relay,,1,12770,1,1,13770
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1012,,,,,,,,,1,8436,1,8792,1,relay,,1,8792,1,1,9792
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1013,,,,,,,,,1,12381,1,12764,1,relay,,1,12764,1,1,13764
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1014,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,21966,2,1,22966
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1015,,,,,,,,,1,12380,1,12702,1,relay,,1,12702,1,1,13702
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1016,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,30010,2,1,31010
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1017,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17931,2,1,18931
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1018,,,,,,,,,1,8284,1,8613,1,relay,,1,8613,1,1,9613
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1019,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,26110,2,1,27110
+rebind,"provider changes address, Rebound not called",cgnat-block/random,1020,,,,,,,,,0,,0,,,,signal: dht: no holder delivered an answer,1,17855,2,1,18855

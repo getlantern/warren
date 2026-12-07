@@ -56,7 +56,11 @@ type Sim struct {
 	// Border, when set, drops every packet between domestic and foreign nodes.
 	Border bool
 	// Loss is the independent per-packet drop probability.
-	Loss    float64
+	Loss float64
+	// Delay, when set, replaces the built-in one-way latency model, so a
+	// scenario can add latency and jitter. It must draw any randomness from
+	// rng, the simulation's own generator, to keep runs deterministic.
+	Delay   func(rng *rand.Rand, from, to *Node) time.Duration
 	OnEvent func(*Node, dht.Event)
 	// OnSend observes every datagram a node emits, before loss or the border.
 	OnSend func(from *Node, to netip.AddrPort, data []byte)
@@ -101,6 +105,22 @@ func (s *Sim) AddBehindNAT(public netip.Addr, local netip.AddrPort, nat NATConfi
 	s.nodes = append(s.nodes, n)
 	s.byIP[public] = n
 	return n
+}
+
+// Readdress moves a NATed host to a new network, as a phone changing from
+// Wi-Fi to cellular: a new public IP, a new local address and a fresh NAT
+// with no mappings. Datagrams still in flight to the old address are dropped
+// (nothing answers there any more). The caller tells the DHT node with Rebound.
+func (s *Sim) Readdress(n *Node, public netip.Addr, local netip.AddrPort, nat NATConfig) {
+	if n.NAT == nil {
+		panic("sim: Readdress is for hosts behind a NAT")
+	}
+	delete(s.byIP, n.Addr.Addr())
+	nat.Public = public
+	n.Addr = netip.AddrPortFrom(public, local.Port())
+	n.Local = local
+	n.NAT = NewNAT(nat, rand.New(rand.NewPCG(s.rng.Uint64(), s.rng.Uint64())))
+	s.byIP[public] = n
 }
 
 // Attach binds a punch session to fresh data sockets on n.
@@ -172,6 +192,10 @@ func (s *Sim) deliver(ev *event) {
 	}
 	local := netip.AddrPortFrom(n.Local.Addr(), ev.dst.Port())
 	if n.NAT != nil {
+		if ev.dst.Addr() != n.Addr.Addr() {
+			s.Dropped++ // sent to an address the host has since left (Readdress)
+			return
+		}
 		var ok bool
 		if local, ok = n.NAT.Inbound(ev.from, ev.dst.Port(), s.Now); !ok {
 			s.Dropped++
@@ -259,6 +283,9 @@ func (s *Sim) flush(n *Node) {
 
 // latency: 15–60 ms one way within a region, 120–220 ms across the border.
 func (s *Sim) latency(a, b *Node) time.Duration {
+	if s.Delay != nil {
+		return max(s.Delay(s.rng, a, b), 0)
+	}
 	if a.Domestic == b.Domestic {
 		return time.Duration(15+s.rng.IntN(45)) * time.Millisecond
 	}
