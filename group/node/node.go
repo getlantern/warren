@@ -1361,18 +1361,19 @@ func (n *Node) session(ctx context.Context, stream net.Conn, c *endpoint.Conn, c
 
 // Do runs fn on the group's roster and logs, which a joined group shares
 // with its sessions: change or read them only through Do. It waits for a
-// running session to end (or ctx), and refreshes what the group admits
-// afterwards.
+// running session or Do to end, or ctx; a ctx with no deadline also stops
+// waiting when the node's life ends (ErrLeft once it leaves, ErrClosed
+// once its host closes), so nothing holding the group holds it forever.
+// It refreshes what the group admits afterwards.
 func (n *Node) Do(ctx context.Context, fn func(*roster.Roster, *memberlog.Set) error) error {
 	// Do claims the group as a session does, so a session finds it busy
 	// rather than waiting on a callback nothing can cancel. While Do waits,
 	// no new session begins, so callers can't starve it (it may be applying
 	// a removal).
-	// The wait also ends with the node's life (ErrLeft once it leaves,
-	// ErrClosed once its host closes), so a caller with no deadline isn't
-	// held forever by whatever holds the group.
+	// A caller with no deadline also stops waiting when the node's life
+	// ends; one with a deadline (Leave, say) waits for the holder up to it.
 	var ended <-chan struct{}
-	if n.life != nil {
+	if _, bounded := ctx.Deadline(); !bounded && n.life != nil {
 		ended = n.life.Done()
 	}
 	n.doWaiting.Add(1)
@@ -1726,9 +1727,10 @@ func (n *Node) SyncAll(ctx context.Context) error {
 			members = append(members, m)
 		}
 	}
-	// Ties (members not yet reached) in a fresh random order each sweep: a
-	// fixed one would let the first few, unreachable, spend every sweep's
-	// deadline, and the rest never be tried.
+	// Ties (members not yet reached) in a fresh random order each sweep, so
+	// a few unreachable ones among them can't spend every sweep's deadline
+	// ahead of the same others each time. Members reached before still come
+	// first, by when.
 	rand.Shuffle(len(members), func(i, j int) { members[i], members[j] = members[j], members[i] })
 	slices.SortStableFunc(members, func(a, b keys.PublicKey) int { return seen[b].Compare(seen[a]) })
 	var errs []error

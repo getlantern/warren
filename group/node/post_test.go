@@ -1162,7 +1162,9 @@ func TestDoEndsWithLife(t *testing.T) {
 		waiting <- n.Do(context.Background(), func(*roster.Roster, *memberlog.Set) error { return nil })
 	}()
 	time.Sleep(50 * time.Millisecond) // waiting on the holder
-	go func() { _ = h.Close() }()
+	closed := make(chan struct{})
+	go func() { _ = h.Close(); close(closed) }()
+	defer func() { <-closed }()
 	select {
 	case err := <-waiting:
 		if !errors.Is(err, ErrClosed) {
@@ -1170,5 +1172,35 @@ func TestDoEndsWithLife(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a waiting Do outlived the node's life")
+	}
+}
+
+// TestLeaveWaitsAfterHostClose: a Leave with a deadline, after the host
+// closed, waits out a brief holder of the group and takes it off, rather
+// than give up at once.
+func TestLeaveWaitsAfterHostClose(t *testing.T) {
+	x := newGroup(t)
+	h := host(t, network(t, 5))
+	n := x.join(t, h, x.m1, x.r)
+	held, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = n.Do(context.Background(), func(*roster.Roster, *memberlog.Set) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(200*time.Millisecond, func() { close(release) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := n.Leave(ctx); err != nil {
+		t.Fatalf("Leave after the host closed: %v", err)
+	}
+	if !n.left.Load() {
+		t.Fatal("not left")
 	}
 }
