@@ -556,7 +556,7 @@ func (n *Node) Rebound(now time.Time) {
 	n.resignedFor = netip.AddrPort{} // a new network: any address may be a move again
 	n.reflections, n.destOrder = nil, nil
 	// Reachability on the old network says nothing about the new one.
-	n.contacted, n.contactedOrder, n.unsolicited, n.lastUnsolicited = nil, nil, 0, time.Time{}
+	n.contacted, n.contactedOrder, n.unsolicited, n.unsolicitedFrom, n.lastUnsolicited = nil, nil, 0, nil, time.Time{}
 	// Queries in flight went out from the old socket: abandon them, so a
 	// late reply can neither report the old mapping nor finish an old
 	// publication with tokens bound to the old address.

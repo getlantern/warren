@@ -45,16 +45,27 @@ func TestPromoteKept(t *testing.T) {
 	e := promoting(t, seed, 30*time.Second)
 	waitRole(t, e, RoleTrying, 10*time.Second)
 
-	stranger, err := driver.Listen("127.0.0.1:0", member(true))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stranger.Close()
+	// Two strangers it never contacted (told apart by address, everyone
+	// sharing 127.0.0.1 here: member is Unrestricted): one source alone
+	// isn't enough.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	res, err := stranger.Bootstrap(ctx, []netip.AddrPort{e.DHT().Addr()})
-	if err != nil || len(res.Closest) == 0 {
-		t.Fatalf("a stranger couldn't bootstrap from the promoted endpoint: %v (%d closest)", err, len(res.Closest))
+	for i := range 2 {
+		stranger, err := driver.Listen("127.0.0.1:0", member(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stranger.Close()
+		res, err := stranger.Bootstrap(ctx, []netip.AddrPort{e.DHT().Addr()})
+		if err != nil || len(res.Closest) == 0 {
+			t.Fatalf("a stranger couldn't bootstrap from the promoted endpoint: %v (%d closest)", err, len(res.Closest))
+		}
+		if i == 0 {
+			time.Sleep(200 * time.Millisecond)
+			if got := e.Role(); got != RoleTrying {
+				t.Fatalf("after one stranger: %v, want still trying", got)
+			}
+		}
 	}
 	waitRole(t, e, RoleRouter, 10*time.Second)
 }
@@ -87,5 +98,12 @@ func TestPromoteConfig(t *testing.T) {
 			t.Errorf("PromoteRelay %v: DisableRelay %v", relay, got)
 		}
 		e.Close()
+	}
+}
+
+// Negative durations are refused, not handed to a ticker to panic on.
+func TestPromoteNegative(t *testing.T) {
+	if _, err := New(Config{DHT: member(true), DHTAddr: "127.0.0.1:0", Promote: true, PromoteCheck: -time.Second}); err == nil {
+		t.Fatal("a negative PromoteCheck was accepted")
 	}
 }

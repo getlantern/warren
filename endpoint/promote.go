@@ -50,14 +50,19 @@ const (
 	defaultPromoteTrial = 15 * time.Minute
 	defaultPromoteCheck = time.Minute
 	maxPromoteBackoff   = 6 * time.Hour
+	// minTrialSources is how many new IPs must query a node trying out
+	// routing, unasked, for it to stay a router: one, any sender's choice,
+	// doesn't show strangers reach it.
+	minTrialSources = 2
 )
 
 // promoter is Config.Promote's policy, as HyperDHT promotes a node it finds
 // reachable to persistent: a read-only node whose external address a quorum
 // of peers agree on, steady for PromoteAfter behind endpoint-independent
 // mapping, tries routing under an ID valid for that address (on the wire, a
-// node joining from a new network); it stays a router if queries from peers
-// it never contacted arrive within PromoteTrial, and goes back to read-only
+// node joining from a new network); it stays a router if queries from at
+// least minTrialSources IPs it hasn't contacted arrive within PromoteTrial,
+// and goes back to read-only
 // if none do (trying again after a backoff: a trial's length, doubling to
 // six hours), or once
 // promoted when its address changes or loses its quorum (a new network).
@@ -68,7 +73,7 @@ type promoter struct {
 	ext        netip.Addr // the address it's steady at, or promoted for
 	extSince   time.Time
 	trialStart time.Time
-	baseline   int // unsolicited queries counted when the trial began
+	baseline   int // distinct unsolicited sources when the trial began
 	backoff    time.Duration
 	nextTry    time.Time
 }
@@ -126,13 +131,13 @@ func (p *promoter) step(now time.Time) {
 		if p.e.node.SetRole(ctx, "udp4", p.routerID(p.ext), false) != nil {
 			return
 		}
-		p.trialStart, p.baseline = now, r.Unsolicited
+		p.trialStart, p.baseline = now, r.UnsolicitedSources
 		p.role.Store(int32(RoleTrying))
 	case RoleTrying:
 		switch {
 		case r.External != p.ext || !eim: // moved, or a NAT that maps per destination now
 			p.demote(ctx, now, false) // moved: not a failed trial
-		case r.Unsolicited > p.baseline:
+		case r.UnsolicitedSources >= p.baseline+minTrialSources:
 			p.backoff = 0
 			p.role.Store(int32(RoleRouter))
 		case now.Sub(p.trialStart) >= cfg.PromoteTrial:

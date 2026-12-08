@@ -193,9 +193,10 @@ type Node struct {
 	reflections []Reflection
 	// contacted is the maxContacted destinations most recently sent to; a
 	// query from elsewhere is unsolicited (Reachability).
-	contacted       map[netip.AddrPort]*list.Element
-	contactedOrder  *list.List // least recently sent to first
+	contacted       map[netip.AddrPort]*list.Element // by peerKey
+	contactedOrder  *list.List                       // least recently sent to first
 	unsolicited     int
+	unsolicitedFrom map[netip.AddrPort]bool // by peerKey
 	lastUnsolicited time.Time
 
 	sends  []Send
@@ -1286,14 +1287,21 @@ func (n *Node) reflect(from, mapped netip.AddrPort, now time.Time) {
 	if !mapped.IsValid() {
 		return
 	}
-	for _, r := range n.reflections {
-		if r.From == from {
-			return // a reused mapping adds no allocation information
-		}
-	}
 	order, ok := n.destOrder[from]
 	if !ok {
 		order = -1
+	}
+	for i, r := range n.reflections {
+		if r.From == from {
+			if r.Mapped == mapped {
+				return // a reused mapping adds no allocation information
+			}
+			// It sees us elsewhere now (we moved, or the NAT remapped): its
+			// newest word counts, but not as an allocation at its old order.
+			n.reflections = slices.Delete(n.reflections, i, i+1)
+			order = -1
+			break
+		}
 	}
 	if len(n.reflections) >= maxReflections {
 		n.reflections = slices.Delete(n.reflections, 0, 1)

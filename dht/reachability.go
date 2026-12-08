@@ -21,12 +21,16 @@ type Reachability struct {
 	// Votes is how many reflections named External; Reflections how many
 	// there are in all.
 	Votes, Reflections int
-	// Unsolicited counts queries from addresses we never sent to, and
-	// LastUnsolicited is when the last arrived: an inbound path through any
-	// NAT. A read-only node, never referred, gets none; a node trying out
-	// routing that gets some is reachable.
-	Unsolicited     int
-	LastUnsolicited time.Time
+	// Unsolicited counts queries from IPs we haven't sent to recently, and
+	// UnsolicitedSources the distinct IPs they came from (to maxContacted),
+	// LastUnsolicited when the last arrived: an inbound path. By IP, not
+	// address: after a send to A:6881 an address-dependent filter admits
+	// A:7000 too, which proves nothing about strangers. A read-only node,
+	// never referred, gets none; a node trying out routing that gets them
+	// from several sources is reachable (one source, any sender's choice,
+	// isn't enough to say so).
+	Unsolicited, UnsolicitedSources int
+	LastUnsolicited                 time.Time
 }
 
 const (
@@ -36,7 +40,7 @@ const (
 
 // Reachability reports the node's reachability evidence (Reachability).
 func (n *Node) Reachability() Reachability {
-	r := Reachability{Reflections: len(n.reflections), Unsolicited: n.unsolicited, LastUnsolicited: n.lastUnsolicited}
+	r := Reachability{Reflections: len(n.reflections), Unsolicited: n.unsolicited, UnsolicitedSources: len(n.unsolicitedFrom), LastUnsolicited: n.lastUnsolicited}
 	votes := map[netip.Addr]int{}
 	for _, ref := range n.reflections {
 		votes[ref.Mapped.Addr().Unmap()]++
@@ -49,10 +53,12 @@ func (n *Node) Reachability() Reachability {
 	return r
 }
 
-// noteContacted remembers a destination, the maxContacted most recently
-// sent to: a peer contacted often stays, however long ago it was first, so
-// its queries (through a pinhole our sends keep open) aren't unsolicited.
-func (n *Node) noteContacted(to netip.AddrPort) {
+// noteContacted remembers a destination's IP, the maxContacted most
+// recently sent to: a peer contacted often stays, however long ago it was
+// first, so its queries (through a pinhole our sends keep open, on any of
+// its ports under address-dependent filtering) aren't unsolicited.
+func (n *Node) noteContacted(dest netip.AddrPort) {
+	to := n.peerKey(dest)
 	if n.contacted == nil {
 		n.contacted = map[netip.AddrPort]*list.Element{}
 		n.contactedOrder = list.New()
@@ -69,10 +75,30 @@ func (n *Node) noteContacted(to netip.AddrPort) {
 	n.contacted[to] = n.contactedOrder.PushBack(to)
 }
 
-// noteQuery counts a query from an address we never sent to.
+// noteQuery counts a query from an IP we haven't sent to recently, and
+// its source among the distinct ones (to maxContacted).
 func (n *Node) noteQuery(now time.Time, from netip.AddrPort) {
-	if n.contacted[netip.AddrPortFrom(from.Addr().Unmap(), from.Port())] == nil {
-		n.unsolicited++
-		n.lastUnsolicited = now
+	ip := n.peerKey(from)
+	if n.contacted[ip] != nil {
+		return
 	}
+	n.unsolicited++
+	n.lastUnsolicited = now
+	if n.unsolicitedFrom == nil {
+		n.unsolicitedFrom = map[netip.AddrPort]bool{}
+	}
+	if len(n.unsolicitedFrom) < maxContacted {
+		n.unsolicitedFrom[ip] = true
+	}
+}
+
+// peerKey is how a peer is told apart for reachability: by IP, or by full
+// address when Unrestricted (many nodes on one loopback IP, as the routing
+// table counts them then).
+func (n *Node) peerKey(a netip.AddrPort) netip.AddrPort {
+	ip := a.Addr().Unmap()
+	if n.cfg.Unrestricted {
+		return netip.AddrPortFrom(ip, a.Port())
+	}
+	return netip.AddrPortFrom(ip, 0)
 }

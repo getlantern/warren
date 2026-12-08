@@ -48,7 +48,7 @@ func TestReachabilityContactedBounded(t *testing.T) {
 	if len(n.contacted) != maxContacted || n.contactedOrder.Len() != maxContacted {
 		t.Fatalf("%d remembered (%d in order), want %d", len(n.contacted), n.contactedOrder.Len(), maxContacted)
 	}
-	if n.contacted[netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 1)] != nil {
+	if n.contacted[n.peerKey(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 1))] != nil {
 		t.Fatal("the least recently sent to wasn't forgotten")
 	}
 }
@@ -65,7 +65,7 @@ func TestReachabilityContactedRecency(t *testing.T) {
 		}
 		n.noteContacted(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 1))
 	}
-	if n.contacted[keep] == nil {
+	if n.contacted[n.peerKey(keep)] == nil {
 		t.Fatal("a destination sent to recently was forgotten")
 	}
 }
@@ -112,5 +112,47 @@ func TestReachabilityExternal(t *testing.T) {
 	reflect(n, 6, other)
 	if got := n.Reachability().External; got.IsValid() {
 		t.Fatalf("a 3-3 split made %v external; want none", got)
+	}
+}
+
+// By IP, not address: after a send to A:6881, an address-dependent filter
+// admits A on any port, which says nothing of strangers. Distinct sources
+// are counted.
+func TestReachabilityByIP(t *testing.T) {
+	// Read-only: a router would ping a new querier back to verify it, and
+	// then it's contacted.
+	n := New(Config{ID: outsiderID(rng(76)), Rand: rng(77), ReadOnly: true})
+	a := netip.MustParseAddrPort("192.0.2.1:6881")
+	n.send(t0, a, "ping", krpc.Args{}, &txn{kind: txPing})
+	n.HandlePacket(t0, netip.AddrPortFrom(a.Addr(), 7000), pingFrom(t, 1))
+	if got := n.Reachability().Unsolicited; got != 0 {
+		t.Fatalf("a contacted IP on another port counted unsolicited (%d)", got)
+	}
+	n.HandlePacket(t0, netip.MustParseAddrPort("198.51.100.1:1"), pingFrom(t, 2))
+	n.HandlePacket(t0, netip.MustParseAddrPort("198.51.100.1:2"), pingFrom(t, 3))
+	n.HandlePacket(t0, netip.MustParseAddrPort("198.51.100.2:1"), pingFrom(t, 4))
+	if r := n.Reachability(); r.Unsolicited != 3 || r.UnsolicitedSources != 2 {
+		t.Fatalf("%d unsolicited from %d sources, want 3 from 2", r.Unsolicited, r.UnsolicitedSources)
+	}
+}
+
+// A peer that sees us elsewhere now replaces its old word: a device that
+// moves under the same routers follows them.
+func TestReflectionsRefreshed(t *testing.T) {
+	n := New(Config{ID: outsiderID(rng(78)), Rand: rng(79)})
+	old, cur := netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("198.51.100.9")
+	for i := 1; i <= 4; i++ {
+		n.reflect(addr(i), netip.AddrPortFrom(old, 4000), t0)
+	}
+	for i := 1; i <= 4; i++ {
+		n.reflect(addr(i), netip.AddrPortFrom(cur, 4000), t0)
+	}
+	if r := n.Reachability(); r.External != cur || r.Reflections != 4 {
+		t.Fatalf("the same peers seeing us moved: external %v of %d reflections; want %v of 4", r.External, r.Reflections, cur)
+	}
+	for _, ref := range n.Reflections() {
+		if ref.Order != -1 {
+			t.Fatalf("a refreshed reflection kept order %d, want -1 (not a new allocation)", ref.Order)
+		}
 	}
 }

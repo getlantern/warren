@@ -477,6 +477,9 @@ func New(cfg Config) (*Endpoint, error) {
 	if cfg.PromoteCheck == 0 {
 		cfg.PromoteCheck = defaultPromoteCheck
 	}
+	if cfg.PromoteAfter < 0 || cfg.PromoteTrial < 0 || cfg.PromoteCheck < 0 {
+		return nil, errors.New("endpoint: PromoteAfter, PromoteTrial and PromoteCheck can't be negative")
+	}
 	if cfg.Promote {
 		if cfg.RelayOnly {
 			return nil, errors.New("endpoint: Promote reveals this endpoint's address, which RelayOnly mustn't")
