@@ -398,15 +398,17 @@ type file struct {
 }
 
 type message struct {
-	Author string `json:"author"`
-	Seq    uint64 `json:"seq"`
-	Text   string `json:"text,omitempty"`
-	File   *file  `json:"file,omitempty"`
+	Kind   string  `json:"kind"` // "post" or "file"
+	Author string  `json:"author"`
+	Seq    uint64  `json:"seq"`
+	Text   *string `json:"text,omitempty"` // a post's, present even when empty
+	File   *file   `json:"file,omitempty"`
 }
 
 // Messages lists the posts and shared files this device can show, as a
-// JSON array of {author, seq, text} or {author, seq, file: {id, size,
-// meta}}, author by author in sequence order. Withheld entries (their
+// JSON array of {kind: "post", author, seq, text} or {kind: "file",
+// author, seq, file: {id, size, meta}}, author by author in sequence
+// order. Withheld entries (their
 // epoch stopped counting) are left out.
 func (c *Client) Messages(group string) (string, error) {
 	g, err := c.group(group)
@@ -424,11 +426,12 @@ func (c *Client) Messages(group string) (string, error) {
 		if m.Withheld {
 			continue
 		}
-		e := message{Author: m.Author, Seq: m.Seq}
+		e := message{Kind: "post", Author: m.Author, Seq: m.Seq}
 		if m.File != nil {
-			e.File = &file{ID: m.File.ID, Size: m.File.Size, Meta: string(m.File.Meta)}
+			e.Kind, e.File = "file", &file{ID: m.File.ID, Size: m.File.Size, Meta: string(m.File.Meta)}
 		} else {
-			e.Text = string(m.Text)
+			text := string(m.Text)
+			e.Text = &text
 		}
 		out = append(out, e)
 	}

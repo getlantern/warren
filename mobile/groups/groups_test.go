@@ -157,7 +157,7 @@ func TestTwoPhones(t *testing.T) {
 	var msgs []message
 	eventually(t, "b lists a's post", func() bool {
 		js, err := b.Messages(gid)
-		return err == nil && json.Unmarshal([]byte(js), &msgs) == nil && len(msgs) > 0 && msgs[0].Text == "hello from a"
+		return err == nil && json.Unmarshal([]byte(js), &msgs) == nil && len(msgs) > 0 && msgs[0].Kind == "post" && msgs[0].Text != nil && *msgs[0].Text == "hello from a"
 	})
 
 	data := bytes.Repeat([]byte("photo "), 50000) // 300 KB, several pieces
@@ -179,7 +179,7 @@ func TestTwoPhones(t *testing.T) {
 			return false
 		}
 		for _, m := range msgs {
-			if m.File != nil && m.File.ID == shared.ID && m.File.Meta == `{"name":"beach.jpg","type":"image/jpeg"}` && m.File.Size == uint64(len(data)) {
+			if m.Kind == "file" && m.File != nil && m.File.ID == shared.ID && m.File.Meta == `{"name":"beach.jpg","type":"image/jpeg"}` && m.File.Size == uint64(len(data)) {
 				author = m.Author
 				return true
 			}
@@ -432,5 +432,31 @@ func TestFetchDir(t *testing.T) {
 	clearStale(fetchDir("./f"), ".f.", map[string]bool{tmp.Name(): true})
 	if _, err := os.Stat(tmp.Name()); err != nil {
 		t.Fatalf("a live fetch's file was removed through another spelling of its directory: %v", err)
+	}
+}
+
+// TestEmptyPost: an empty post still says it's a post, with its (empty)
+// text, so an app can tell it from a file.
+func TestEmptyPost(t *testing.T) {
+	loopback(t)
+	seed := network(t, 3)
+	c, _ := open(t, t.TempDir(), seed)
+	gid, err := c.Create("g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Post(gid, ""); err != nil {
+		t.Fatal(err)
+	}
+	js, err := c.Messages(gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw []map[string]any
+	if err := json.Unmarshal([]byte(js), &raw); err != nil || len(raw) != 1 {
+		t.Fatalf("Messages = %s (%v)", js, err)
+	}
+	if raw[0]["kind"] != "post" || raw[0]["text"] != "" {
+		t.Fatalf("an empty post reads %s, want kind post with text \"\"", js)
 	}
 }
