@@ -29,6 +29,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,6 +40,7 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/endpoint"
 	"github.com/getlantern/warren/group/app"
+	"github.com/getlantern/warren/internal/flock"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
 )
@@ -467,6 +469,10 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	clearStale(dir, prefix, c.fetching)
 	tmp, err := os.CreateTemp(dir, prefix+"*"+fetchSuffix)
 	if err == nil {
+		// Locked while it's written, so another process's cleanup (a second
+		// Client fetching into the same name) leaves it be; this one's
+		// fetches are known by name too, for where locks are per process.
+		_, _ = flock.TryLock(tmp)
 		if c.fetching == nil {
 			c.fetching = map[string]bool{}
 		}
@@ -476,7 +482,17 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	if err != nil {
 		return coded(CodeInvalid, err)
 	}
+	var once sync.Once
+	closeTmp := func() error {
+		var err error
+		once.Do(func() {
+			flock.Unlock(tmp)
+			err = tmp.Close()
+		})
+		return err
+	}
 	defer func() {
+		_ = closeTmp()
 		c.fmu.Lock()
 		delete(c.fetching, tmp.Name())
 		c.fmu.Unlock()
@@ -485,14 +501,19 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	if err == nil {
 		err = tmp.Sync() // on disk before the rename can replace a good file
 	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
+	if runtime.GOOS == "windows" { // which won't rename an open file
+		if cerr := closeTmp(); err == nil {
+			err = cerr
+		}
 	}
 	if fi, serr := os.Stat(out); err == nil && serr == nil {
 		err = os.Chmod(tmp.Name(), fi.Mode().Perm())
 	}
 	if err == nil {
-		err = os.Rename(tmp.Name(), out)
+		err = os.Rename(tmp.Name(), out) // still locked, until it has its name
+	}
+	if cerr := closeTmp(); err == nil {
+		err = cerr
 	}
 	if err != nil {
 		_ = os.Remove(tmp.Name())
@@ -522,7 +543,8 @@ const fetchSuffix = ".fetching"
 
 // clearStale removes the temporary files killed fetches into the same
 // name left in dir: exactly prefix, CreateTemp's digits and fetchSuffix,
-// and not one of this Client's fetches under way (live).
+// not one of this Client's fetches under way (live), and not locked by a
+// fetch under way in another process.
 func clearStale(dir, prefix string, live map[string]bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -537,9 +559,19 @@ func clearStale(dir, prefix string, live map[string]bool) {
 		if mid, ok = strings.CutSuffix(mid, fetchSuffix); !ok || mid == "" || strings.Trim(mid, "0123456789") != "" {
 			continue
 		}
-		if p := filepath.Join(dir, name); !live[p] && e.Type().IsRegular() {
-			_ = os.Remove(p)
+		p := filepath.Join(dir, name)
+		if live[p] || !e.Type().IsRegular() {
+			continue
 		}
+		f, err := os.OpenFile(p, os.O_RDWR, 0)
+		if err != nil {
+			continue
+		}
+		if ok, err := flock.TryLock(f); ok && err == nil {
+			_ = os.Remove(p) // held while removed, so no fetch takes it between
+			flock.Unlock(f)
+		}
+		_ = f.Close()
 	}
 }
 

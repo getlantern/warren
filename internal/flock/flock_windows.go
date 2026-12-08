@@ -1,6 +1,6 @@
 //go:build windows
 
-package app
+package flock
 
 import (
 	"errors"
@@ -9,10 +9,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// tryLock takes f's exclusive OS lock without waiting, false if another
+// TryLock takes f's exclusive OS lock without waiting, false if another
 // open of the file holds it. The lock goes with the file, so a crash frees
 // it.
-func tryLock(f *os.File) (bool, error) { return lockResult(rawLock(f)) }
+func TryLock(f *os.File) (bool, error) { return lockResult(rawLock(f)) }
 
 // rawLock is the OS's answer to taking f's lock, unread.
 func rawLock(f *os.File) error {
@@ -20,8 +20,8 @@ func rawLock(f *os.File) error {
 }
 
 // lockResult reads LockFileEx's answer. A filesystem that takes no
-// byte-range locks (some redirectors) leaves only lockDir's in-process
-// guard, rather than failing Open.
+// byte-range locks (some redirectors) reads as taken, the caller's own
+// guards being all there is.
 func lockResult(err error) (bool, error) {
 	switch {
 	case err == nil:
@@ -34,9 +34,9 @@ func lockResult(err error) (bool, error) {
 	return false, err
 }
 
-// unlock lets f's OS lock go before it closes: Windows frees a closed
-// handle's locks when it gets to it, so an Open right after Close could
+// Unlock lets f's OS lock go before it closes: Windows frees a closed
+// handle's locks when it gets to it, so a lock right after the close could
 // still find them held.
-func unlock(f *os.File) {
+func Unlock(f *os.File) {
 	_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, new(windows.Overlapped))
 }

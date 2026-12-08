@@ -20,6 +20,7 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/driver"
 	"github.com/getlantern/warren/group/app"
+	"github.com/getlantern/warren/internal/flock"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
 )
@@ -407,19 +408,33 @@ func TestCloseDropsQueued(t *testing.T) {
 }
 
 // TestClearStaleKeepsLive: a fetch under way keeps its temporary file,
-// however long it has gone unwritten; a killed one's goes.
+// however long it has gone unwritten, whether it's this Client's (by name)
+// or another process's (by its lock); a killed one's goes.
 func TestClearStaleKeepsLive(t *testing.T) {
 	dir := t.TempDir()
 	live := filepath.Join(dir, ".f.1"+fetchSuffix)
+	locked := filepath.Join(dir, ".f.3"+fetchSuffix)
 	dead := filepath.Join(dir, ".f.2"+fetchSuffix)
-	for _, p := range []string{live, dead} {
+	for _, p := range []string{live, dead, locked} {
 		if err := os.WriteFile(p, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// Another process's fetch, standing in: locks are per open file.
+	f, err := os.OpenFile(locked, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if ok, err := flock.TryLock(f); !ok || err != nil {
+		t.Fatalf("locking: %v, %v", ok, err)
+	}
 	clearStale(dir, ".f.", map[string]bool{live: true})
 	if _, err := os.Stat(live); err != nil {
-		t.Errorf("a live fetch's file was removed: %v", err)
+		t.Errorf("this Client's live fetch's file was removed: %v", err)
+	}
+	if _, err := os.Stat(locked); err != nil {
+		t.Errorf("another process's live fetch's file was removed: %v", err)
 	}
 	if _, err := os.Stat(dead); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a killed fetch's file is still there: %v", err)

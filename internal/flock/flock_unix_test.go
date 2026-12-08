@@ -1,6 +1,6 @@
 //go:build unix
 
-package app
+package flock
 
 import (
 	"errors"
@@ -21,7 +21,7 @@ func TestLockResult(t *testing.T) {
 		{unix.EACCES, false, false},
 		{unix.ENOTSUP, true, false},
 		{unix.ENOSYS, true, false},
-		{unix.ENOLCK, false, true}, // can't lock now: failing Open keeps the guard
+		{unix.ENOLCK, false, true}, // can't lock now: an error keeps the guard
 		{unix.EINVAL, false, true},
 	} {
 		ok, err := lockResult(c.err)
