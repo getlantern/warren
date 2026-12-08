@@ -169,7 +169,8 @@ class _ChatScreenState extends State<ChatScreen> {
       claim = await _claimNext();
       final held = await api.post(gid, t);
       claim = null;
-      text.clear();
+      // Only what was sent: a draft typed while it went stays.
+      if (mounted && text.text.trim() == t) text.clear();
       if (held) _note('Held: it goes out once the group may post again.');
       await refresh();
     } catch (e) {
@@ -182,17 +183,22 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> sharePhoto() async {
     if (sending || restoring) return;
-    final picked = await ImagePicker().pickImage(source: ImageSource.gallery, maxWidth: 2400, imageQuality: 88);
-    if (picked == null) return;
     setState(() => sending = true);
     String? claim;
     try {
+      // Android may kill the app while the gallery is open: the group is
+      // kept, for HomeScreen to share a photo picked then (retrieveLostData).
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(pickingKey, gid);
+      final picked = await ImagePicker().pickImage(source: ImageSource.gallery, maxWidth: 2400, imageQuality: 88);
+      await prefs.remove(pickingKey);
+      if (picked == null || !mounted) return;
       claim = await _claimNext();
       await api.share(gid, picked.path, name: picked.name, type: mimeOf(picked.name));
       claim = null;
       await refresh();
     } catch (e) {
-      _note(e is GroupsError ? e.message : '$e');
+      _note(e is GroupsError ? e.message : 'Couldn\'t share it: $e'); // denied photo access, say
     } finally {
       if (claim != null) await _unclaim(claim);
       if (mounted) setState(() => sending = false);
@@ -399,6 +405,9 @@ class _Bubble extends StatelessWidget {
     );
   }
 }
+
+/// The group a photo is being picked for, kept while the gallery is open.
+const pickingKey = 'picking';
 
 /// Shown while the group restores: this device signs nothing until it's
 /// caught up with what it signed before (its saved state may be older).

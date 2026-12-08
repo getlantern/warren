@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -205,6 +207,25 @@ class _HomeScreenState extends State<HomeScreen> {
     sub = api.events.listen((e) {
       if (e.kind == 'members') refresh();
     });
+    if (Platform.isAndroid) _recoverPick();
+  }
+
+  /// Shares a photo picked while Android killed the app (the gallery open),
+  /// into the group it was picked for.
+  Future<void> _recoverPick() async {
+    final prefs = await SharedPreferences.getInstance();
+    final gid = prefs.getString(pickingKey);
+    if (gid == null) return;
+    await prefs.remove(pickingKey);
+    try {
+      final lost = await ImagePicker().retrieveLostData();
+      final file = lost.file;
+      if (lost.isEmpty || file == null) return;
+      await api.share(gid, file.path, name: file.name, type: mimeOf(file.name));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Shared the photo you picked')));
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Couldn\'t share the photo you picked: $e')));
+    }
   }
 
   @override

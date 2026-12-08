@@ -35,6 +35,13 @@ run it again after a change to the Go code.
 
 ## Limits
 
+- Release builds are signed with the debug key, as Flutter's template
+  does: fine for a demo, but a build anyone else installs needs a real
+  keystore (`android/app/build.gradle.kts`).
+- Nothing in the app's storage is backed up or transferred (Android's
+  backup rules, iOS's excluded-from-backup flag): it holds this device's
+  signing keys, and a copy on another phone would fork its logs.
+
 - Entries carry no time, so a chat orders them as this device first saw
   them (its own posts where it sent them). History that arrives late lands
   late: the app syncs after joining to bring it first.

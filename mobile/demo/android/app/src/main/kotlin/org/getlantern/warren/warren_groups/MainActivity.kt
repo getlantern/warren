@@ -23,6 +23,9 @@ class MainActivity : FlutterActivity() {
         private val calls = Executors.newCachedThreadPool()
         @Volatile private var client: Client? = null
         @Volatile private var sink: EventChannel.EventSink? = null
+        // open and close, one at a time: two Activities (one recreated
+        // while the other's open is under way) mustn't both open Dir.
+        private val lifecycle = Any()
     }
 
     private var mySink: EventChannel.EventSink? = null // this Activity's engine's
@@ -57,7 +60,7 @@ class MainActivity : FlutterActivity() {
     private fun handle(call: MethodCall): Any? {
         fun s(key: String): String = call.argument<String>(key) ?: ""
         fun n(key: String): Long = (call.argument<Number>(key) ?: 0).toLong()
-        if (call.method == "open") {
+        if (call.method == "open") synchronized(lifecycle) {
             client?.let { return null } // already open: this Activity is a recreated one
             val opts = Groups.newOptions(s("dir"))
             opts.seeds = s("seeds")
@@ -70,7 +73,7 @@ class MainActivity : FlutterActivity() {
         }
         val c = client ?: throw Exception("closed: not open")
         return when (call.method) {
-            "close" -> { client = null; c.close(); null }
+            "close" -> synchronized(lifecycle) { if (client === c) { client = null; c.close() }; null }
             "groups" -> c.groups()
             "loadErrors" -> c.loadErrors()
             "create" -> c.create(s("name"))

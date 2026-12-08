@@ -77,6 +77,7 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     func n(_ key: String) -> Int64 { (args[key] as? NSNumber)?.int64Value ?? 0 }
     if call.method == "open" {
       if current() != nil { return nil }
+      excludeFromBackup(s("dir"))
       guard let opts = GroupsNewOptions(s("dir")) else { throw bridgeError("invalid: no options") }
       opts.seeds = s("seeds")
       opts.community = s("community")
@@ -121,6 +122,17 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     default:
       throw bridgeError("invalid: no method \(call.method)")
     }
+  }
+
+  // excludeFromBackup keeps the groups directory out of iCloud and device
+  // backups (and transfers): it holds this device's signing keys, and a
+  // copy restored on another phone would sign as it, forking its logs.
+  private func excludeFromBackup(_ dir: String) {
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    var url = URL(fileURLWithPath: dir, isDirectory: true)
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? url.setResourceValues(values)
   }
 
   // checked runs a binding method that reports its error through a pointer
