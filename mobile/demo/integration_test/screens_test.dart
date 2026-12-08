@@ -30,6 +30,8 @@ void main() {
     await tester.pumpWidget(const WarrenApp());
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).at(0), 'Rachel');
+    await tester.tap(find.text('Advanced'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).at(1), seeds);
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await shot(tester, 'setup');

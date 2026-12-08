@@ -17,7 +17,7 @@ void main() {
 }
 
 /// The app's state: the binding, whether it's open, and the settings it
-/// was opened with (the overlay's routers, this person's name).
+/// was opened with (its bootstrap nodes, this person's name).
 class AppState extends ChangeNotifier {
   AppState(this.api);
   final Groups api;
@@ -39,7 +39,7 @@ class AppState extends ChangeNotifier {
   Future<void> connect(String seeds, String name) async {
     // Both, as load needs both to reconnect at the next start.
     if (name.isEmpty || seeds.isEmpty) {
-      error = name.isEmpty ? 'Give a name: it\'s what others see.' : 'Give a router: host:port.';
+      error = name.isEmpty ? 'Give a name: it\'s what others see.' : 'Give a bootstrap node (Advanced): host:port.';
       notifyListeners();
       return;
     }
@@ -104,7 +104,7 @@ class _WarrenAppState extends State<WarrenApp> {
   }
 }
 
-/// First run: where the overlay's routers are, and what to be called.
+/// First run: what to be called (and, under Advanced, where to bootstrap).
 class SetupScreen extends StatefulWidget {
   const SetupScreen({super.key, required this.state});
   final AppState state;
@@ -113,10 +113,18 @@ class SetupScreen extends StatefulWidget {
   State<SetupScreen> createState() => _SetupScreenState();
 }
 
+/// The bootstrap nodes a fresh install starts from: the group network's
+/// first contacts, which then find the rest. Set at build time
+/// (--dart-define=BOOTSTRAP=host:port,...); the default is a local
+/// groupdemo -router, for trying the app on one machine.
+const defaultBootstrap = String.fromEnvironment('BOOTSTRAP', defaultValue: '127.0.0.1:7000');
+
 class _SetupScreenState extends State<SetupScreen> {
-  late final seeds = TextEditingController(text: widget.state.seeds);
+  late final seeds =
+      TextEditingController(text: widget.state.seeds.isEmpty ? defaultBootstrap : widget.state.seeds);
   late final name = TextEditingController(text: widget.state.name);
   bool busy = false;
+  bool advanced = false; // the bootstrap field shown
 
   Future<void> connect() async {
     setState(() => busy = true);
@@ -142,8 +150,8 @@ class _SetupScreenState extends State<SetupScreen> {
               Reveal(
                 delay: const Duration(milliseconds: 160),
                 child: Text(
-                  'No servers hold your messages. Phones find each other through '
-                  'the burrow\'s routers, then talk directly, end to end.',
+                  'No servers hold your messages. Devices find each other through '
+                  'the burrow, then talk directly, end to end.',
                   style: Burrow.body(16, color: Burrow.dust),
                 ),
               ),
@@ -157,17 +165,30 @@ class _SetupScreenState extends State<SetupScreen> {
                   decoration: const InputDecoration(labelText: 'Your name', hintText: 'What others see'),
                 ),
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 6),
               Reveal(
                 delay: const Duration(milliseconds: 300),
-                child: TextField(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () => setState(() => advanced = !advanced),
+                    icon: Icon(advanced ? Icons.expand_less : Icons.expand_more, color: Burrow.dust, size: 18),
+                    label: Text('Advanced', style: Burrow.body(14, color: Burrow.dust)),
+                  ),
+                ),
+              ),
+              if (advanced) ...[
+                TextField(
                   controller: seeds,
                   keyboardType: TextInputType.url,
                   autocorrect: false,
                   style: Burrow.mono(15, color: Burrow.parchment),
-                  decoration: const InputDecoration(labelText: 'Routers', hintText: 'host:port, host:port'),
+                  decoration: const InputDecoration(labelText: 'Bootstrap nodes', hintText: 'host:port, host:port'),
                 ),
-              ),
+                const SizedBox(height: 6),
+                Text('Where this device first finds the group network; it finds the rest from there.',
+                    style: Burrow.body(13, color: Burrow.dust)),
+              ],
               if (widget.state.error != null) ...[
                 const SizedBox(height: 14),
                 Text(widget.state.error!, style: Burrow.body(14, color: Burrow.ember)),

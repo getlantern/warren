@@ -7,9 +7,16 @@ messages. It runs the Go library through its mobile binding
 channel (`MainActivity.kt`, `AppDelegate.swift`, `lib/groups.dart`).
 
 Devices find each other through a community overlay's routers, so the app
-needs one: run `go run ./cmd/groupdemo -router <public IP> -addr :6881` on a
-host with a public address (or `-router 127.0.0.1` to try it on one Mac),
-and give the app `host:port` at its first screen.
+needs a bootstrap node to start from. It defaults to `127.0.0.1:7000`, a
+local router for trying the app on one machine:
+
+```sh
+go run ./cmd/groupdemo -router 127.0.0.1 -addr 127.0.0.1:7000
+```
+
+For devices on different networks, run one on a host with a public address
+(`-router <public IP> -addr :6881`) and build the app with
+`--dart-define=BOOTSTRAP=<host>:6881`, or enter it under Advanced at first run.
 
 ## Building
 
