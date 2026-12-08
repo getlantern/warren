@@ -462,7 +462,9 @@ func (c *Client) Messages(group string) (string, error) {
 // clobbered one; a new file is private to the app (0600), a replaced one
 // keeps its mode. out is read lexically (link/../x is ./x). A temporary
 // file a killed fetch left (the app killed mid-fetch, say) is removed by a
-// later fetch into out. An author or file ID that isn't one is code
+// later fetch into out, once it's past freshFor, on a filesystem that
+// takes locks: without them a file can't be told from another process's
+// fetch under way, so it's left. An author or file ID that isn't one is code
 // invalid; a file no member announced, code not_found.
 func (c *Client) Fetch(group, author, fileID, out string) error {
 	g, err := c.group(group)
@@ -495,7 +497,9 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 		c.fetching[tmp.Name()] = true // dir is clean, so as clearStale joins it
 	}
 	c.fmu.Unlock()
-	if err != nil {
+	if errors.Is(err, errLock) {
+		return c.wrap(err) // the filesystem's trouble, not the path's
+	} else if err != nil {
 		return coded(CodeInvalid, err)
 	}
 	var once sync.Once
@@ -563,10 +567,15 @@ func createLocked(dir, pattern string) (*os.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := flock.TryLock(f); err != nil {
+		ok, err := flock.TryLock(f)
+		if err != nil {
 			_ = f.Close()
 			_ = os.Remove(f.Name())
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", errLock, err)
+		}
+		if !ok {
+			_ = f.Close() // a cleanup holds it, to remove it: another
+			continue
 		}
 		held, herr := f.Stat()
 		named, nerr := os.Stat(f.Name())
@@ -574,10 +583,17 @@ func createLocked(dir, pattern string) (*os.File, error) {
 			return f, nil
 		}
 		flock.Unlock(f)
-		_ = f.Close() // removed under it: another
+		_ = f.Close()
+		if herr != nil || (nerr != nil && !errors.Is(nerr, os.ErrNotExist)) {
+			_ = os.Remove(f.Name()) // couldn't tell, so not left behind
+		} // else removed under it, or its name now another's: left be
 	}
-	return nil, errors.New("temporary files keep being removed")
+	return nil, fmt.Errorf("%w: temporary files keep being taken", errLock)
 }
+
+// errLock marks createLocked's failures that aren't the path's: the lock,
+// or a cleanup winning every try.
+var errLock = errors.New("locking a temporary file")
 
 // fetchSuffix marks Fetch's temporary files, for the next to clear.
 const fetchSuffix = ".fetching"

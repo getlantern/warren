@@ -75,6 +75,6 @@ func TestTryLockStrict(t *testing.T) {
 		t.Skip("this filesystem takes no locks")
 	}
 	if ok, err := TryLockStrict(second); ok || err != nil {
-		t.Fatalf("second TryLockStrict while held: %v, %v; want false, nil", ok, err)
+		t.Fatalf("second TryLockStrict while held: %v, %v; want false, nil (TMPDIR on NFS, whose locks are per process?)", ok, err)
 	}
 }

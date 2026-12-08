@@ -557,6 +557,6 @@ func TestCreateLocked(t *testing.T) {
 	}
 	defer other.Close()
 	if ok, err := flock.TryLockStrict(other); ok || err != nil {
-		t.Fatalf("a second open took its lock: %v, %v", ok, err)
+		t.Fatalf("a second open took its lock: %v, %v (TMPDIR on NFS, whose locks are per process?)", ok, err)
 	}
 }
