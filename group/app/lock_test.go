@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 // TestTryLock: the OS lock refuses a second open of the file, as another
@@ -39,8 +40,19 @@ func TestTryLock(t *testing.T) {
 		t.Skip("this filesystem's locks don't conflict within a process")
 	}
 	_ = first.Close() // no unlock, as a crash leaves it
-	if ok, err := tryLock(second); !ok || err != nil {
-		t.Fatalf("tryLock after the first closed: %v, %v", ok, err)
+	// Windows frees a closed handle's locks when it gets to them: soon, but
+	// not necessarily by the time CloseHandle returns.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		ok, err := tryLock(second)
+		if err != nil {
+			t.Fatalf("tryLock after the first closed: %v", err)
+		}
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the lock outlived the file that held it")
+		}
 	}
 	unlock(second)
 	third := open()
@@ -91,4 +103,34 @@ func setOSLock(t *testing.T, f func(*os.File) (bool, error)) {
 		held.osLock = prev
 		held.mu.Unlock()
 	})
+}
+
+// TestLockDirCleansPath: a path through a symlink and back up (..) is the
+// directory the App's own paths name, not the symlink target's parent.
+func TestLockDirCleansPath(t *testing.T) {
+	setOSLock(t, func(*os.File) (bool, error) { return true, nil })
+	base, other := t.TempDir(), t.TempDir()
+	child := filepath.Join(other, "child")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, filepath.Join(base, "link")); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	l, err := lockDir(filepath.Join(base, "link") + string(filepath.Separator) + "..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, err := os.Stat(filepath.Join(base, lockFile)); err != nil {
+		t.Fatalf("lock file not in base: %v", err)
+	}
+	lo, err := lockDir(other)
+	if err != nil {
+		t.Fatalf("lockDir of the unrelated %s: %v", other, err)
+	}
+	_ = lo.Close()
+	if _, err := lockDir(base); !errors.Is(err, ErrDirInUse) {
+		t.Fatalf("lockDir of the held base: %v, want ErrDirInUse", err)
+	}
 }
