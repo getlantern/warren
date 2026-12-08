@@ -57,4 +57,9 @@ void main() {
     expect(f.name, 'lantern.png');
     expect(f.isImage, isTrue);
   });
+
+  test('a bare name that parses as JSON is still the name', () async {
+    answer((_) => '[{"kind":"file","author":"bb","seq":1,"file":{"id":"ff","size":9,"meta":"2024"}}]');
+    expect((await Groups().messages('g')).single.file!.name, '2024');
+  });
 }

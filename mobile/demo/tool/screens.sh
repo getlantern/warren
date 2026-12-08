@@ -9,7 +9,7 @@ sim=${2:-iPhone 16}
 work=$(mktemp -d)
 mkdir -p "$out"
 pids=()
-trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done' EXIT
+trap 'for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null; done' EXIT
 waitfor() { for _ in $(seq "$3"); do grep -q -- "$2" "$1" && return 0; sleep 1; done; return 1; }
 
 (cd "$repo" && go build -o "$work/groupdemo" ./cmd/groupdemo) || exit 1

@@ -53,6 +53,8 @@ class SharedFile {
       if (m is Map) {
         name = m['name'] ?? '';
         type = m['type'] ?? '';
+      } else {
+        name = j['meta'] ?? ''; // a bare name that parses as JSON (2024, true)
       }
     } catch (_) {
       name = j['meta'] ?? '';
@@ -176,6 +178,9 @@ class Groups {
       _call('forget', {'group': group, 'author': author, 'file': file});
 
   Future<void> sync(String group) => _call('sync', {'group': group});
+
+  /// Lets a restoring group's device sign again, once it has caught up.
+  Future<void> endRestore(String group) => _call('endRestore', {'group': group});
 
   static List<T> _list<T>(String? json, T Function(Map<String, dynamic>) f) =>
       (jsonDecode(json ?? '[]') as List).map((e) => f(Map<String, dynamic>.from(e))).toList();

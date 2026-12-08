@@ -13,7 +13,7 @@ work=$(mktemp -d)
 sim=${1:-iPhone 16}
 pids=()
 cleanup() {
-	for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
+	for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null; done
 	echo "logs in $work"
 }
 trap cleanup EXIT

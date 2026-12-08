@@ -48,6 +48,8 @@ class AppState extends ChangeNotifier {
       open = true;
     } on GroupsError catch (e) {
       error = e.message;
+    } catch (e) {
+      error = '$e'; // storage, say: not the binding's, but the screen must hear it
     }
     notifyListeners();
   }

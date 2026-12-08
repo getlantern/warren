@@ -28,6 +28,7 @@ class _ChatScreenState extends State<ChatScreen> {
   final files = <String, Future<String>>{}; // file ID → its fetched path
   StreamSubscription<GroupEvent>? sub;
   bool sending = false;
+  late bool restoring = widget.group.restoring;
 
   Groups get api => widget.api;
   String get gid => widget.group.id;
@@ -93,18 +94,34 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Claims the place of this device's next entry, now, before it's
   /// listed: Messages may list it only a tick later, in one batch with what
   /// a sync brought meanwhile, which would put it after them.
-  Future<void> _claimNext() async {
+  int _claimed = 0; // the highest own seq claimed, listed or not
+
+  /// Claims the place of this device's next entry, returning its key: the
+  /// next seq past both what's listed and what was claimed before (a post
+  /// sent a moment ago may not be listed yet).
+  Future<String> _claimNext() async {
     await refresh(); // after what's known: the first load may not have run
     final me = widget.group.me;
-    var last = 0;
+    var last = _claimed;
     for (final m in messages) {
       if (m.author == me && m.seq > last) last = m.seq;
     }
+    _claimed = last + 1;
     final prefs = await SharedPreferences.getInstance();
     final key = 'order:$gid';
     final order = prefs.getStringList(key) ?? [for (final m in messages) '${m.author}/${m.seq}'];
-    final next = '$me/${last + 1}';
+    final next = '$me/$_claimed';
     if (!order.contains(next)) await prefs.setStringList(key, [...order, next]);
+    return next;
+  }
+
+  /// Gives back a claim whose entry was never made (its post failed).
+  Future<void> _unclaim(String claim) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = 'order:$gid';
+    await prefs.setStringList(key, (prefs.getStringList(key) ?? []).where((k) => k != claim).toList());
+    final seq = int.parse(claim.split('/').last);
+    if (_claimed == seq) _claimed = seq - 1;
   }
 
   /// ms in the order this device first saw them: Messages lists them
@@ -141,13 +158,16 @@ class _ChatScreenState extends State<ChatScreen> {
     final t = text.text.trim();
     if (t.isEmpty) return;
     setState(() => sending = true);
+    String? claim;
     try {
-      await _claimNext();
+      claim = await _claimNext();
       final held = await api.post(gid, t);
+      claim = null;
       text.clear();
       if (held) _note('Held: it goes out once the group may post again.');
       await refresh();
     } on GroupsError catch (e) {
+      if (claim != null) await _unclaim(claim);
       _note(e.message);
     }
     if (mounted) setState(() => sending = false);
@@ -157,11 +177,14 @@ class _ChatScreenState extends State<ChatScreen> {
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery, maxWidth: 2400, imageQuality: 88);
     if (picked == null) return;
     setState(() => sending = true);
+    String? claim;
     try {
-      await _claimNext();
+      claim = await _claimNext();
       await api.share(gid, picked.path, name: picked.name, type: mimeOf(picked.name));
+      claim = null;
       await refresh();
     } on GroupsError catch (e) {
+      if (claim != null) await _unclaim(claim);
       _note(e.message);
     }
     if (mounted) setState(() => sending = false);
@@ -180,10 +203,30 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  /// A photo's fetch, kept while it's under way or done; one that failed
+  /// is dropped, so the next build (a refresh, Sync now) tries again.
+  Future<String> _fetch(String author, String id) => files.putIfAbsent(id, () {
+        return api.fetch(gid, author, id).catchError((Object e) {
+          files.remove(id);
+          throw e;
+        });
+      });
+
   void showMembers() {
-    final list = members.values.toList()
-      ..sort((a, b) => a.role == b.role ? a.name.compareTo(b.name) : (a.role == 'owner' ? -1 : 1));
-    showModalBottomSheet(context: context, builder: (context) => _MembersSheet(members: list));
+    // In the binding's order: by role (owner, admin, member, mirror), then name.
+    showModalBottomSheet(context: context, builder: (context) => _MembersSheet(members: members.values.toList()));
+  }
+
+  Future<void> endRestore() async {
+    try {
+      await api.sync(gid); // caught up first, as far as members can tell it
+    } on GroupsError catch (_) {}
+    try {
+      await api.endRestore(gid);
+      if (mounted) setState(() => restoring = false);
+    } on GroupsError catch (e) {
+      _note(e.message);
+    }
   }
 
   Future<void> syncNow() async {
@@ -213,6 +256,7 @@ class _ChatScreenState extends State<ChatScreen> {
       body: BurrowBackground(
         glow: const Alignment(0.9, -1),
         child: Column(children: [
+          if (restoring) _RestoringBanner(onCaughtUp: endRestore),
           Expanded(
             child: messages.isEmpty
                 ? Center(
@@ -235,9 +279,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         message: m,
                         mine: mine,
                         author: first && !mine ? (members[m.author]?.name ?? short(m.author)) : null,
-                        image: m.file != null && m.file!.isImage
-                            ? files.putIfAbsent(m.file!.id, () => api.fetch(gid, m.author, m.file!.id))
-                            : null,
+                        image: m.file != null && m.file!.isImage ? _fetch(m.author, m.file!.id) : null,
                       );
                     },
                   ),
@@ -329,6 +371,32 @@ class _Bubble extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Shown while the group restores: this device signs nothing until it's
+/// caught up with what it signed before (its saved state may be older).
+class _RestoringBanner extends StatelessWidget {
+  const _RestoringBanner({required this.onCaughtUp});
+  final VoidCallback onCaughtUp;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+      decoration: BoxDecoration(
+        color: Burrow.soil,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Burrow.ember.withValues(alpha: 0.6)),
+      ),
+      child: Row(children: [
+        Expanded(
+          child: Text('Restoring: catching up before you can post here.', style: Burrow.body(14, color: Burrow.dust)),
+        ),
+        TextButton(onPressed: onCaughtUp, child: Text('I\'m caught up', style: Burrow.body(14, color: Burrow.lantern))),
+      ]),
     );
   }
 }

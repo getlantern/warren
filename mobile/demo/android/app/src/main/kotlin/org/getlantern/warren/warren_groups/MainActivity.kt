@@ -15,10 +15,15 @@ import java.util.concurrent.Executors
 // channel for calls, an event channel for its Listener. Calls block, so
 // they run on a thread of their own, results posted back to the main one.
 class MainActivity : FlutterActivity() {
-    private val main = Handler(Looper.getMainLooper())
-    private val calls = Executors.newCachedThreadPool()
-    @Volatile private var client: Client? = null
-    @Volatile private var sink: EventChannel.EventSink? = null
+    // The Client and its Listener's sink live as long as the process, not
+    // the Activity: a recreated Activity (back at the root, the OS
+    // reclaiming it) finds the Client still open, which still holds Dir.
+    companion object {
+        private val main = Handler(Looper.getMainLooper())
+        private val calls = Executors.newCachedThreadPool()
+        @Volatile private var client: Client? = null
+        @Volatile private var sink: EventChannel.EventSink? = null
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -44,7 +49,7 @@ class MainActivity : FlutterActivity() {
         fun s(key: String): String = call.argument<String>(key) ?: ""
         fun n(key: String): Long = (call.argument<Number>(key) ?: 0).toLong()
         if (call.method == "open") {
-            client?.let { return null } // already open: the Activity was recreated
+            client?.let { return null } // already open: this Activity is a recreated one
             val opts = Groups.newOptions(s("dir"))
             opts.seeds = s("seeds")
             opts.community = s("community")
