@@ -198,23 +198,3 @@ func TestLineHelpers(t *testing.T) {
 		t.Errorf("printable = %q, want %q", got, want)
 	}
 }
-
-// TestLockDir: a second owner of a directory is refused until the first
-// lets go.
-func TestLockDir(t *testing.T) {
-	dir := t.TempDir()
-	first, err := lockDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second, err := lockDir(dir); err == nil {
-		_ = second.Close()
-		t.Fatal("a second lockDir on a held directory succeeded")
-	}
-	_ = first.Close()
-	again, err := lockDir(dir)
-	if err != nil {
-		t.Fatalf("lockDir after the first closed: %v", err)
-	}
-	_ = again.Close()
-}

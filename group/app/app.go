@@ -30,7 +30,8 @@ import (
 // Config sets up an App.
 type Config struct {
 	// Dir holds every group's state; it is created if need be. One App
-	// must own it.
+	// owns it: Open holds a lock on it until Close, and a second Open on
+	// it fails with ErrDirInUse.
 	Dir string
 	// Endpoint configures the host's network endpoint (its DHT, its
 	// sockets).
@@ -97,6 +98,9 @@ type App struct {
 	evBusy   bool // dispatch is handing a batch to OnEvent
 	evDone   chan struct{}
 
+	// lock is Dir's, held from Open until Close has finished.
+	lock *os.File
+
 	// closeDone is closed once Close has finished, closeErr its result.
 	closeDone chan struct{}
 	closeErr  error
@@ -118,22 +122,29 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 	if err := mkdirDurable(filepath.Join(cfg.Dir, groupsDir)); err != nil {
 		return nil, fmt.Errorf("app: opening %s: %w", cfg.Dir, err)
 	}
+	lock, err := lockDir(cfg.Dir)
+	if err != nil {
+		return nil, err
+	}
 	h, err := node.NewHost(cfg.Endpoint)
 	if err != nil {
+		_ = lock.Close()
 		return nil, fmt.Errorf("app: starting the host: %w", err)
 	}
 	if len(cfg.Seeds) > 0 {
 		if _, err := h.Endpoint().DHT().Bootstrap(ctx, cfg.Seeds); err != nil {
 			_ = h.Close()
+			_ = lock.Close()
 			return nil, fmt.Errorf("app: bootstrapping the DHT: %w", err)
 		}
 	}
 	entries, err := os.ReadDir(filepath.Join(cfg.Dir, groupsDir))
 	if err != nil {
 		_ = h.Close()
+		_ = lock.Close()
 		return nil, err
 	}
-	a := &App{cfg: cfg, host: h, groups: map[string]*Group{}, evDone: make(chan struct{}), closeDone: make(chan struct{}), joinMu: make(chan struct{}, 1)}
+	a := &App{cfg: cfg, host: h, lock: lock, groups: map[string]*Group{}, evDone: make(chan struct{}), closeDone: make(chan struct{}), joinMu: make(chan struct{}, 1)}
 	a.evCond = sync.NewCond(&a.evMu)
 	go a.dispatch()
 	a.ctx, a.stop = context.WithCancel(context.Background())
@@ -372,8 +383,30 @@ func (a *App) closeAll() error {
 	a.evClosed = true
 	a.evCond.Broadcast()
 	a.evMu.Unlock()
-	<-a.evDone // every event out before Close returns
+	<-a.evDone                          // every event out before Close returns
+	errs = append(errs, a.lock.Close()) // last: everything is saved, and another App may open Dir
 	return errors.Join(errs...)
+}
+
+// lockFile is the file in Dir whose lock says an App owns it.
+const lockFile = ".lock"
+
+// lockDir takes dir for this App: two on one directory would load one
+// member identity and sign different entries at one sequence number.
+func lockDir(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("app: opening %s: %w", dir, err)
+	}
+	ok, err := tryLock(f)
+	if err == nil && !ok {
+		err = ErrDirInUse
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("app: locking %s: %w", dir, err)
+	}
+	return f, nil
 }
 
 // leaveBound is how long a group's Leave may wait at Close: a session
@@ -454,6 +487,9 @@ var ErrAlreadyMember = errors.New("app: already a member of the group")
 
 // ErrClosed means the App was closed.
 var ErrClosed = errors.New("app: closed")
+
+// ErrDirInUse means another App, in this process or another, has Dir open.
+var ErrDirInUse = errors.New("app: another App has the directory open")
 
 // dirFor is the directory a membership's state is kept in: named by this
 // device's member key for the group, which a joiner knows before it learns

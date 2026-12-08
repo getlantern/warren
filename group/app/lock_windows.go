@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package app
 
 import (
 	"os"
@@ -9,7 +9,8 @@ import (
 )
 
 // tryLock takes f's exclusive lock without waiting, false if another
-// process holds it. The lock goes with the process, so a crash frees it.
+// open of the file holds it, in this process or another. The lock goes
+// with the file, so a crash frees it.
 func tryLock(f *os.File) (bool, error) {
 	ol := new(windows.Overlapped)
 	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ol)

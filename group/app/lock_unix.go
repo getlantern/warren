@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package app
 
 import (
 	"os"
@@ -9,7 +9,8 @@ import (
 )
 
 // tryLock takes f's exclusive lock without waiting, false if another
-// process holds it. The lock goes with the process, so a crash frees it.
+// open of the file holds it, in this process or another. The lock goes
+// with the file, so a crash frees it.
 func tryLock(f *os.File) (bool, error) {
 	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 	if err == unix.EWOULDBLOCK {

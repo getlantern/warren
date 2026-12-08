@@ -681,7 +681,12 @@ a failed save) arrive through `Config.OnEvent`, one at a time and in the
 order the App saw them. Each group lives in a
 directory named by this device's member key for it (known before a
 joiner learns the group's ID): its identity, its roster and logs, the
-invites it issued, and its content (`content.DirStore`).
+invites it issued, and its content (`content.DirStore`). One App owns
+the directory: `Open` locks it (`.lock`, an OS file lock, freed by a
+crash too) until `Close`, and a second `Open` on it, in this process or
+another, fails with `app.ErrDirInUse`. Two Apps on one directory would
+load the same member keys and sign different entries at one sequence
+number.
 
 Every entry this device's own log gains is saved before any peer can
 read it: the node calls `node.Config.Wrote` with the group held when the
