@@ -709,8 +709,9 @@ reached through `Group.Node`.
 gomobile (`gomobile bind`, once with `-target=android -androidapi 24`
 and once with `-target=ios,iossimulator`, each run alone): a
 `Client` per app, calls keyed by group ID, lists as JSON strings, events
-through a `Listener`, files shared and fetched by path so photos never
-cross the bridge as bytes, and errors that start with a stable code
+through a `Listener`, files shared by path and fetched into the
+Client's own storage (`Fetch` returns the path), so photos never cross
+the bridge as bytes, and errors that start with a stable code
 (`dir_in_use: ...`). A device runs read-only in a community overlay and
 needs its routers as seeds, as `cmd/groupdemo` does. The Flutter demo
 app is the next layer, over this one.

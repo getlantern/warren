@@ -207,20 +207,23 @@ func TestTwoPhones(t *testing.T) {
 			t.Errorf("entry %v: kind %v with text %v, file %v", m, m["kind"], text, f)
 		}
 	}
-	out := filepath.Join(t.TempDir(), "got.jpg")
-	if err := a.Fetch(gid, author, shared.ID, out); err != nil {
+	fetched, err := a.Fetch(gid, author, shared.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(out); err != nil || !bytes.Equal(got, data) {
+	if got, err := os.ReadFile(fetched); err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("fetched %d bytes (%v), want %d", len(got), err, len(data))
 	}
-	if fi, err := os.Stat(out); err != nil {
+	if fi, err := os.Stat(fetched); err != nil {
 		t.Fatal(err)
 	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 { // Windows has no such modes
 		t.Fatalf("fetched file mode %v, want 0600", fi.Mode().Perm())
 	}
-	if left, _ := os.ReadDir(a.fetchDir); len(left) > 0 {
+	if left, _ := os.ReadDir(filepath.Join(a.opts.Dir, fetchingDir)); len(left) > 0 {
 		t.Errorf("Fetch left %d temporary files", len(left))
+	}
+	if again, err := a.Fetch(gid, author, shared.ID); err != nil || again != fetched {
+		t.Errorf("a second Fetch = %s, %v; want %s at once", again, err, fetched)
 	}
 
 	var members []member
@@ -273,14 +276,14 @@ func TestErrorCodes(t *testing.T) {
 	check("Invite of 2^32 uses", err, CodeInvalid)
 	_, err = c.Invite(gid, 1, 1<<62)
 	check("Invite with a ttl past a Duration", err, CodeInvalid)
-	err = c.Fetch(gid, "zz", strings.Repeat("ab", 32), filepath.Join(t.TempDir(), "x"))
+	_, err = c.Fetch(gid, "zz", strings.Repeat("ab", 32))
 	check("Fetch with a bad author", err, CodeInvalid)
 	me := ""
 	var gs []groupInfo
 	if json.Unmarshal([]byte(c.Groups()), &gs) == nil && len(gs) == 1 {
 		me = gs[0].Me
 	}
-	err = c.Fetch(gid, me, strings.Repeat("ab", 32), filepath.Join(t.TempDir(), "x"))
+	_, err = c.Fetch(gid, me, strings.Repeat("ab", 32))
 	check("Fetch of a file nobody shared", err, CodeNotFound)
 	if _, err := c.Create("a group"); err != nil {
 		t.Fatal(err)
@@ -444,28 +447,5 @@ func TestOpenClearsFetching(t *testing.T) {
 	open(t, dir, seed)
 	if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a killed fetch's file is still there: %v", err)
-	}
-}
-
-// TestPlaceAcrossFilesystems: when out can't be renamed into (another
-// filesystem), the file is copied beside it and renamed there, leaving
-// nothing else beside it.
-func TestPlaceAcrossFilesystems(t *testing.T) {
-	rename = func(string, string) error { return &os.LinkError{Op: "rename", Err: errors.New("cross-device link")} }
-	t.Cleanup(func() { rename = os.Rename })
-	tmp := filepath.Join(t.TempDir(), "tmp")
-	if err := os.WriteFile(tmp, []byte("photo"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	outDir := t.TempDir()
-	out := filepath.Join(outDir, "got.jpg")
-	if err := place(tmp, out); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(out); err != nil || string(got) != "photo" {
-		t.Fatalf("out reads %q (%v)", got, err)
-	}
-	if entries, _ := os.ReadDir(outDir); len(entries) != 1 {
-		t.Fatalf("beside out: %d files, want just out", len(entries))
 	}
 }

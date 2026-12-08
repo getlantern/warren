@@ -1,7 +1,8 @@
 // Package groups is the mobile binding for private groups (group/app),
 // shaped for gomobile: plain types (string, []byte, int64, bool, error),
-// lists as JSON strings, events through a Listener, and files by path,
-// so a photo or video never crosses the bridge as bytes.
+// lists as JSON strings, events through a Listener, and files by path
+// (shared from one, fetched into the Client's storage and returned as
+// one), so a photo or video never crosses the bridge as bytes.
 //
 //	gomobile bind -target=android -androidapi 24 -o groups.aar ./mobile/groups
 //	gomobile bind -target=ios,iossimulator -o Groups.xcframework ./mobile/groups
@@ -35,7 +36,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/endpoint"
@@ -86,7 +86,6 @@ type Client struct {
 	once   sync.Once
 	err    error // Close's
 
-	fetchDir string // Fetch's temporary files, in Options.Dir
 }
 
 // queue hands events to the Listener from a goroutine of its own, so the
@@ -194,12 +193,14 @@ func Open(o *Options, l Listener) (*Client, error) {
 		}
 		return nil, wrap(err)
 	}
-	c := &Client{a: a, opts: *o, events: events, fetchDir: filepath.Join(o.Dir, fetchingDir)}
+	c := &Client{a: a, opts: *o, events: events}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
-	// Emptied of what killed fetches left: the App holds Dir, so no other
-	// Client is fetching into it.
-	_ = os.RemoveAll(c.fetchDir)
-	if err := os.MkdirAll(c.fetchDir, 0o700); err != nil {
+	// Emptied of what killed fetches left: the App holds Dir (an app's
+	// private storage, a local filesystem that takes the lock), so no
+	// other Client is fetching into it.
+	fetching := filepath.Join(o.Dir, fetchingDir)
+	_ = os.RemoveAll(fetching)
+	if err := os.MkdirAll(fetching, 0o700); err != nil {
 		_ = c.Close()
 		return nil, coded(CodeOther, err)
 	}
@@ -461,120 +462,74 @@ func (c *Client) Messages(group string) (string, error) {
 	return marshal(out), nil
 }
 
-// Fetch fetches a shared file whole into out, bounded by TransferSeconds.
-// It writes into a temporary file in the Client's own directory, synced,
-// and renames it to out, so a fetch cut short leaves neither a partial
-// file nor a clobbered one; a new file is private to the app (0600), a
-// replaced one keeps its mode. Should out be on another filesystem, it's
-// copied beside out and renamed there instead. A killed fetch's
+// Fetch fetches a shared file whole into the Client's own storage and
+// returns its path, bounded by TransferSeconds: the app shows it from
+// there, or exports it (to a gallery, a share sheet) as the platform
+// does. It's written into a temporary file, synced, and renamed into
+// place, so the path only ever holds the whole file, private to the app
+// (0600); a file fetched before is returned at once. A killed fetch's
 // temporary file is removed at the next Open. An author or file ID that
 // isn't one is code invalid; a file no member announced, code not_found.
-func (c *Client) Fetch(group, author, fileID, out string) error {
+func (c *Client) Fetch(group, author, fileID string) (string, error) {
 	g, err := c.group(group)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !isID(author) || !isID(fileID) {
-		return coded(CodeInvalid, errors.New("author and file are 64 hex digits"))
+		return "", coded(CodeInvalid, errors.New("author and file are 64 hex digits"))
+	}
+	// By group and ID: a group's IDs are its own (its key seals them).
+	dir := filepath.Join(c.opts.Dir, filesDir, g.ID())
+	path := filepath.Join(dir, fileID)
+	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+		return path, nil // only ever whole: renamed into place once fetched
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", c.wrap(err)
 	}
 	ctx, cancel := c.transfer()
 	defer cancel()
 	r, err := g.Open(ctx, author, fileID)
 	if err != nil {
-		return c.wrap(err)
+		return "", c.wrap(err)
 	}
 	defer func() { _ = r.Close() }()
-	tmp, err := os.CreateTemp(c.fetchDir, "*")
+	tmp, err := os.CreateTemp(filepath.Join(c.opts.Dir, fetchingDir), "*")
 	if err != nil {
-		return c.wrap(err) // the Client's directory, not out: not the caller's path
+		return "", c.wrap(err)
 	}
-	defer func() { _ = os.Remove(tmp.Name()) }() // gone once renamed; else not left
+	placed := false
+	defer func() {
+		if !placed {
+			_ = os.Remove(tmp.Name()) // not after the rename: its name may be another fetch's by then
+		}
+	}()
 	_, err = io.Copy(tmp, r)
 	if err == nil {
-		err = tmp.Sync() // on disk before the rename can replace a good file
+		err = tmp.Sync() // on disk before it's renamed into place
 	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
-	if err != nil {
-		return c.wrap(err)
-	}
-	return place(tmp.Name(), out)
-}
-
-// fetchingDir holds Fetch's temporary files, in Options.Dir: the Client
-// owns it alone (app.Open locks Dir), so Open empties it of what killed
-// fetches left.
-const fetchingDir = "fetching"
-
-// rename is os.Rename; a test makes it fail as across filesystems.
-var rename = os.Rename
-
-// place moves the fetched file at tmp to out: a rename, or, should out be
-// on another filesystem (or the rename fail else how), a copy beside out
-// renamed into place. A new out is 0600, a replaced one keeps its mode.
-func place(tmp, out string) error {
-	mode := os.FileMode(0o600)
-	if fi, err := os.Stat(out); err == nil {
-		mode = fi.Mode().Perm()
-	}
-	if err := os.Chmod(tmp, mode); err != nil {
-		return coded(CodeOther, err)
-	}
-	if err := rename(tmp, out); err == nil {
-		syncDir(filepath.Dir(out))
-		return nil
-	} else if err := copyBeside(tmp, out, mode); err != nil {
-		return coded(CodeInvalid, err) // out's directory: the caller's path
-	}
-	return nil
-}
-
-// copyBeside copies tmp into a temporary file beside out, synced, and
-// renames it into place.
-func copyBeside(tmp, out string, mode os.FileMode) error {
-	src, err := os.Open(tmp)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	dir := filepath.Dir(out)
-	dst, err := os.CreateTemp(dir, "."+shorten(filepath.Base(out), 100)+".*.fetching")
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(dst, src)
 	if err == nil {
-		err = dst.Sync()
-	}
-	if cerr := dst.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Chmod(dst.Name(), mode)
-	}
-	if err == nil {
-		err = os.Rename(dst.Name(), out)
+		err = os.Rename(tmp.Name(), path) // one filesystem: both in Options.Dir
 	}
 	if err != nil {
-		_ = os.Remove(dst.Name())
-		return err
+		return "", c.wrap(err)
 	}
+	placed = true
 	syncDir(dir)
-	return nil
+	return path, nil
 }
 
-// shorten cuts s to at most n bytes, on a rune boundary, leaving room under
-// NAME_MAX for what's put around it.
-func shorten(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
+// The Client's directories in Options.Dir, beside group/app's: fetched
+// files, by group, and Fetch's temporary files, which the Client owns
+// alone (app.Open locks Dir), so Open empties it of what killed fetches
+// left.
+const (
+	filesDir    = "files"
+	fetchingDir = "fetching"
+)
 
 func isID(s string) bool {
 	b, err := hex.DecodeString(s)
