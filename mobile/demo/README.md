@@ -9,8 +9,13 @@ channel (`MainActivity.kt`, `AppDelegate.swift`, `lib/groups.dart`).
 Devices find each other through a community overlay's routers, so the app
 needs a bootstrap node to start from. It defaults to a local router on port
 7000, for trying the app on one machine: `127.0.0.1:7000` from macOS or the
-iOS simulator, `10.0.2.2:7000` (the host) from an Android emulator. A
-physical phone needs a router it can reach.
+iOS simulator. A physical phone needs a router it can reach.
+
+An Android emulator reaches the Mac at `10.0.2.2`, so it finds a router on
+`127.0.0.1:7000`, but not the devices the overlay knows at `127.0.0.1` (to
+the emulator, that's itself). Run the router and any `groupdemo` devices on
+the Mac's LAN address instead (`-router <LAN IP> -addr <LAN IP>:7000`, and
+`-seeds <LAN IP>:7000`) and build with `--dart-define=BOOTSTRAP=<LAN IP>:7000`.
 
 ```sh
 go run ./cmd/groupdemo -router 127.0.0.1 -addr 127.0.0.1:7000

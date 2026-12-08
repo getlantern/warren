@@ -27,21 +27,29 @@ class AppState extends ChangeNotifier {
   String? error;
 
   static const _seedsKey = 'seeds', _nameKey = 'name';
+  static const _oldDefault = '127.0.0.1:7000';
+
+  /// Whether the last connect failed for want of a name, not the bootstrap.
+  bool nameMissing = false;
 
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
     // Saved only when the person set one: otherwise this build's default,
     // so a later build's BOOTSTRAP takes.
     seeds = prefs.getString(_seedsKey) ?? '';
+    if (seeds == _oldDefault) seeds = ''; // saved by builds that saved even the default
     name = prefs.getString(_nameKey) ?? '';
     if (name.isNotEmpty) await connect(seeds.isEmpty ? defaultBootstrap : seeds, name);
     notifyListeners();
   }
 
   Future<void> connect(String seeds, String name) async {
-    // Both, as load needs both to reconnect at the next start.
-    if (name.isEmpty || seeds.isEmpty) {
-      error = name.isEmpty ? 'Give a name: it\'s what others see.' : 'Give a bootstrap node: host:port.';
+    // A name, which load needs to reconnect at the next start. An empty
+    // bootstrap is this build's default.
+    if (seeds.isEmpty) seeds = defaultBootstrap;
+    nameMissing = name.isEmpty;
+    if (name.isEmpty) {
+      error = 'Give a name: it\'s what others see.';
       notifyListeners();
       return;
     }
@@ -53,6 +61,8 @@ class AppState extends ChangeNotifier {
       await api.open(dir: '${dir.path}/groups', seeds: seeds);
       opened = true;
       final prefs = await SharedPreferences.getInstance();
+      // Saved only when it's not this build's default (typed or prefilled,
+      // the same node), so a later build's default takes.
       if (seeds == defaultBootstrap) {
         await prefs.remove(_seedsKey);
         seeds = '';
@@ -125,8 +135,9 @@ class SetupScreen extends StatefulWidget {
 /// (--dart-define=BOOTSTRAP=host:port,...); the default is a groupdemo
 /// -router on this machine's port 7000, for trying the app on one machine:
 /// the Mac itself from macOS or the iOS simulator, its host (10.0.2.2) from
-/// an Android emulator. A phone needs a real one.
-final String defaultBootstrap = const bool.hasEnvironment('BOOTSTRAP')
+/// an Android emulator, which reaches that router but not peers the overlay
+/// knows at 127.0.0.1 (see the README). A phone needs a real one.
+final String defaultBootstrap = const String.fromEnvironment('BOOTSTRAP').isNotEmpty
     ? const String.fromEnvironment('BOOTSTRAP')
     : (Platform.isAndroid ? '10.0.2.2:7000' : '127.0.0.1:7000');
 
@@ -137,7 +148,8 @@ class _SetupScreenState extends State<SetupScreen> {
   bool busy = false;
   // The bootstrap field shown: when the person set one, or connecting
   // failed (the bootstrap the likeliest cause, and the field to fix it).
-  late bool advanced = widget.state.error != null || (widget.state.seeds.isNotEmpty && widget.state.seeds != defaultBootstrap);
+  late bool advanced = (widget.state.error != null && !widget.state.nameMissing) ||
+      (widget.state.seeds.isNotEmpty && widget.state.seeds != defaultBootstrap);
 
   Future<void> connect() async {
     setState(() => busy = true);
@@ -145,7 +157,7 @@ class _SetupScreenState extends State<SetupScreen> {
     if (mounted) {
       setState(() {
         busy = false;
-        if (widget.state.error != null) advanced = true;
+        if (widget.state.error != null && !widget.state.nameMissing) advanced = true;
       });
     }
   }
