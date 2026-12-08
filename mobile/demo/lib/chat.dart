@@ -26,8 +26,10 @@ class _ChatScreenState extends State<ChatScreen> {
   List<Message> messages = [];
   Map<String, Member> members = {};
   final files = <String, Future<String>>{}; // file ID → its fetched path
+  final failedAt = <String, DateTime>{}; // file ID → when its last fetch failed
   StreamSubscription<GroupEvent>? sub;
   bool sending = false;
+  bool ending = false; // a restore's end under way
   late bool restoring = widget.group.restoring;
 
   Groups get api => widget.api;
@@ -91,14 +93,14 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  /// Claims the place of this device's next entry, now, before it's
-  /// listed: Messages may list it only a tick later, in one batch with what
-  /// a sync brought meanwhile, which would put it after them.
   int _claimed = 0; // the highest own seq claimed, listed or not
+  final _pending = <String>{}; // claims whose post or share is under way
 
-  /// Claims the place of this device's next entry, returning its key: the
-  /// next seq past both what's listed and what was claimed before (a post
-  /// sent a moment ago may not be listed yet).
+  /// Claims the place of this device's next entry, now, before it's
+  /// listed (Messages may list it only a tick later, in one batch with what
+  /// a sync brought meanwhile, which would put it after them), returning
+  /// its key: the next seq past both what's listed and what was claimed
+  /// before (a post sent a moment ago may not be listed yet).
   Future<String> _claimNext() async {
     await refresh(); // after what's known: the first load may not have run
     final me = widget.group.me;
@@ -111,12 +113,14 @@ class _ChatScreenState extends State<ChatScreen> {
     final key = 'order:$gid';
     final order = prefs.getStringList(key) ?? [for (final m in messages) '${m.author}/${m.seq}'];
     final next = '$me/$_claimed';
-    if (!order.contains(next)) await prefs.setStringList(key, [...order, next]);
+    _pending.add(next);
+    await prefs.setStringList(key, [...order.where((k) => k != next), next]); // at the end, even if a stale claim had it
     return next;
   }
 
   /// Gives back a claim whose entry was never made (its post failed).
   Future<void> _unclaim(String claim) async {
+    _pending.remove(claim);
     final prefs = await SharedPreferences.getInstance();
     final key = 'order:$gid';
     await prefs.setStringList(key, (prefs.getStringList(key) ?? []).where((k) => k != claim).toList());
@@ -132,9 +136,11 @@ class _ChatScreenState extends State<ChatScreen> {
     final prefs = await SharedPreferences.getInstance();
     final key = 'order:$gid';
     final byKey = {for (final m in ms) '${m.author}/${m.seq}': m};
-    final mine = '${widget.group.me}/';
-    // Kept: what's listed, and this device's claims not listed yet.
-    final order = (prefs.getStringList(key) ?? []).where((k) => byKey.containsKey(k) || k.startsWith(mine)).toList();
+    // Kept: what's listed, and this screen's claims under way or made but not
+    // listed yet. A claim left by a post that never was (the app killed
+    // mid-post) goes.
+    final order = (prefs.getStringList(key) ?? []).where((k) => byKey.containsKey(k) || _pending.contains(k)).toList();
+    _pending.removeWhere(byKey.containsKey); // listed now: placed
     final known = order.toSet();
     order.addAll(byKey.keys.where((k) => !known.contains(k)));
     await prefs.setStringList(key, order);
@@ -156,7 +162,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> send() async {
     final t = text.text.trim();
-    if (t.isEmpty) return;
+    if (t.isEmpty || sending || restoring) return; // Enter while one's under way: not twice
     setState(() => sending = true);
     String? claim;
     try {
@@ -166,14 +172,16 @@ class _ChatScreenState extends State<ChatScreen> {
       text.clear();
       if (held) _note('Held: it goes out once the group may post again.');
       await refresh();
-    } on GroupsError catch (e) {
+    } catch (e) {
+      _note(e is GroupsError ? e.message : '$e');
+    } finally {
       if (claim != null) await _unclaim(claim);
-      _note(e.message);
+      if (mounted) setState(() => sending = false);
     }
-    if (mounted) setState(() => sending = false);
   }
 
   Future<void> sharePhoto() async {
+    if (sending || restoring) return;
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery, maxWidth: 2400, imageQuality: 88);
     if (picked == null) return;
     setState(() => sending = true);
@@ -183,11 +191,12 @@ class _ChatScreenState extends State<ChatScreen> {
       await api.share(gid, picked.path, name: picked.name, type: mimeOf(picked.name));
       claim = null;
       await refresh();
-    } on GroupsError catch (e) {
+    } catch (e) {
+      _note(e is GroupsError ? e.message : '$e');
+    } finally {
       if (claim != null) await _unclaim(claim);
-      _note(e.message);
+      if (mounted) setState(() => sending = false);
     }
-    if (mounted) setState(() => sending = false);
   }
 
   Future<void> invite() async {
@@ -203,29 +212,45 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  /// A photo's fetch, kept while it's under way or done; one that failed
-  /// is dropped, so the next build (a refresh, Sync now) tries again.
-  Future<String> _fetch(String author, String id) => files.putIfAbsent(id, () {
-        return api.fetch(gid, author, id).catchError((Object e) {
-          files.remove(id);
-          throw e;
-        });
+  /// A photo's fetch, kept while it's under way or done. One that failed
+  /// stays failed for retryAfter, then the next build tries again: not at
+  /// every build, each a connection to its author, whom a member lets call
+  /// three times a minute.
+  Future<String> _fetch(String author, String id) {
+    final failed = failedAt[id];
+    if (failed != null && DateTime.now().difference(failed) >= retryAfter) {
+      files.remove(id);
+      failedAt.remove(id);
+    }
+    return files.putIfAbsent(id, () {
+      return api.fetch(gid, author, id).catchError((Object e, StackTrace st) {
+        failedAt[id] = DateTime.now();
+        return Future<String>.error(e, st);
       });
+    });
+  }
+
+  static const retryAfter = Duration(seconds: 30);
 
   void showMembers() {
     // In the binding's order: by role (owner, admin, member, mirror), then name.
     showModalBottomSheet(context: context, builder: (context) => _MembersSheet(members: members.values.toList()));
   }
 
+  /// Ends the restore once a sync has caught this device up: ending it
+  /// without one could sign again at numbers it signed before (a fork).
   Future<void> endRestore() async {
+    if (ending) return;
+    setState(() => ending = true);
     try {
-      await api.sync(gid); // caught up first, as far as members can tell it
-    } on GroupsError catch (_) {}
-    try {
+      await api.sync(gid);
       await api.endRestore(gid);
       if (mounted) setState(() => restoring = false);
+      await refresh();
     } on GroupsError catch (e) {
-      _note(e.message);
+      _note('Not caught up yet: ${e.message}');
+    } finally {
+      if (mounted) setState(() => ending = false);
     }
   }
 
@@ -256,7 +281,7 @@ class _ChatScreenState extends State<ChatScreen> {
       body: BurrowBackground(
         glow: const Alignment(0.9, -1),
         child: Column(children: [
-          if (restoring) _RestoringBanner(onCaughtUp: endRestore),
+          if (restoring) _RestoringBanner(onCaughtUp: ending ? null : endRestore),
           Expanded(
             child: messages.isEmpty
                 ? Center(
@@ -284,7 +309,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     },
                   ),
           ),
-          _Composer(controller: text, busy: sending, onSend: send, onPhoto: sharePhoto),
+          _Composer(controller: text, busy: sending || restoring, onSend: send, onPhoto: sharePhoto),
         ]),
       ),
     );
@@ -379,7 +404,7 @@ class _Bubble extends StatelessWidget {
 /// caught up with what it signed before (its saved state may be older).
 class _RestoringBanner extends StatelessWidget {
   const _RestoringBanner({required this.onCaughtUp});
-  final VoidCallback onCaughtUp;
+  final VoidCallback? onCaughtUp; // null while one is under way
 
   @override
   Widget build(BuildContext context) {

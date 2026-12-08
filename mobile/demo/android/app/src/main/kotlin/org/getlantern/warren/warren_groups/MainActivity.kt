@@ -25,6 +25,15 @@ class MainActivity : FlutterActivity() {
         @Volatile private var sink: EventChannel.EventSink? = null
     }
 
+    private var mySink: EventChannel.EventSink? = null // this Activity's engine's
+
+    override fun onDestroy() {
+        // Not the next Activity's: only this engine's sink, which dies with it.
+        if (sink === mySink) sink = null
+        mySink = null
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
@@ -40,8 +49,8 @@ class MainActivity : FlutterActivity() {
             }
         }
         EventChannel(messenger, "warren/groups/events").setStreamHandler(object : EventChannel.StreamHandler {
-            override fun onListen(arguments: Any?, events: EventChannel.EventSink) { sink = events }
-            override fun onCancel(arguments: Any?) { sink = null }
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink) { sink = events; mySink = events }
+            override fun onCancel(arguments: Any?) { if (sink === mySink) sink = null; mySink = null }
         })
     }
 

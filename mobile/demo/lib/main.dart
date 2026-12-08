@@ -37,9 +37,11 @@ class AppState extends ChangeNotifier {
   Future<void> connect(String seeds, String name) async {
     error = null;
     notifyListeners();
+    var opened = false;
     try {
       final dir = await getApplicationSupportDirectory();
       await api.open(dir: '${dir.path}/groups', seeds: seeds);
+      opened = true;
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_seedsKey, seeds);
       await prefs.setString(_nameKey, name);
@@ -50,6 +52,11 @@ class AppState extends ChangeNotifier {
       error = e.message;
     } catch (e) {
       error = '$e'; // storage, say: not the binding's, but the screen must hear it
+    }
+    if (!open && opened) {
+      try {
+        await api.close(); // so a retry opens with its own settings, not these
+      } catch (_) {}
     }
     notifyListeners();
   }
@@ -241,8 +248,9 @@ class _HomeScreenState extends State<HomeScreen> {
     }, busy: 'Finding the burrow…');
   }
 
-  void _openChat(GroupInfo g) {
-    Navigator.of(context).push(MaterialPageRoute(builder: (_) => ChatScreen(api: api, group: g)));
+  Future<void> _openChat(GroupInfo g) async {
+    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => ChatScreen(api: api, group: g)));
+    await refresh(); // a restore ended there, say
   }
 
   @override
