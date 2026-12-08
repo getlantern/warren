@@ -1567,12 +1567,16 @@ fixed. In stages, each its own PR:
    listeners re-signed and republished at once as after a network change;
    demoted, it drops the records it held. `driver.Node.SetRole` runs it on
    one family's node: each family has its own BEP 42 ID.
-3. **Policy** (`endpoint`): try routing once the external address has a
-   quorum and has held (mapping endpoint-independent, as `natprobe`
-   classifies it), as any libtorrent node joining from a new network would
-   (indistinguishable on the wire); keep it if unsolicited queries arrive
-   within a window, else go back to read-only. Go back too on a network
-   change, an address change, or failures (`health`).
+3. **Policy** (`endpoint`, built): with `Config.Promote`, a read-only
+   endpoint's IPv4 node tries routing once a quorum agree on its external
+   address, steady for `PromoteAfter` behind endpoint-independent mapping
+   (`natprobe` on its reflections), under an ID valid for that address, as
+   any node joining from a new network would (indistinguishable on the
+   wire); it stays a router if a peer it never contacted queries it within
+   `PromoteTrial`, else goes back to read-only and backs off (a trial's
+   length, doubling to six hours). Promoted, it goes back when its address
+   changes or loses its quorum (a new network clears its reflections).
+   `Endpoint.Role` reports it. IPv4 only for now.
 4. **Opt-in per device** (`group/app`, `mobile/groups`, `cmd/groupdemo`):
    on by default on desktops and servers; on phones only on unmetered
    networks and charging, as the OS allows, since routing costs battery
