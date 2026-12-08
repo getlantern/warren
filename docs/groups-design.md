@@ -706,7 +706,8 @@ what a removal left unanchored and each log's high-water mark. What `group/app` 
 reached through `Group.Node`.
 
 `mobile/groups` is the mobile binding over it (built), shaped for
-gomobile (`gomobile bind -target=ios,android ./mobile/groups`): a
+gomobile (`gomobile bind`, once with `-target=android -androidapi 24`
+and once with `-target=ios,iossimulator`, each run alone): a
 `Client` per app, calls keyed by group ID, lists as JSON strings, events
 through a `Listener`, files shared and fetched by path so photos never
 cross the bridge as bytes, and errors that start with a stable code

@@ -3,7 +3,8 @@
 // lists as JSON strings, events through a Listener, and files by path,
 // so a photo or video never crosses the bridge as bytes.
 //
-//	gomobile bind -target=ios,android ./mobile/groups
+//	gomobile bind -target=android -androidapi 24 -o groups.aar ./mobile/groups
+//	gomobile bind -target=ios,iossimulator -o Groups.xcframework ./mobile/groups
 //
 // A Client runs every group kept in Options.Dir. A device is read-only, as
 // phones behind carrier NAT are, and reaches others through a community
