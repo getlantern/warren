@@ -40,8 +40,9 @@ which also deletes the device's groups and signing keys.
 From `mobile/demo`:
 
 ```sh
-tool/bind.sh            # the Go binding: android/app/libs/groups.aar, ios/Groups/Groups.xcframework
+tool/bind.sh            # the Go binding: android/app/libs/groups.aar, ios/ and macos/Groups/Groups.xcframework
 flutter run             # on a device or simulator
+flutter run -d macos    # or on the Mac itself
 ```
 
 `tool/bind.sh` needs `gomobile` (`go install golang.org/x/mobile/cmd/gomobile@latest`),
@@ -51,7 +52,7 @@ run it again after a change to the Go code.
 ## Testing
 
 - `flutter test`: the Dart API over a mocked channel.
-- `tool/e2e.sh`: end to end on one Mac. A local router, a `groupdemo`
+- `tool/e2e.sh` (or `tool/e2e.sh macos`, the desktop app): end to end on one Mac. A local router, a `groupdemo`
   device that founds a group and invites, and the app in the iOS simulator
   (`integration_test/two_devices_test.dart`, through the real channels and
   Go library) joining it. The phone posts and shares a photo; the CLI hears
