@@ -31,8 +31,9 @@ import (
 type Config struct {
 	// Dir holds every group's state; it is created if need be. One App
 	// owns it: Open holds it until Close, and a second Open on it fails
-	// with ErrDirInUse, in this process always, from another process
-	// where Dir's filesystem takes OS file locks.
+	// with ErrDirInUse, in this process always, and from another process
+	// through an OS file lock: best effort on network filesystems, none on
+	// one that takes no locks.
 	Dir string
 	// Endpoint configures the host's network endpoint (its DHT, its
 	// sockets).
@@ -468,8 +469,8 @@ var ErrAlreadyMember = errors.New("app: already a member of the group")
 // ErrClosed means the App was closed.
 var ErrClosed = errors.New("app: closed")
 
-// ErrDirInUse means another App has Dir open: in this process, or in
-// another where Dir's filesystem takes OS file locks.
+// ErrDirInUse means another App has Dir open, in this process or, where
+// Dir's OS file lock holds, another (Config.Dir).
 var ErrDirInUse = errors.New("app: another App has the directory open")
 
 // dirFor is the directory a membership's state is kept in: named by this

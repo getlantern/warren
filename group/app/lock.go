@@ -17,27 +17,34 @@ const lockFile = ".lock"
 var held struct {
 	mu   sync.Mutex
 	dirs []*dirLock
+	// osLock takes the lock file's OS lock (tryLock); tests swap it for
+	// none, as a filesystem without locks gives.
+	osLock func(*os.File) (bool, error)
 }
 
-// osLock takes the lock file's OS lock (tryLock); tests swap it for none,
-// as NFS or a platform without locks gives.
-var osLock = tryLock
+func init() { held.osLock = tryLock }
 
 // dirLock is an App's hold on its directory.
 type dirLock struct {
-	fi os.FileInfo // the directory, compared with os.SameFile
 	f  *os.File    // the lock file, its OS lock held while open
+	fi os.FileInfo // the directory's, its identity read when taken
 }
 
 // lockDir takes dir for an App: two on one directory would load the same
 // member keys and sign different entries at one sequence number.
 func lockDir(dir string) (*dirLock, error) {
+	held.mu.Lock()
+	defer held.mu.Unlock()
 	fi, err := os.Stat(dir)
 	if err != nil {
 		return nil, fmt.Errorf("app: opening %s: %w", dir, err)
 	}
-	held.mu.Lock()
-	defer held.mu.Unlock()
+	// Its identity read now (Windows reads it lazily, by path, at the first
+	// comparison), so a rename later doesn't change what's held.
+	os.SameFile(fi, fi)
+	// Checked before opening the lock file: where flock is emulated with
+	// POSIX locks (NFS), closing any descriptor of it would drop the
+	// holder's lock.
 	for _, l := range held.dirs {
 		if os.SameFile(l.fi, fi) {
 			return nil, fmt.Errorf("%w: %s", ErrDirInUse, dir)
@@ -47,17 +54,18 @@ func lockDir(dir string) (*dirLock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: opening %s: %w", dir, err)
 	}
-	ok, err := osLock(f)
-	if err == nil && !ok {
-		err = fmt.Errorf("%w: %s", ErrDirInUse, dir)
-	} else if err != nil {
-		err = fmt.Errorf("app: locking %s: %w", dir, err)
-	}
-	if err != nil {
+	fail := func(err error) (*dirLock, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	l := &dirLock{fi: fi, f: f}
+	ok, err := held.osLock(f)
+	if err != nil {
+		return fail(fmt.Errorf("app: locking %s: %w", dir, err))
+	}
+	if !ok {
+		return fail(fmt.Errorf("%w: %s", ErrDirInUse, dir))
+	}
+	l := &dirLock{f: f, fi: fi}
 	held.dirs = append(held.dirs, l)
 	return l, nil
 }
@@ -67,5 +75,6 @@ func (l *dirLock) Close() error {
 	held.mu.Lock()
 	defer held.mu.Unlock()
 	held.dirs = slices.DeleteFunc(held.dirs, func(d *dirLock) bool { return d == l })
+	unlock(l.f)
 	return l.f.Close()
 }
