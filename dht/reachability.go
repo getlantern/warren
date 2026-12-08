@@ -1,6 +1,7 @@
 package dht
 
 import (
+	"container/list"
 	"net/netip"
 	"time"
 )
@@ -48,25 +49,29 @@ func (n *Node) Reachability() Reachability {
 	return r
 }
 
-// noteContacted remembers a destination, the most recent maxContacted.
+// noteContacted remembers a destination, the maxContacted most recently
+// sent to: a peer contacted often stays, however long ago it was first, so
+// its queries (through a pinhole our sends keep open) aren't unsolicited.
 func (n *Node) noteContacted(to netip.AddrPort) {
 	if n.contacted == nil {
-		n.contacted = map[netip.AddrPort]bool{}
+		n.contacted = map[netip.AddrPort]*list.Element{}
+		n.contactedOrder = list.New()
 	}
-	if n.contacted[to] {
+	if e := n.contacted[to]; e != nil {
+		n.contactedOrder.MoveToBack(e)
 		return
 	}
-	if len(n.contactedOrder) >= maxContacted {
-		delete(n.contacted, n.contactedOrder[0])
-		n.contactedOrder = n.contactedOrder[1:]
+	if n.contactedOrder.Len() >= maxContacted {
+		oldest := n.contactedOrder.Front()
+		delete(n.contacted, oldest.Value.(netip.AddrPort))
+		n.contactedOrder.Remove(oldest)
 	}
-	n.contacted[to] = true
-	n.contactedOrder = append(n.contactedOrder, to)
+	n.contacted[to] = n.contactedOrder.PushBack(to)
 }
 
 // noteQuery counts a query from an address we never sent to.
 func (n *Node) noteQuery(now time.Time, from netip.AddrPort) {
-	if !n.contacted[netip.AddrPortFrom(from.Addr().Unmap(), from.Port())] {
+	if n.contacted[netip.AddrPortFrom(from.Addr().Unmap(), from.Port())] == nil {
 		n.unsolicited++
 		n.lastUnsolicited = now
 	}

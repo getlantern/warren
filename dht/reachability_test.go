@@ -45,11 +45,44 @@ func TestReachabilityContactedBounded(t *testing.T) {
 	for i := 0; i < maxContacted+1; i++ {
 		n.noteContacted(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 1))
 	}
-	if len(n.contacted) != maxContacted || len(n.contactedOrder) != maxContacted {
-		t.Fatalf("%d remembered (%d in order), want %d", len(n.contacted), len(n.contactedOrder), maxContacted)
+	if len(n.contacted) != maxContacted || n.contactedOrder.Len() != maxContacted {
+		t.Fatalf("%d remembered (%d in order), want %d", len(n.contacted), n.contactedOrder.Len(), maxContacted)
 	}
-	if n.contacted[netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 1)] {
-		t.Fatal("the oldest destination wasn't forgotten")
+	if n.contacted[netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 1)] != nil {
+		t.Fatal("the least recently sent to wasn't forgotten")
+	}
+}
+
+// One sent to again is the most recent, however long ago it was first:
+// it outlives a thousand newer destinations.
+func TestReachabilityContactedRecency(t *testing.T) {
+	n := New(Config{ID: outsiderID(rng(86)), Rand: rng(87)})
+	keep := netip.MustParseAddrPort("192.0.2.1:1")
+	n.noteContacted(keep)
+	for i := 0; i < maxContacted; i++ {
+		if i == maxContacted/2 {
+			n.noteContacted(keep) // sent to again
+		}
+		n.noteContacted(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 1))
+	}
+	if n.contacted[keep] == nil {
+		t.Fatal("a destination sent to recently was forgotten")
+	}
+}
+
+// Reflections keep the newest: they follow a device that moved networks
+// with nothing telling it so.
+func TestReflectionsRolling(t *testing.T) {
+	n := New(Config{ID: outsiderID(rng(88)), Rand: rng(89)})
+	old, cur := netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("198.51.100.9")
+	for i := 1; i <= maxReflections; i++ {
+		n.reflect(addr(i), netip.AddrPortFrom(old, 4000), t0)
+	}
+	for i := maxReflections + 1; i <= 2*maxReflections; i++ {
+		n.reflect(addr(i), netip.AddrPortFrom(cur, 4000), t0)
+	}
+	if got := n.Reachability().External; got != cur {
+		t.Fatalf("after moving: external %v, want %v", got, cur)
 	}
 }
 

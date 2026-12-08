@@ -1557,14 +1557,16 @@ fixed. In stages, each its own PR:
 
 1. **Evidence** (`dht`, built): `Node.Reachability` reports the external
    address a quorum of distinct peers reflect (BEP 42: at least three, and
-   two thirds of reflections) and the queries from addresses we never sent
-   to, the sign of an inbound path. A read-only node is never referred, so
+   two thirds of reflections) and the queries from addresses we haven't
+   sent to recently (the 1024 most recent), the sign of an inbound path. A read-only node is never referred, so
    it gets none: the evidence comes from trying.
 2. **Role change** (`dht`, `driver`, built): `Node.SetRole` changes a
    node's ID and read-only setting in place, so its listeners (keys,
    sessions) stay put: routing contacts refiled under the new ID (live
-   first, then cached, none forgotten), queries in flight abandoned,
-   listeners re-signed and republished at once as after a network change;
+   first, then cached, keeping their failures, up to what each bucket and
+   cache hold), queries in flight kept (the socket and address are the
+   same), listeners re-signed and republished at once as after a network
+   change;
    demoted, it drops the records it held. `driver.Node.SetRole` runs it on
    one family's node: each family has its own BEP 42 ID.
 3. **Policy** (`endpoint`, built): with `Config.Promote`, a read-only
@@ -1575,8 +1577,11 @@ fixed. In stages, each its own PR:
    wire); it stays a router if a peer it never contacted queries it within
    `PromoteTrial`, else goes back to read-only and backs off (a trial's
    length, doubling to six hours). Promoted, it goes back when its address
-   changes or loses its quorum (a new network clears its reflections).
-   `Endpoint.Role` reports it. IPv4 only for now.
+   changes or loses its quorum, or its mapping stops being endpoint-
+   independent (reflections keep the newest 64, so they follow a device
+   that moved with nothing telling it). A promoted node doesn't relay
+   others' connections unless `PromoteRelay` is set, and `Promote` refuses
+   `RelayOnly`. `Endpoint.Role` reports it. IPv4 only for now.
 4. **Opt-in per device** (`group/app`, `mobile/groups`, `cmd/groupdemo`,
    built): `cmd/groupdemo` promotes by default (`-promote`, a desktop
    tool) and its `status` shows the role; `mobile/groups` takes

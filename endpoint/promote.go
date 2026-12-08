@@ -130,7 +130,7 @@ func (p *promoter) step(now time.Time) {
 		p.role.Store(int32(RoleTrying))
 	case RoleTrying:
 		switch {
-		case r.External != p.ext:
+		case r.External != p.ext || !eim: // moved, or a NAT that maps per destination now
 			p.demote(ctx, now, false) // moved: not a failed trial
 		case r.Unsolicited > p.baseline:
 			p.backoff = 0
@@ -139,7 +139,7 @@ func (p *promoter) step(now time.Time) {
 			p.demote(ctx, now, true)
 		}
 	case RoleRouter:
-		if r.External != p.ext {
+		if r.External != p.ext || !eim {
 			p.demote(ctx, now, false)
 		}
 	}

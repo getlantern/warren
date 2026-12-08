@@ -28,7 +28,7 @@ func TestSetRolePromoteDemote(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Its buckets follow from the new ID, so some overflow into their
-	// caches; none is forgotten.
+	// caches; with this few, none is dropped.
 	if after := known(n.main); after != before {
 		t.Fatalf("%d contacts known after promotion, %d before", after, before)
 	}
@@ -49,8 +49,8 @@ func TestSetRolePromoteDemote(t *testing.T) {
 	}
 }
 
-// Queries in flight are abandoned: their replies would be to the old ID.
-func TestSetRoleAbandonsInflight(t *testing.T) {
+// Queries in flight go on: the socket and address are the same.
+func TestSetRoleKeepsInflight(t *testing.T) {
 	r := rng(92)
 	n := New(Config{ID: outsiderID(r), Rand: rng(93)})
 	for i := 1; i <= 3; i++ {
@@ -59,8 +59,23 @@ func TestSetRoleAbandonsInflight(t *testing.T) {
 	if err := n.SetRole(t0, outsiderID(r), false); err != nil {
 		t.Fatal(err)
 	}
-	if len(n.txns) != 0 {
-		t.Fatalf("%d queries still in flight", len(n.txns))
+	if len(n.txns) != 3 {
+		t.Fatalf("%d queries in flight after a role change, want 3", len(n.txns))
+	}
+}
+
+// A failing contact stays failing when refiled.
+func TestSetRoleKeepsFailures(t *testing.T) {
+	r := rng(98)
+	n := New(Config{ID: outsiderID(r), Rand: rng(99), Unrestricted: true})
+	id := outsiderID(r)
+	n.main.heard(id, addr(1), t0)
+	n.main.get(id).fails = 2
+	if err := n.SetRole(t0, outsiderID(r), false); err != nil {
+		t.Fatal(err)
+	}
+	if e := n.main.get(id); e == nil || e.fails != 2 {
+		t.Fatalf("refiled contact: %+v, want 2 failures", e)
 	}
 }
 

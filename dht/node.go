@@ -1,6 +1,7 @@
 package dht
 
 import (
+	"container/list"
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
@@ -190,11 +191,10 @@ type Node struct {
 	rtt         rttEstimator // answered queries' round trips, for the short timeout
 	iso         isolation
 	reflections []Reflection
-	// contacted is the destinations we sent to, the most recent
-	// maxContacted in contactedOrder; a query from elsewhere is unsolicited
-	// (Reachability).
-	contacted       map[netip.AddrPort]bool
-	contactedOrder  []netip.AddrPort
+	// contacted is the maxContacted destinations most recently sent to; a
+	// query from elsewhere is unsolicited (Reachability).
+	contacted       map[netip.AddrPort]*list.Element
+	contactedOrder  *list.List // least recently sent to first
 	unsolicited     int
 	lastUnsolicited time.Time
 
@@ -1279,9 +1279,11 @@ func (n *Node) noteDestination(to netip.AddrPort) {
 }
 
 // reflect records one observation per destination, ordered by mapping
-// creation rather than reply arrival.
+// creation rather than reply arrival: the newest maxReflections, the
+// oldest dropped, so they follow the network a device is on even when
+// nothing tells it it moved (Reachability, NAT analysis).
 func (n *Node) reflect(from, mapped netip.AddrPort, now time.Time) {
-	if !mapped.IsValid() || len(n.reflections) >= maxReflections {
+	if !mapped.IsValid() {
 		return
 	}
 	for _, r := range n.reflections {
@@ -1292,6 +1294,9 @@ func (n *Node) reflect(from, mapped netip.AddrPort, now time.Time) {
 	order, ok := n.destOrder[from]
 	if !ok {
 		order = -1
+	}
+	if len(n.reflections) >= maxReflections {
+		n.reflections = slices.Delete(n.reflections, 0, 1)
 	}
 	n.reflections = append(n.reflections, Reflection{From: from, Mapped: mapped, At: now, Order: order})
 }
