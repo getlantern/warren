@@ -12,9 +12,10 @@ import (
 // tryLock takes f's exclusive OS lock without waiting, false if another
 // open of the file holds it. The lock goes with the file, so a crash frees
 // it.
-func tryLock(f *os.File) (bool, error) {
-	return lockResult(unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB))
-}
+func tryLock(f *os.File) (bool, error) { return lockResult(rawLock(f)) }
+
+// rawLock is the OS's answer to taking f's lock, unread.
+func rawLock(f *os.File) error { return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) }
 
 // lockResult reads flock's answer. A filesystem that takes no locks at all
 // (some FUSE and network mounts) leaves only lockDir's in-process guard,

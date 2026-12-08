@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 )
@@ -24,20 +23,14 @@ func TestTryLock(t *testing.T) {
 		return f
 	}
 	first, second := open(), open()
-	if ok, err := tryLock(first); !ok || err != nil {
-		t.Fatalf("first tryLock: %v, %v", ok, err)
-	}
-	ok, err := tryLock(second)
-	if err != nil {
-		t.Fatalf("second tryLock: %v", err)
-	}
-	if ok {
-		// A TempDir on a filesystem without locks, or on NFS (per-process
-		// locks), lets both through; the usual test machines' don't.
-		if runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows" {
-			t.Fatal("second tryLock while the first holds it succeeded (TMPDIR on NFS or a lockless filesystem?)")
+	if err := rawLock(first); err != nil {
+		if ok, lerr := lockResult(err); ok && lerr == nil {
+			t.Skip("this filesystem takes no locks:", err) // what the fallback is for
 		}
-		t.Skip("this filesystem's locks don't conflict within a process")
+		t.Fatalf("first lock: %v", err)
+	}
+	if ok, err := tryLock(second); ok || err != nil {
+		t.Fatalf("second tryLock while the first holds it: %v, %v; want false, nil (TMPDIR on NFS, whose locks are per process?)", ok, err)
 	}
 	_ = first.Close() // no unlock, as a crash leaves it
 	// Windows frees a closed handle's locks when it gets to them: soon, but

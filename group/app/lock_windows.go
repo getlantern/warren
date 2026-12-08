@@ -12,8 +12,11 @@ import (
 // tryLock takes f's exclusive OS lock without waiting, false if another
 // open of the file holds it. The lock goes with the file, so a crash frees
 // it.
-func tryLock(f *os.File) (bool, error) {
-	return lockResult(windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped)))
+func tryLock(f *os.File) (bool, error) { return lockResult(rawLock(f)) }
+
+// rawLock is the OS's answer to taking f's lock, unread.
+func rawLock(f *os.File) error {
+	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped))
 }
 
 // lockResult reads LockFileEx's answer. A filesystem that takes no
