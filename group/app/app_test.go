@@ -1179,3 +1179,27 @@ func TestEndRestoreAfterOwnLeave(t *testing.T) {
 		t.Fatalf("EndRestore on a group left through Node(): %v", err)
 	}
 }
+
+// TestDirInUse: a second App on a directory is refused until the first has
+// closed.
+func TestDirInUse(t *testing.T) {
+	seed := network(t, 3)
+	dir := t.TempDir()
+	a, _ := open(t, dir, seed)
+	t.Cleanup(func() { _ = a.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if b, err := Open(ctx, Config{Dir: dir}); !errors.Is(err, ErrDirInUse) {
+		if b != nil {
+			_ = b.Close()
+		}
+		t.Fatalf("second Open on a held directory: %v, want ErrDirInUse", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := open(t, dir, seed)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
