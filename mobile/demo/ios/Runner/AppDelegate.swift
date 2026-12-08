@@ -1,0 +1,139 @@
+import Flutter
+import Groups
+import UIKit
+
+@main
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private let bridge = GroupsBridge()
+
+  override func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+  ) -> Bool {
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "WarrenGroups") {
+      bridge.attach(registrar.messenger())
+    }
+  }
+}
+
+// GroupsBridge bridges the Go binding (mobile/groups) to Dart: a method
+// channel for calls, an event channel for its Listener. Calls block, so
+// they run on a queue of their own, results handed back on the main one.
+final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol {
+  private let calls = DispatchQueue(label: "warren.groups.calls", attributes: .concurrent)
+  private let lock = NSLock()
+  private var client: GroupsClient?
+  private var sink: FlutterEventSink?
+
+  func attach(_ messenger: FlutterBinaryMessenger) {
+    FlutterMethodChannel(name: "warren/groups", binaryMessenger: messenger)
+      .setMethodCallHandler { [weak self] call, result in
+        guard let self else { return }
+        self.calls.async {
+          do {
+            let value = try self.handle(call)
+            DispatchQueue.main.async { result(value) }
+          } catch {
+            let msg = (error as NSError).localizedDescription
+            DispatchQueue.main.async {
+              result(FlutterError(code: GroupsErrCode(msg), message: msg, details: nil))
+            }
+          }
+        }
+      }
+    FlutterEventChannel(name: "warren/groups/events", binaryMessenger: messenger)
+      .setStreamHandler(self)
+  }
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    sink = events
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    sink = nil
+    return nil
+  }
+
+  func onEvent(_ kind: String?, group: String?, author: String?, seq: Int64) {
+    let event: [String: Any] = ["kind": kind ?? "", "group": group ?? "", "author": author ?? "", "seq": seq]
+    DispatchQueue.main.async { [weak self] in self?.sink?(event) }
+  }
+
+  private func current() -> GroupsClient? {
+    lock.lock()
+    defer { lock.unlock() }
+    return client
+  }
+
+  private func handle(_ call: FlutterMethodCall) throws -> Any? {
+    let args = call.arguments as? [String: Any] ?? [:]
+    func s(_ key: String) -> String { args[key] as? String ?? "" }
+    func n(_ key: String) -> Int64 { (args[key] as? NSNumber)?.int64Value ?? 0 }
+    if call.method == "open" {
+      if current() != nil { return nil }
+      guard let opts = GroupsNewOptions(s("dir")) else { throw bridgeError("invalid: no options") }
+      opts.seeds = s("seeds")
+      opts.community = s("community")
+      let c = try checked { GroupsOpen(opts, self, $0) }
+      lock.lock()
+      client = c
+      lock.unlock()
+      return nil
+    }
+    guard let c = current() else { throw bridgeError("closed: not open") }
+    switch call.method {
+    case "close":
+      lock.lock()
+      client = nil
+      lock.unlock()
+      try c.close()
+      return nil
+    case "groups": return c.groups()
+    case "loadErrors": return c.loadErrors()
+    case "create": return try checked { c.create(s("name"), error: $0) }
+    case "join": return try checked { c.join(s("link"), name: s("name"), error: $0) }
+    case "invite": return try checked { c.invite(s("group"), uses: n("uses"), ttlSeconds: n("ttlSeconds"), error: $0) }
+    case "post":
+      var queued: ObjCBool = false
+      try c.post(s("group"), text: s("text"), queued: &queued)
+      return queued.boolValue
+    case "share":
+      let shared = try c.share(s("group"), path: s("path"), meta: s("meta")) // nullable: imported as throwing
+      return ["id": shared.id_, "queued": shared.queued]
+    case "members": return try checked { c.members(s("group"), error: $0) }
+    case "messages": return try checked { c.messages(s("group"), error: $0) }
+    case "fetch": return try checked { c.fetch(s("group"), author: s("author"), fileID: s("file"), error: $0) }
+    case "forget":
+      try c.forget(s("group"), author: s("author"), fileID: s("file"))
+      return nil
+    case "sync":
+      try c.sync(s("group"))
+      return nil
+    case "endRestore":
+      try c.endRestore(s("group"))
+      return nil
+    default:
+      throw bridgeError("invalid: no method \(call.method)")
+    }
+  }
+
+  // checked runs a binding method that reports its error through a pointer
+  // (gomobile's object-returning methods, which Swift doesn't import as
+  // throwing), throwing it.
+  private func checked<T>(_ f: (NSErrorPointer) -> T) throws -> T {
+    var err: NSError?
+    let v = f(&err)
+    if let err { throw err }
+    return v
+  }
+
+  private func bridgeError(_ msg: String) -> NSError {
+    NSError(domain: "warren.groups", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+  }
+}

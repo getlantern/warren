@@ -1,0 +1,76 @@
+package org.getlantern.warren.warren_groups
+
+import android.os.Handler
+import android.os.Looper
+import groups.Client
+import groups.Groups
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.Executors
+
+// MainActivity bridges the Go binding (mobile/groups) to Dart: a method
+// channel for calls, an event channel for its Listener. Calls block, so
+// they run on a thread of their own, results posted back to the main one.
+class MainActivity : FlutterActivity() {
+    private val main = Handler(Looper.getMainLooper())
+    private val calls = Executors.newCachedThreadPool()
+    @Volatile private var client: Client? = null
+    @Volatile private var sink: EventChannel.EventSink? = null
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        MethodChannel(messenger, "warren/groups").setMethodCallHandler { call, result ->
+            calls.execute {
+                try {
+                    val value = handle(call)
+                    main.post { result.success(value) }
+                } catch (e: Exception) {
+                    val msg = e.message ?: e.toString()
+                    main.post { result.error(Groups.errCode(msg), msg, null) }
+                }
+            }
+        }
+        EventChannel(messenger, "warren/groups/events").setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink) { sink = events }
+            override fun onCancel(arguments: Any?) { sink = null }
+        })
+    }
+
+    private fun handle(call: MethodCall): Any? {
+        fun s(key: String): String = call.argument<String>(key) ?: ""
+        fun n(key: String): Long = (call.argument<Number>(key) ?: 0).toLong()
+        if (call.method == "open") {
+            client?.let { return null } // already open: the Activity was recreated
+            val opts = Groups.newOptions(s("dir"))
+            opts.seeds = s("seeds")
+            opts.community = s("community")
+            client = Groups.open(opts) { kind, group, author, seq ->
+                val event = mapOf("kind" to kind, "group" to group, "author" to author, "seq" to seq)
+                main.post { sink?.success(event) }
+            }
+            return null
+        }
+        val c = client ?: throw Exception("closed: not open")
+        return when (call.method) {
+            "close" -> { client = null; c.close(); null }
+            "groups" -> c.groups()
+            "loadErrors" -> c.loadErrors()
+            "create" -> c.create(s("name"))
+            "join" -> c.join(s("link"), s("name"))
+            "invite" -> c.invite(s("group"), n("uses"), n("ttlSeconds"))
+            "post" -> c.post(s("group"), s("text"))
+            "share" -> c.share(s("group"), s("path"), s("meta")).let { mapOf("id" to it.getID(), "queued" to it.getQueued()) }
+            "members" -> c.members(s("group"))
+            "messages" -> c.messages(s("group"))
+            "fetch" -> c.fetch(s("group"), s("author"), s("file"))
+            "forget" -> { c.forget(s("group"), s("author"), s("file")); null }
+            "sync" -> { c.sync(s("group")); null }
+            "endRestore" -> { c.endRestore(s("group")); null }
+            else -> throw Exception("invalid: no method ${call.method}")
+        }
+    }
+}

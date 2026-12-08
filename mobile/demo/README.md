@@ -1,0 +1,42 @@
+# Warren demo app
+
+A Flutter app for private groups over warren: create a group, invite
+someone with a link, chat and share photos, with no server holding the
+messages. It runs the Go library through its mobile binding
+([`mobile/groups`](../groups)), bridged to Dart by a method and an event
+channel (`MainActivity.kt`, `AppDelegate.swift`, `lib/groups.dart`).
+
+Devices find each other through a community overlay's routers, so the app
+needs one: run `go run ./cmd/groupdemo -router <public IP> -addr :6881` on a
+host with a public address (or `-router 127.0.0.1` to try it on one Mac),
+and give the app `host:port` at its first screen.
+
+## Building
+
+```sh
+tool/bind.sh            # the Go binding: android/app/libs/groups.aar, ios/Groups/Groups.xcframework
+flutter run             # on a device or simulator
+```
+
+`tool/bind.sh` needs `gomobile` (`go install golang.org/x/mobile/cmd/gomobile@latest`),
+the Android NDK, and Xcode. Its outputs are build products, kept out of git;
+run it again after a change to the Go code.
+
+## Testing
+
+- `flutter test`: the Dart API over a mocked channel.
+- `tool/e2e.sh`: end to end on one Mac. A local router, a `groupdemo`
+  device that founds a group and invites, and the app in the iOS simulator
+  (`integration_test/two_devices_test.dart`, through the real channels and
+  Go library) joining it. The phone posts and shares a photo; the CLI hears
+  the post, fetches the photo whole, and answers; the phone hears back.
+- `tool/screens.sh OUTDIR`: drives the real UI against a CLI-filled group
+  and screenshots each screen.
+
+## Limits
+
+- Entries carry no time, so a chat orders them as this device first saw
+  them (its own posts where it sent them). History that arrives late lands
+  late: the app syncs after joining to bring it first.
+- A photo shared stays readable in the app's storage until the app forgets
+  it (`Groups.forget`); a withdrawn one's copy isn't removed on its own yet.

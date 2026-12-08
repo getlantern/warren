@@ -198,3 +198,15 @@ func TestLineHelpers(t *testing.T) {
 		t.Errorf("printable = %q, want %q", got, want)
 	}
 }
+
+func TestFileName(t *testing.T) {
+	for meta, want := range map[string]string{
+		`{"name":"beach.png","type":"image/png"}`: "beach.png",
+		"photo.jpg":            "photo.jpg",
+		`{"type":"image/png"}`: `{"type":"image/png"}`,
+	} {
+		if got := fileName([]byte(meta)); got != want {
+			t.Errorf("fileName(%s) = %q, want %q", meta, got, want)
+		}
+	}
+}

@@ -1,0 +1,374 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'chat.dart';
+import 'groups.dart';
+import 'theme.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const WarrenApp());
+}
+
+/// The app's state: the binding, whether it's open, and the settings it
+/// was opened with (the overlay's routers, this person's name).
+class AppState extends ChangeNotifier {
+  AppState(this.api);
+  final Groups api;
+  bool open = false;
+  String seeds = '';
+  String name = '';
+  String? error;
+
+  static const _seedsKey = 'seeds', _nameKey = 'name';
+
+  Future<void> load() async {
+    final prefs = await SharedPreferences.getInstance();
+    seeds = prefs.getString(_seedsKey) ?? '';
+    name = prefs.getString(_nameKey) ?? '';
+    if (seeds.isNotEmpty && name.isNotEmpty) await connect(seeds, name);
+    notifyListeners();
+  }
+
+  Future<void> connect(String seeds, String name) async {
+    error = null;
+    notifyListeners();
+    try {
+      final dir = await getApplicationSupportDirectory();
+      await api.open(dir: '${dir.path}/groups', seeds: seeds);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_seedsKey, seeds);
+      await prefs.setString(_nameKey, name);
+      this.seeds = seeds;
+      this.name = name;
+      open = true;
+    } on GroupsError catch (e) {
+      error = e.message;
+    }
+    notifyListeners();
+  }
+}
+
+class WarrenApp extends StatefulWidget {
+  const WarrenApp({super.key});
+
+  @override
+  State<WarrenApp> createState() => _WarrenAppState();
+}
+
+class _WarrenAppState extends State<WarrenApp> {
+  final state = AppState(Groups());
+  bool loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    state.load().whenComplete(() => setState(() => loaded = true));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Warren',
+      debugShowCheckedModeBanner: false,
+      theme: Burrow.theme(),
+      home: ListenableBuilder(
+        listenable: state,
+        builder: (context, _) {
+          if (!loaded) return const BurrowBackground(child: SizedBox.expand());
+          return state.open ? HomeScreen(state: state) : SetupScreen(state: state);
+        },
+      ),
+    );
+  }
+}
+
+/// First run: where the overlay's routers are, and what to be called.
+class SetupScreen extends StatefulWidget {
+  const SetupScreen({super.key, required this.state});
+  final AppState state;
+
+  @override
+  State<SetupScreen> createState() => _SetupScreenState();
+}
+
+class _SetupScreenState extends State<SetupScreen> {
+  late final seeds = TextEditingController(text: widget.state.seeds);
+  late final name = TextEditingController(text: widget.state.name);
+  bool busy = false;
+
+  Future<void> connect() async {
+    setState(() => busy = true);
+    await widget.state.connect(seeds.text.trim(), name.text.trim());
+    if (mounted) setState(() => busy = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: BurrowBackground(
+        child: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(28, 56, 28, 28),
+            children: [
+              Reveal(child: Text('warren', style: Burrow.mono(13, color: Burrow.lantern))),
+              const SizedBox(height: 10),
+              Reveal(
+                delay: const Duration(milliseconds: 80),
+                child: Text('Groups that live underground.', style: Burrow.display(44)),
+              ),
+              const SizedBox(height: 16),
+              Reveal(
+                delay: const Duration(milliseconds: 160),
+                child: Text(
+                  'No servers hold your messages. Phones find each other through '
+                  'the burrow\'s routers, then talk directly, end to end.',
+                  style: Burrow.body(16, color: Burrow.dust),
+                ),
+              ),
+              const SizedBox(height: 40),
+              Reveal(
+                delay: const Duration(milliseconds: 240),
+                child: TextField(
+                  controller: name,
+                  textCapitalization: TextCapitalization.words,
+                  style: Burrow.body(16),
+                  decoration: const InputDecoration(labelText: 'Your name', hintText: 'What others see'),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Reveal(
+                delay: const Duration(milliseconds: 300),
+                child: TextField(
+                  controller: seeds,
+                  keyboardType: TextInputType.url,
+                  autocorrect: false,
+                  style: Burrow.mono(15, color: Burrow.parchment),
+                  decoration: const InputDecoration(labelText: 'Routers', hintText: 'host:port, host:port'),
+                ),
+              ),
+              if (widget.state.error != null) ...[
+                const SizedBox(height: 14),
+                Text(widget.state.error!, style: Burrow.body(14, color: Burrow.ember)),
+              ],
+              const SizedBox(height: 28),
+              Reveal(
+                delay: const Duration(milliseconds: 360),
+                child: FilledButton(
+                  onPressed: busy ? null : connect,
+                  child: busy
+                      ? const SizedBox(
+                          height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2, color: Burrow.loam))
+                      : const Text('Light the lantern'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The groups this device is in.
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key, required this.state});
+  final AppState state;
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  List<GroupInfo> groups = [];
+  StreamSubscription<GroupEvent>? sub;
+
+  Groups get api => widget.state.api;
+
+  @override
+  void initState() {
+    super.initState();
+    refresh();
+    sub = api.events.listen((e) {
+      if (e.kind == 'members') refresh();
+    });
+  }
+
+  @override
+  void dispose() {
+    sub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> refresh() async {
+    final gs = await api.groups();
+    if (mounted) setState(() => groups = gs);
+  }
+
+  Future<void> create() async {
+    final name = await _ask(context, title: 'Dig a new burrow', label: 'Group name', action: 'Create');
+    if (name == null || name.isEmpty || !mounted) return;
+    await _guard(context, () async {
+      final id = await api.create(name);
+      await refresh();
+      if (mounted) _openChat(groups.firstWhere((g) => g.id == id));
+    });
+  }
+
+  Future<void> join() async {
+    final clip = await Clipboard.getData('text/plain');
+    final start = (clip?.text ?? '').startsWith('warren-invite:') ? clip!.text!.trim() : '';
+    if (!mounted) return;
+    final link = await _ask(context,
+        title: 'Join through an invite', label: 'Invite link', action: 'Join', initial: start, mono: true);
+    if (link == null || link.isEmpty) return;
+    if (!mounted) return;
+    await _guard(context, () async {
+      final id = await api.join(link, widget.state.name);
+      // The group's history first, so what's said here comes after it (a
+      // chat orders entries as they arrive: they carry no time).
+      try {
+        await api.sync(id);
+      } on GroupsError catch (_) {}
+      await refresh();
+      if (mounted) _openChat(groups.firstWhere((g) => g.id == id));
+    }, busy: 'Finding the burrow…');
+  }
+
+  void _openChat(GroupInfo g) {
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => ChatScreen(api: api, group: g)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: BurrowBackground(
+        child: SafeArea(
+          child: RefreshIndicator(
+            color: Burrow.lantern,
+            backgroundColor: Burrow.soil,
+            onRefresh: refresh,
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(24, 32, 24, 120),
+              children: [
+                Reveal(child: Text('hello, ${widget.state.name.toLowerCase()}', style: Burrow.mono(13, color: Burrow.lantern))),
+                const SizedBox(height: 8),
+                Reveal(delay: const Duration(milliseconds: 60), child: Text('Your burrows', style: Burrow.display(38))),
+                const SizedBox(height: 28),
+                if (groups.isEmpty)
+                  Reveal(
+                    delay: const Duration(milliseconds: 120),
+                    child: Text('None yet. Dig one, or join through an invite someone sends you.',
+                        style: Burrow.body(16, color: Burrow.dust)),
+                  ),
+                for (final (i, g) in groups.indexed)
+                  Reveal(
+                    delay: Duration(milliseconds: 120 + 60 * i),
+                    child: _GroupTile(group: g, onTap: () => _openChat(g)),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+      bottomNavigationBar: SafeArea(
+        minimum: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+        child: Row(children: [
+          Expanded(child: OutlinedButton(onPressed: join, child: const Text('Join'))),
+          const SizedBox(width: 12),
+          Expanded(child: FilledButton(onPressed: create, child: const Text('New group'))),
+        ]),
+      ),
+    );
+  }
+}
+
+class _GroupTile extends StatelessWidget {
+  const _GroupTile({required this.group, required this.onTap});
+  final GroupInfo group;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Material(
+        color: Burrow.soil.withValues(alpha: 0.85),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18), side: const BorderSide(color: Burrow.root)),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Row(children: [
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(colors: [Burrow.lantern, Burrow.ember.withValues(alpha: 0.85)]),
+                ),
+                alignment: Alignment.center,
+                child: Text(group.name.isEmpty ? '?' : group.name.characters.first.toUpperCase(),
+                    style: Burrow.display(22, color: Burrow.loam)),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(group.name, style: Burrow.display(20)),
+                  const SizedBox(height: 4),
+                  Text(group.restoring ? 'restoring…' : short(group.id), style: Burrow.mono(12)),
+                ]),
+              ),
+              const Icon(Icons.chevron_right, color: Burrow.dust),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Asks for one line of text.
+Future<String?> _ask(BuildContext context,
+    {required String title, required String label, required String action, String initial = '', bool mono = false}) {
+  final c = TextEditingController(text: initial);
+  return showDialog<String>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text(title),
+      content: TextField(
+        controller: c,
+        autofocus: true,
+        autocorrect: !mono,
+        enableSuggestions: !mono,
+        keyboardType: mono ? TextInputType.url : TextInputType.text,
+        maxLines: mono ? 3 : 1,
+        style: mono ? Burrow.mono(13, color: Burrow.parchment) : Burrow.body(16),
+        decoration: InputDecoration(labelText: label),
+        onSubmitted: (v) => Navigator.pop(context, v.trim()),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: Text('Cancel', style: Burrow.body(15, color: Burrow.dust))),
+        FilledButton(onPressed: () => Navigator.pop(context, c.text.trim()), child: Text(action)),
+      ],
+    ),
+  );
+}
+
+/// Runs f, showing a busy note while it runs and its error if it fails.
+Future<void> _guard(BuildContext context, Future<void> Function() f, {String? busy}) async {
+  final messenger = ScaffoldMessenger.of(context);
+  if (busy != null) messenger.showSnackBar(SnackBar(content: Text(busy), duration: const Duration(minutes: 3)));
+  try {
+    await f();
+    messenger.hideCurrentSnackBar();
+  } on GroupsError catch (e) {
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(content: Text(e.message)));
+  }
+}
