@@ -37,6 +37,12 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> connect(String seeds, String name) async {
+    // Both, as load needs both to reconnect at the next start.
+    if (name.isEmpty || seeds.isEmpty) {
+      error = name.isEmpty ? 'Give a name: it\'s what others see.' : 'Give a router: host:port.';
+      notifyListeners();
+      return;
+    }
     error = null;
     notifyListeners();
     var opened = false;
