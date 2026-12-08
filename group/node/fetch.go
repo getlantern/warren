@@ -149,6 +149,9 @@ func (n *Node) fetchBlob(ctx context.Context, b content.Blob) error {
 	defer n.stopFetching()
 	before := len(n.cfg.Store.Pieces(b.ID))
 	err = n.hub.Fetch(ctx, b)
+	if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && ctx.Err() != nil {
+		err = context.Cause(ctx) // the node leaving (ErrLeft) or the caller's own cancel, as it was; other failures keep theirs
+	}
 	if err == nil || len(n.cfg.Store.Pieces(b.ID)) > before {
 		n.used(b.ID) // just used, whole or in part (resumable): the last to go
 	}
@@ -169,9 +172,9 @@ func (n *Node) lived(ctx context.Context) (context.Context, context.CancelFunc, 
 		}
 		return nil, nil, ErrLeft
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(n.life, cancel)
-	return ctx, func() { stop(); cancel() }, nil
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(n.life, func() { cancel(context.Cause(n.life)) }) // ErrLeft, once the node leaves
+	return ctx, func() { stop(); cancel(nil) }, nil
 }
 
 func blobOf(a *content.Announcement) content.Blob {

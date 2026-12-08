@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"math/rand/v2"
@@ -162,7 +163,8 @@ func NewHost(cfg endpoint.Config) (*Host, error) {
 		return nil, err
 	}
 	h.ep = ep
-	h.ctx, h.cancel = context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
+	h.ctx, h.cancel = ctx, func() { cancel(ErrClosed) } // what the host's end cuts short says ErrClosed
 	go h.accept(h.ctx)
 	return h, nil
 }
@@ -295,6 +297,22 @@ type Config struct {
 	// and deleted once the node drops it (past its join.Invite.Deadline,
 	// or killed by a removal).
 	Invites InviteStore
+	// Wrote, if set, is called with the group held each time this member's
+	// log gains an entry (a post written, or a held post appended once it
+	// may be), with the posts still held: before any session can read the
+	// entry, so an app can save it before a peer holds what a restart would
+	// forget. The call that appended it succeeds whatever Wrote returns,
+	// but after a failure the node signs no entry (ErrUnsaved, Unsaved) and
+	// runs no session, either way (a peer would read the entry), until
+	// Wrote succeeds: it's called again before each attempt to sign and at
+	// every refresh (Tick, Do), not when a session begins, so sessions
+	// resume at the first refresh after the disk recovers.
+	Wrote func(r *roster.Roster, logs *memberlog.Set, held []Held) error
+	// Held is posts held for publishing before a restart (TakeHeld,
+	// DoHeld), oldest first: the node starts with them held, appended in
+	// order once it may append, before any later post. Only memberlog.App
+	// and memberlog.Blob are kinds it takes.
+	Held []Held
 	// Issued is invites this node issued before a restart, as Invites
 	// saved them, to serve again: ones killed or past their deadline are
 	// dropped (and deleted from Invites) at once.
@@ -320,12 +338,19 @@ type Config struct {
 	mirrorEvery, mirrorStall, mirrorTurn time.Duration
 }
 
+// DefaultCallTimeout and DefaultSessionTimeout are what Config's
+// CallTimeout and SessionTimeout mean when zero.
+const (
+	DefaultCallTimeout    = 15 * time.Second
+	DefaultSessionTimeout = time.Minute
+)
+
 func withDefaults(cfg Config) Config {
 	if cfg.CallTimeout == 0 {
-		cfg.CallTimeout = 15 * time.Second
+		cfg.CallTimeout = DefaultCallTimeout
 	}
 	if cfg.SessionTimeout == 0 {
-		cfg.SessionTimeout = time.Minute
+		cfg.SessionTimeout = DefaultSessionTimeout
 	}
 	return cfg
 }
@@ -405,6 +430,13 @@ type Node struct {
 	// flush's failure, nil once one succeeds. mu held.
 	queue    []*heldPost
 	flushErr error
+	// unsaved is why Config.Wrote last failed, nil once it succeeds: no
+	// entry is signed meanwhile. mu held.
+	unsaved error
+	// unsavedNow mirrors unsaved (setUnsaved writes both) for Unsaved,
+	// which mustn't wait for the group (an app holding Do across Close
+	// would hold Unsaved's caller).
+	unsavedNow atomic.Pointer[error]
 	// logsAt is the roster's size (it only grows) when Post or a flush
 	// last gave the logs its fold, so an unchanged roster isn't applied
 	// again: Set.Update re-walks every log. mu held.
@@ -548,14 +580,25 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 		seen: map[keys.PublicKey]sighting{}, shards: cfg.Roster.Op(cfg.Roster.Group()).Shards, current: cfg.Group,
 		contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.restoring.Store(cfg.Restored) // before anything here signs: see Config.Restored
+	// Queued once the node is listening (after its first tick), so a Join
+	// that fails appends none of them to the caller's Logs.
+	var held []*heldPost
+	for _, p := range cfg.Held {
+		if p.Kind != memberlog.App && p.Kind != memberlog.Blob {
+			return nil, fmt.Errorf("%w %d", ErrNoSuchKind, p.Kind)
+		}
+		held = append(held, &heldPost{kind: p.Kind, body: append([]byte(nil), p.Body...)})
+	}
+	n.cfg.Held = nil // copied: the caller's buffers aren't kept
 	n.synced = map[keys.PublicKey]bool{}
-	n.life, n.endLife = context.WithCancel(h.ctx)
+	life, end := context.WithCancelCause(h.ctx)
+	n.life, n.endLife = life, func() { end(ErrLeft) } // what's cut short by it says ErrLeft (lived)
 	if cfg.Store != nil {
 		n.hub = transfer.New(transfer.Config{Store: cfg.Store, NoServe: cfg.NoServe, Rate: cfg.Rate, Served: n.used})
 	}
-	n.mu.Lock()
-	n.refresh()
-	n.mu.Unlock()
+	// Registered before the first refresh: a duplicate is refused before
+	// it touches anything. Not ready until Join ends, so nothing is routed
+	// to it.
 	h.mu.Lock()
 	for _, g := range h.groups {
 		if g.cfg.Roster.Group() == cfg.Roster.Group() && g.cfg.Me.Public() == cfg.Me.Public() {
@@ -566,11 +609,20 @@ func (h *Host) Join(ctx context.Context, cfg Config) (*Node, error) {
 	}
 	h.groups = append(h.groups, n)
 	h.mu.Unlock()
+	n.mu.Lock()
+	n.refresh()
+	n.mu.Unlock()
 	// A failed corrective rekey doesn't fail the join: the node stays
 	// Paused, and the next Tick tries again.
 	if _, err := n.tick(ctx); err != nil {
 		n.leave()
 		return nil, err
+	}
+	if len(held) > 0 {
+		n.mu.Lock()
+		n.queue = append(held, n.queue...) // first, in order: nothing posted through n yet
+		n.refresh()                        // appends them, if it may
+		n.mu.Unlock()
 	}
 	n.restoreInvites(ctx)
 	n.ready.Store(true)
@@ -875,6 +927,9 @@ func (n *Node) refresh() {
 	}
 	// A roster that won't fold pauses publishing too: fail closed.
 	n.paused.Store(err != nil || n.cfg.Roster.NeedsRekey(f))
+	if !n.left.Load() {
+		n.saved(n.cfg.Roster, n.cfg.Logs) // a failed Config.Wrote is retried, paused or not
+	}
 	if !n.paused.Load() && !n.left.Load() && !n.restoring.Load() {
 		n.flush() // after Leave, held posts are the caller's (TakeHeld)
 	}
@@ -1262,6 +1317,14 @@ func (n *Node) begin() bool {
 		return false
 	}
 	n.mu.Lock() // held otherwise only by a refresh, briefly
+	if n.unsaved != nil {
+		// What this member signed last isn't saved: no peer reads it until
+		// it is, or a restart could forget an entry a peer holds. Not
+		// retried here: a handler Host.Close waits for mustn't stall on
+		// the disk. Refresh and the next signing retry it.
+		n.end()
+		return false
+	}
 	return true
 }
 
@@ -1298,13 +1361,21 @@ func (n *Node) session(ctx context.Context, stream net.Conn, c *endpoint.Conn, c
 
 // Do runs fn on the group's roster and logs, which a joined group shares
 // with its sessions: change or read them only through Do. It waits for a
-// running session to end (or ctx), and refreshes what the group admits
-// afterwards.
+// running session or Do to end, or ctx; a ctx with no deadline also stops
+// waiting when the node's life ends (ErrLeft once it leaves, ErrClosed
+// once its host closes), so nothing holding the group holds it forever.
+// It refreshes what the group admits afterwards.
 func (n *Node) Do(ctx context.Context, fn func(*roster.Roster, *memberlog.Set) error) error {
 	// Do claims the group as a session does, so a session finds it busy
 	// rather than waiting on a callback nothing can cancel. While Do waits,
 	// no new session begins, so callers can't starve it (it may be applying
 	// a removal).
+	// A caller with no deadline also stops waiting when the node's life
+	// ends; one with a deadline (Leave, say) waits for the holder up to it.
+	var ended <-chan struct{}
+	if _, bounded := ctx.Deadline(); !bounded && n.life != nil {
+		ended = n.life.Done()
+	}
 	n.doWaiting.Add(1)
 	for !n.active.CompareAndSwap(false, true) {
 		select {
@@ -1312,6 +1383,9 @@ func (n *Node) Do(ctx context.Context, fn func(*roster.Roster, *memberlog.Set) e
 		case <-ctx.Done():
 			n.doWaiting.Add(-1)
 			return ctx.Err()
+		case <-ended:
+			n.doWaiting.Add(-1)
+			return context.Cause(n.life)
 		}
 	}
 	n.doWaiting.Add(-1)
@@ -1653,12 +1727,12 @@ func (n *Node) SyncAll(ctx context.Context) error {
 			members = append(members, m)
 		}
 	}
-	slices.SortFunc(members, func(a, b keys.PublicKey) int {
-		if c := seen[b].Compare(seen[a]); c != 0 {
-			return c
-		}
-		return slices.Compare(a[:], b[:])
-	})
+	// Ties (members not yet reached) in a fresh random order each sweep, so
+	// a few unreachable ones among them can't spend every sweep's deadline
+	// ahead of the same others each time. Members reached before still come
+	// first, by when.
+	rand.Shuffle(len(members), func(i, j int) { members[i], members[j] = members[j], members[i] })
+	slices.SortStableFunc(members, func(a, b keys.PublicKey) int { return seen[b].Compare(seen[a]) })
 	var errs []error
 	for _, m := range members {
 		if err := n.Call(ctx, m); err != nil {
