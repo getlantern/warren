@@ -38,10 +38,14 @@ func TestTryLock(t *testing.T) {
 		}
 		t.Skip("this filesystem's locks don't conflict within a process")
 	}
-	unlock(first)
-	_ = first.Close()
+	_ = first.Close() // no unlock, as a crash leaves it
 	if ok, err := tryLock(second); !ok || err != nil {
-		t.Fatalf("tryLock after the first let go: %v, %v", ok, err)
+		t.Fatalf("tryLock after the first closed: %v, %v", ok, err)
+	}
+	unlock(second)
+	third := open()
+	if ok, err := tryLock(third); !ok || err != nil {
+		t.Fatalf("tryLock after unlock: %v, %v", ok, err)
 	}
 }
 

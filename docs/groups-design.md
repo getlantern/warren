@@ -682,12 +682,13 @@ order the App saw them. Each group lives in a
 directory named by this device's member key for it (known before a
 joiner learns the group's ID): its identity, its roster and logs, the
 invites it issued, and its content (`content.DirStore`). One App owns
-the directory from `Open` to `Close`: a second `Open` on it fails with
-`app.ErrDirInUse`, always in the same process, and from another process
-through an OS file lock on `.lock` (freed by a crash too), best effort
-on network filesystems and absent on one that takes no locks. Two Apps
-on one directory would load the same member keys and sign different
-entries at one sequence number.
+the directory from `Open` to `Close`: a second `Open` on it, from this
+process or (through an OS file lock on `.lock`, freed by a crash too)
+another, fails with `app.ErrDirInUse`. That holds on a local filesystem.
+On a network one it is best effort, and `Open` fails while the lock
+can't be taken; on one that takes no locks only the same process's Apps
+are refused. Two Apps on one directory would load the same member keys
+and sign different entries at one sequence number.
 
 Every entry this device's own log gains is saved before any peer can
 read it: the node calls `node.Config.Wrote` with the group held when the

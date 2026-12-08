@@ -31,9 +31,11 @@ import (
 type Config struct {
 	// Dir holds every group's state; it is created if need be. One App
 	// owns it: Open holds it until Close, and a second Open on it fails
-	// with ErrDirInUse, in this process always, and from another process
-	// through an OS file lock: best effort on network filesystems, none on
-	// one that takes no locks.
+	// with ErrDirInUse, from this process or (through an OS file lock)
+	// another. On a local filesystem that holds; on a network one it is
+	// best effort, and Open fails while the lock can't be taken (NFS with
+	// its lock daemon down); on one that takes no locks only this
+	// process's Apps are refused.
 	Dir string
 	// Endpoint configures the host's network endpoint (its DHT, its
 	// sockets).

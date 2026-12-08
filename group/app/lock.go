@@ -33,15 +33,17 @@ type dirLock struct {
 // lockDir takes dir for an App: two on one directory would load the same
 // member keys and sign different entries at one sequence number.
 func lockDir(dir string) (*dirLock, error) {
-	held.mu.Lock()
-	defer held.mu.Unlock()
 	fi, err := os.Stat(dir)
 	if err != nil {
 		return nil, fmt.Errorf("app: opening %s: %w", dir, err)
 	}
 	// Its identity read now (Windows reads it lazily, by path, at the first
 	// comparison), so a rename later doesn't change what's held.
-	os.SameFile(fi, fi)
+	if !os.SameFile(fi, fi) {
+		return nil, fmt.Errorf("app: opening %s: can't read its identity", dir)
+	}
+	held.mu.Lock() // after the Stat: one hung directory doesn't hold up every Open and Close
+	defer held.mu.Unlock()
 	// Checked before opening the lock file: where flock is emulated with
 	// POSIX locks (NFS), closing any descriptor of it would drop the
 	// holder's lock.
