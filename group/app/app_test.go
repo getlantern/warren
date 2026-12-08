@@ -1157,3 +1157,25 @@ func TestCloseWithCallbackWaitingOnHeldGroup(t *testing.T) {
 		t.Fatal("Close waited on a callback waiting on a held group")
 	}
 }
+
+// TestEndRestoreAfterOwnLeave: a group left through Node() while the App
+// runs isn't the App closing: EndRestore says what happened (the node
+// left), not ErrClosed.
+func TestEndRestoreAfterOwnLeave(t *testing.T) {
+	seed := network(t, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, _ := open(t, t.TempDir(), seed)
+	defer a.Close()
+	g, err := a.Create(ctx, "family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Node().Leave(ctx); err != nil {
+		t.Fatal(err)
+	}
+	err = g.EndRestore(ctx)
+	if errors.Is(err, ErrClosed) || !errors.Is(err, node.ErrLeft) {
+		t.Fatalf("EndRestore on a group left through Node(): %v", err)
+	}
+}

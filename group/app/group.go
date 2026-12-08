@@ -315,7 +315,7 @@ func (g *Group) EndRestore(ctx context.Context) error {
 		return g.closedErr(err)
 	}
 	if err := g.signed(); err != nil {
-		if errors.Is(err, node.ErrLeft) || errors.Is(err, node.ErrClosed) || errors.Is(err, ErrClosed) {
+		if g.closing.Load() && (errors.Is(err, node.ErrLeft) || errors.Is(err, node.ErrClosed) || errors.Is(err, ErrClosed)) {
 			// Close took the group before this call could save the end:
 			// Close's last save may or may not record it (it does when the
 			// group left; a stranded group may have been saved first), and
