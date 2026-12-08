@@ -7,8 +7,10 @@ messages. It runs the Go library through its mobile binding
 channel (`MainActivity.kt`, `AppDelegate.swift`, `lib/groups.dart`).
 
 Devices find each other through a community overlay's routers, so the app
-needs a bootstrap node to start from. It defaults to `127.0.0.1:7000`, a
-local router for trying the app on one machine:
+needs a bootstrap node to start from. It defaults to a local router on port
+7000, for trying the app on one machine: `127.0.0.1:7000` from macOS or the
+iOS simulator, `10.0.2.2:7000` (the host) from an Android emulator. A
+physical phone needs a router it can reach.
 
 ```sh
 go run ./cmd/groupdemo -router 127.0.0.1 -addr 127.0.0.1:7000
