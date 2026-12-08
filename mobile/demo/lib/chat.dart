@@ -373,7 +373,21 @@ class _Bubble extends StatelessWidget {
               // Decoded at the bubble's size, not the photo's: a received one
               // may be 48 megapixels, ~190 MB decoded whole.
               final px = (240 * MediaQuery.devicePixelRatioOf(context)).round();
-              return Image.file(File(snap.data!), width: 240, cacheWidth: px, fit: BoxFit.cover);
+              return Image.file(
+                File(snap.data!),
+                width: 240,
+                cacheWidth: px,
+                fit: BoxFit.cover,
+                // Fetched whole but not an image this device can show (an
+                // unsupported format, a damaged file): said, not blank.
+                errorBuilder: (context, error, stack) => Container(
+                  width: 240,
+                  height: 120,
+                  color: Burrow.loam,
+                  alignment: Alignment.center,
+                  child: Text('can\'t show this photo', style: Burrow.mono(12, color: Burrow.ember)),
+                ),
+              );
             }
             return Container(
               width: 240,
