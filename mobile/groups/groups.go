@@ -61,7 +61,8 @@ type Options struct {
 	TickMillis, SyncMillis int64
 	// CallSeconds bounds each call but Open, Share and Fetch (2 minutes if
 	// zero); TransferSeconds bounds Share and Fetch, which take as long as
-	// a file does (10 minutes if zero).
+	// a file does (10 minutes if zero; a Fetch waiting on another of the
+	// same file waits up to that long first).
 	CallSeconds, TransferSeconds int64
 }
 
@@ -517,7 +518,8 @@ func (c *Client) Messages(group string) (string, error) {
 }
 
 // Fetch fetches a shared file whole into the Client's own storage and
-// returns its path, bounded by TransferSeconds: the app shows it from
+// returns its path, the transfer bounded by TransferSeconds (a wait for
+// another Fetch of the same file has a bound of its own): the app shows it from
 // there, or exports it (to a gallery, a share sheet) as the platform
 // does, treating it as read-only. It's written into a temporary file,
 // synced, and renamed into place, so the path only ever holds the whole
@@ -526,7 +528,9 @@ func (c *Client) Messages(group string) (string, error) {
 // (one cut short or resized is fetched again; one edited in place at the
 // same size isn't noticed). It's kept, by group, author and ID, until
 // Forget removes it (the group's store holds the file too, sealed): an
-// app forgets a file when told it's withdrawn. A killed fetch's temporary
+// app forgets a file when told it's withdrawn. The "withdrawn" event
+// names the entry (author, seq), not the file, so an app keeps the file
+// IDs of the entries it fetched to map one to the other. A killed fetch's temporary
 // file is removed at the next Open. An author or file ID that isn't one is
 // code invalid; a file that author didn't announce, or whose announcement
 // this device can't read yet, code not_found (a stored copy is kept).
