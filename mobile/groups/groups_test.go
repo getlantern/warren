@@ -229,6 +229,12 @@ func TestTwoPhones(t *testing.T) {
 	if ErrCode(fmt.Sprint(err)) != CodeNotFound {
 		t.Errorf("Fetch of a fetched file under the wrong author: %v, want not_found", err)
 	}
+	if _, err := os.Stat(fetched); err != nil {
+		t.Errorf("a not_found under the wrong author removed the right author's copy: %v", err)
+	}
+	if upper, err := a.Fetch(gid, strings.ToUpper(author), strings.ToUpper(shared.ID)); err != nil || upper != fetched {
+		t.Errorf("Fetch spelled in capitals = %s, %v; want the same file %s", upper, err, fetched)
+	}
 	if err := os.WriteFile(fetched, []byte("cropped"), 0o600); err != nil { // edited in place
 		t.Fatal(err)
 	}
@@ -237,13 +243,13 @@ func TestTwoPhones(t *testing.T) {
 	} else if got, _ := os.ReadFile(again); !bytes.Equal(got, data) {
 		t.Errorf("a copy edited in place came back as the file (%d bytes)", len(got))
 	}
-	if err := a.Forget(gid, shared.ID); err != nil {
+	if err := a.Forget(gid, author, shared.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(fetched); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("Forget left the file: %v", err)
 	}
-	if err := a.Forget(gid, shared.ID); err != nil {
+	if err := a.Forget(gid, author, shared.ID); err != nil {
 		t.Errorf("Forget of a file not fetched: %v", err)
 	}
 

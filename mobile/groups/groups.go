@@ -524,12 +524,12 @@ func (c *Client) Messages(group string) (string, error) {
 // file, private to the app (0600). A file fetched before is returned at
 // once, without touching the network, if it still has its announced size
 // (one cut short or resized is fetched again; one edited in place at the
-// same size isn't noticed). It's kept until Forget removes it (the
-// group's store holds the file too, sealed): an app forgets a file when
-// told it's withdrawn. A killed fetch's temporary file is removed at the
-// next Open. An author or file ID that isn't one is code invalid; a file
-// that author didn't announce (any copy stored then removed), code
-// not_found.
+// same size isn't noticed). It's kept, by group, author and ID, until
+// Forget removes it (the group's store holds the file too, sealed): an
+// app forgets a file when told it's withdrawn. A killed fetch's temporary
+// file is removed at the next Open. An author or file ID that isn't one is
+// code invalid; a file that author didn't announce, or whose announcement
+// this device can't read yet, code not_found (a stored copy is kept).
 func (c *Client) Fetch(group, author, fileID string) (string, error) {
 	g, err := c.group(group)
 	if err != nil {
@@ -539,21 +539,27 @@ func (c *Client) Fetch(group, author, fileID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	ctx, cancel := c.transfer()
-	defer cancel()
-	path := c.fetchedPath(g.ID(), fileID)
+	if err := c.ctx.Err(); err != nil {
+		return "", coded(CodeClosed, errors.New("closed")) // another Client may own Dir by now
+	}
+	path := c.fetchedPath(g.ID(), au, id)
 	// One at a time per file, taken before any fetch starts: the second
-	// finds the first's file. It stops waiting at the deadline or Close.
-	if err := c.files.lock(ctx, path); err != nil {
+	// finds the first's file. Waiting has a bound of its own (a transfer's),
+	// and stops at Close; the transfer's clock starts once it's held.
+	wait, cancelWait := c.transfer()
+	err = c.files.lock(wait, path)
+	cancelWait()
+	if err != nil {
 		return "", c.wrap(err)
 	}
 	defer c.files.unlock(path)
+	ctx, cancel := c.transfer()
+	defer cancel()
 	// The announcement only, no fetch: it says the author shared it, the
 	// Client is open, and the size a stored copy must have.
 	a, err := g.Node().Announcement(ctx, au, id)
 	if errors.Is(err, node.ErrNoAnnouncement) {
-		_ = os.Remove(path) // nothing announces it now: no plaintext kept
-		return "", coded(CodeNotFound, err)
+		return "", c.wrap(err) // not_found; a stored copy kept: maybe just not readable yet
 	} else if err != nil {
 		return "", c.wrap(err)
 	}
@@ -600,20 +606,21 @@ func (c *Client) Fetch(group, author, fileID string) (string, error) {
 // Forget removes a file Fetch stored, to reclaim its space; a later Fetch
 // fetches it again. Forgetting one not fetched is no error. It waits for
 // a Fetch of the file under way, up to CallSeconds.
-func (c *Client) Forget(group, fileID string) error {
+func (c *Client) Forget(group, author, fileID string) error {
 	g, err := c.group(group)
 	if err != nil {
 		return err
 	}
-	if !isID(fileID) {
-		return coded(CodeInvalid, errors.New("file is 64 hex digits"))
+	au, id, err := ids(author, fileID)
+	if err != nil {
+		return err
 	}
 	if err := c.ctx.Err(); err != nil {
 		return coded(CodeClosed, errors.New("closed")) // another Client may own Dir by now
 	}
 	ctx, cancel := c.call()
 	defer cancel()
-	path := c.fetchedPath(g.ID(), fileID)
+	path := c.fetchedPath(g.ID(), au, id)
 	if err := c.files.lock(ctx, path); err != nil {
 		return c.wrap(err)
 	}
@@ -642,10 +649,11 @@ func ids(author, fileID string) (keys.PublicKey, content.ID, error) {
 	return au, id, nil
 }
 
-// fetchedPath is where Fetch stores a group's file: by group and ID, a
-// group's IDs being its own (its key seals them).
-func (c *Client) fetchedPath(group, fileID string) string {
-	return filepath.Join(c.opts.Dir, filesDir, group, fileID)
+// fetchedPath is where Fetch stores a file: by group, author and ID (two
+// authors may announce one ID, each with a key of their own), in canonical
+// hex, so another spelling of an ID is the same file.
+func (c *Client) fetchedPath(group string, author keys.PublicKey, id content.ID) string {
+	return filepath.Join(c.opts.Dir, filesDir, group, hex.EncodeToString(author[:]), hex.EncodeToString(id[:]))
 }
 
 // The Client's directories in Options.Dir, beside group/app's: fetched
@@ -656,11 +664,6 @@ const (
 	filesDir    = "files"
 	fetchingDir = "fetching"
 )
-
-func isID(s string) bool {
-	b, err := hex.DecodeString(s)
-	return err == nil && len(b) == 32
-}
 
 // syncDir makes a rename in dir durable, where the OS can (not Windows).
 func syncDir(dir string) {
