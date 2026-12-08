@@ -311,6 +311,13 @@ func TestErrorCodes(t *testing.T) {
 	check("Create after Close", err, CodeClosed)
 	check("Sync of a lone member after Close", c.Sync(gid), CodeClosed)
 
+	// A context the node cancels itself isn't the Client closing.
+	if got := ErrCode(wrap(fmt.Errorf("member x: %w", context.Canceled)).Error()); got == CodeClosed {
+		t.Errorf("a cancelled call reads closed while the Client is open")
+	}
+	if got := ErrCode(c.wrap(fmt.Errorf("member x: %w", context.Canceled)).Error()); got != CodeClosed {
+		t.Errorf("after Close, a cancelled call reads %s, want closed", got)
+	}
 	if got := ErrCode("no code here"); got != CodeOther {
 		t.Errorf("ErrCode of an uncoded message = %s", got)
 	}

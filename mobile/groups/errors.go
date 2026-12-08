@@ -56,8 +56,8 @@ func wrap(err error) error {
 		return nil
 	case errors.As(err, &ce):
 		return err
-	case errors.Is(err, app.ErrClosed), errors.Is(err, context.Canceled):
-		return coded(CodeClosed, err) // Close cancels the calls under way
+	case errors.Is(err, app.ErrClosed):
+		return coded(CodeClosed, err) // a Client's own closing is Client.wrap's to tell
 	case errors.Is(err, context.DeadlineExceeded):
 		return coded(CodeTimeout, err)
 	case errors.Is(err, app.ErrDirInUse):

@@ -221,6 +221,21 @@ func (c *Client) Close() error {
 	return c.err
 }
 
+// wrap codes err as the package's wrap does, but closed only if this
+// Client has closed (or the App says so): a context the node cancels for
+// its own reasons (an admission timeout, say) isn't the Client closing,
+// and an app told closed would throw away a healthy Client.
+func (c *Client) wrap(err error) error {
+	if err != nil && c.ctx.Err() != nil {
+		var ce *codedError
+		if errors.As(err, &ce) && ce.code == CodeClosed {
+			return err
+		}
+		return coded(CodeClosed, err)
+	}
+	return wrap(err)
+}
+
 func (c *Client) call() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(c.ctx, seconds(c.opts.CallSeconds, 2*time.Minute))
 }
@@ -275,7 +290,7 @@ func (c *Client) Create(name string) (string, error) {
 	defer cancel()
 	g, err := c.a.Create(ctx, name)
 	if err != nil {
-		return "", wrap(err)
+		return "", c.wrap(err)
 	}
 	return g.ID(), nil
 }
@@ -288,7 +303,7 @@ func (c *Client) Join(link, name string) (string, error) {
 	defer cancel()
 	g, err := c.a.Join(ctx, link, name)
 	if err != nil {
-		return "", wrap(err)
+		return "", c.wrap(err)
 	}
 	return g.ID(), nil
 }
@@ -310,7 +325,7 @@ func (c *Client) Invite(group string, uses int64, ttlSeconds int64) (string, err
 	ctx, cancel := c.call()
 	defer cancel()
 	link, err := g.Invite(ctx, int(uses), time.Duration(ttlSeconds)*time.Second)
-	return link, wrap(err)
+	return link, c.wrap(err)
 }
 
 // Post posts text, reporting whether it's held (publishing paused while
@@ -323,7 +338,7 @@ func (c *Client) Post(group, text string) (queued bool, err error) {
 	ctx, cancel := c.call()
 	defer cancel()
 	queued, err = g.Post(ctx, []byte(text))
-	return queued, wrap(err)
+	return queued, c.wrap(err)
 }
 
 // Shared is what Share returns: the file's ID, and whether its
@@ -350,7 +365,7 @@ func (c *Client) Share(group, path, meta string) (*Shared, error) {
 	defer cancel()
 	id, queued, err := g.Share(ctx, f, []byte(meta))
 	if err != nil {
-		return nil, wrap(err)
+		return nil, c.wrap(err)
 	}
 	return &Shared{ID: id, Queued: queued}, nil
 }
@@ -375,7 +390,7 @@ func (c *Client) Members(group string) (string, error) {
 	defer cancel()
 	ms, err := g.Members(ctx)
 	if err != nil {
-		return "", wrap(err)
+		return "", c.wrap(err)
 	}
 	out := make([]member, 0, len(ms))
 	for _, m := range ms {
@@ -421,7 +436,7 @@ func (c *Client) Messages(group string) (string, error) {
 	defer cancel()
 	ms, err := g.Messages(ctx)
 	if err != nil {
-		return "", wrap(err)
+		return "", c.wrap(err)
 	}
 	out := make([]message, 0, len(ms))
 	for _, m := range ms {
@@ -459,7 +474,7 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	defer cancel()
 	r, err := g.Open(ctx, author, fileID)
 	if err != nil {
-		return wrap(err)
+		return c.wrap(err)
 	}
 	defer func() { _ = r.Close() }()
 	dir := fetchDir(out)
@@ -511,7 +526,7 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	}
 	if err != nil {
 		_ = os.Remove(tmp.Name())
-		return wrap(err)
+		return c.wrap(err)
 	}
 	syncDir(dir) // the rename durable
 	return nil
@@ -611,7 +626,7 @@ func (c *Client) EndRestore(group string) error {
 	}
 	ctx, cancel := c.call()
 	defer cancel()
-	return wrap(g.EndRestore(ctx))
+	return c.wrap(g.EndRestore(ctx))
 }
 
 // Sync syncs the group with every member now, rather than at its next
@@ -628,11 +643,7 @@ func (c *Client) Sync(group string) error {
 	}
 	ctx, cancel := c.call()
 	defer cancel()
-	err = g.Node().SyncAll(ctx)
-	if err != nil && c.ctx.Err() != nil {
-		return coded(CodeClosed, err) // Close raced it: the node says it left
-	}
-	return wrap(err)
+	return c.wrap(g.Node().SyncAll(ctx)) // Close racing it: the node says it left, and c.wrap says closed
 }
 
 func seconds(n int64, def time.Duration) time.Duration {
