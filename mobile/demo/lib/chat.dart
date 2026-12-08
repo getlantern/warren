@@ -340,7 +340,10 @@ class _Bubble extends StatelessWidget {
           future: image,
           builder: (context, snap) {
             if (snap.hasData) {
-              return Image.file(File(snap.data!), width: 240, fit: BoxFit.cover);
+              // Decoded at the bubble's size, not the photo's: a received one
+              // may be 48 megapixels, ~190 MB decoded whole.
+              final px = (240 * MediaQuery.devicePixelRatioOf(context)).round();
+              return Image.file(File(snap.data!), width: 240, cacheWidth: px, fit: BoxFit.cover);
             }
             return Container(
               width: 240,
@@ -470,6 +473,7 @@ class _Composer extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           IconButton.filled(
+            tooltip: 'Send',
             onPressed: busy ? null : onSend,
             style: IconButton.styleFrom(backgroundColor: Burrow.lantern, foregroundColor: Burrow.loam),
             icon: busy

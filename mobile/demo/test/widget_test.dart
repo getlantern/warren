@@ -62,4 +62,9 @@ void main() {
     answer((_) => '[{"kind":"file","author":"bb","seq":1,"file":{"id":"ff","size":9,"meta":"2024"}}]');
     expect((await Groups().messages('g')).single.file!.name, '2024');
   });
+
+  test('loadErrors decode', () async {
+    answer((_) => '["unfinished: app: group ab: never finished"]');
+    expect(await Groups().loadErrors(), ['unfinished: app: group ab: never finished']);
+  });
 }

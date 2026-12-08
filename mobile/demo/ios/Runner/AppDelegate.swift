@@ -26,7 +26,11 @@ import UIKit
 // they run on a queue of their own, results handed back on the main one.
 final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol {
   private let calls = DispatchQueue(label: "warren.groups.calls", attributes: .concurrent)
-  private let lock = NSLock()
+  private let lock = NSLock() // guards client
+  // open and close, one at a time, for their whole transition: a second
+  // open (Dart restarted while one was under way) must find the first's
+  // client, and an open after close must wait for Dir to be let go.
+  private let lifecycle = NSLock()
   private var client: GroupsClient?
   private var sink: FlutterEventSink?
 
@@ -76,6 +80,8 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     func s(_ key: String) -> String { args[key] as? String ?? "" }
     func n(_ key: String) -> Int64 { (args[key] as? NSNumber)?.int64Value ?? 0 }
     if call.method == "open" {
+      lifecycle.lock()
+      defer { lifecycle.unlock() }
       if current() != nil { return nil }
       excludeFromBackup(s("dir"))
       guard let opts = GroupsNewOptions(s("dir")) else { throw bridgeError("invalid: no options") }
@@ -90,10 +96,13 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     guard let c = current() else { throw bridgeError("closed: not open") }
     switch call.method {
     case "close":
+      lifecycle.lock()
+      defer { lifecycle.unlock() }
+      guard current() === c else { return nil } // closed already
+      try c.close() // Dir let go before another open may run
       lock.lock()
       client = nil
       lock.unlock()
-      try c.close()
       return nil
     case "groups": return c.groups()
     case "loadErrors": return c.loadErrors()

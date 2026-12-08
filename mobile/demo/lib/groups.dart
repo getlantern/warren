@@ -142,6 +142,11 @@ class Groups {
 
   Future<List<GroupInfo>> groups() async => _list(await _call<String>('groups'), GroupInfo.fromJson);
 
+  /// The groups Open couldn't start, and why: their state is kept, for a
+  /// later Open to try again.
+  Future<List<String>> loadErrors() async =>
+      (jsonDecode(await _call<String>('loadErrors') ?? '[]') as List).cast<String>();
+
   Future<String> create(String name) async => (await _call<String>('create', {'name': name}))!;
 
   Future<String> join(String link, String name) async =>

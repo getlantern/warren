@@ -196,6 +196,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   List<GroupInfo> groups = [];
+  List<String> loadErrors = [];
   StreamSubscription<GroupEvent>? sub;
 
   Groups get api => widget.state.api;
@@ -236,7 +237,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> refresh() async {
     final gs = await api.groups();
-    if (mounted) setState(() => groups = gs);
+    final errs = await api.loadErrors();
+    if (mounted) {
+      setState(() {
+        groups = gs;
+        loadErrors = errs;
+      });
+    }
   }
 
   Future<void> create() async {
@@ -290,7 +297,29 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(height: 8),
                 Reveal(delay: const Duration(milliseconds: 60), child: Text('Your burrows', style: Burrow.display(38))),
                 const SizedBox(height: 28),
-                if (groups.isEmpty)
+                if (loadErrors.isNotEmpty)
+                  Reveal(
+                    delay: const Duration(milliseconds: 100),
+                    child: Container(
+                      margin: const EdgeInsets.only(bottom: 16),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Burrow.soil,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: Burrow.ember.withValues(alpha: 0.6)),
+                      ),
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text(
+                            loadErrors.length == 1
+                                ? 'A group couldn\'t be opened. It\'s kept, and tried again next time.'
+                                : '${loadErrors.length} groups couldn\'t be opened. They\'re kept, and tried again next time.',
+                            style: Burrow.body(14, color: Burrow.parchment)),
+                        const SizedBox(height: 6),
+                        for (final e in loadErrors) Text(e, style: Burrow.mono(11, color: Burrow.dust)),
+                      ]),
+                    ),
+                  ),
+                if (groups.isEmpty && loadErrors.isEmpty)
                   Reveal(
                     delay: const Duration(milliseconds: 120),
                     child: Text('None yet. Dig one, or join through an invite someone sends you.',
