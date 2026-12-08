@@ -35,6 +35,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -76,6 +77,11 @@ func main() {
 	// Read-only: the ID isn't checked against an address, so any one tagged
 	// for the community works.
 	cfg := dht.Config{ID: k.Tag(randomID()), Community: &k, ReadOnly: true}
+	lock, err := lockDir(*dir)
+	if err != nil {
+		log.Fatalf("groupdemo: %v", err)
+	}
+	defer func() { _ = lock.Close() }() // held until the App has closed
 	out := newPrinter(os.Stdout)
 	s := newSession(out)
 	openCtx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -104,6 +110,27 @@ func main() {
 	if err != nil {
 		log.Fatalf("groupdemo: %v", err)
 	}
+}
+
+// lockDir takes dir for this process: an App must own its directory alone,
+// or two would sign different entries at one sequence number.
+func lockDir(dir string) (*os.File, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := tryLock(f)
+	if err == nil && !ok {
+		err = fmt.Errorf("another groupdemo is using %s: give each device its own -dir", dir)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // runRouter runs an overlay router at ip, the public address devices reach
