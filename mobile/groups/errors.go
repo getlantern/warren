@@ -16,7 +16,7 @@ const (
 	// CodeClosed: the Client was closed, ending the call.
 	CodeClosed = "closed"
 	// CodeTimeout: the call ran past its bound (Options.CallSeconds,
-	// FetchSeconds), the network likely unreachable.
+	// TransferSeconds), the network likely unreachable.
 	CodeTimeout = "timeout"
 	// CodeDirInUse: another Client has Options.Dir open.
 	CodeDirInUse = "dir_in_use"

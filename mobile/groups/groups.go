@@ -16,6 +16,7 @@
 package groups
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	crand "crypto/rand"
@@ -29,10 +30,13 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/endpoint"
@@ -84,18 +88,30 @@ type Client struct {
 
 // queue hands events to the Listener from a goroutine of its own, so the
 // App's dispatcher never waits on it: app.Close waits for that dispatcher,
-// and a Listener calling Close would otherwise wait on itself.
+// and a Listener calling Close would otherwise wait on itself. It holds
+// what the Listener hasn't taken yet without bound, so OnEvent should
+// return quickly.
 type queue struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
 	q      []app.Event
 	closed bool
+	gid    uint64        // the delivering goroutine's ID
+	done   chan struct{} // closed once it has delivered everything and stopped
 }
 
+// drainWait bounds how long Close waits for the Listener to take what's
+// queued, as app.Close bounds its dispatcher's.
+const drainWait = 5 * time.Second
+
 func newQueue(l Listener) *queue {
-	q := &queue{}
+	q := &queue{done: make(chan struct{})}
 	q.cond = sync.NewCond(&q.mu)
+	started := make(chan struct{})
 	go func() {
+		defer close(q.done)
+		q.gid = goid()
+		close(started)
 		for {
 			q.mu.Lock()
 			for len(q.q) == 0 && !q.closed {
@@ -111,6 +127,7 @@ func newQueue(l Listener) *queue {
 			l.OnEvent(e.Kind, e.Group, e.Author, int64(e.Seq))
 		}
 	}()
+	<-started
 	return q
 }
 
@@ -123,13 +140,35 @@ func (q *queue) add(e app.Event) {
 	}
 }
 
-// close ends the queue once what it holds is delivered, without waiting:
-// Close may be running on the delivering goroutine.
+// close ends the queue once what it holds is delivered, waiting for that
+// (up to drainWait) unless it's called from the Listener itself, which
+// would wait on itself.
 func (q *queue) close() {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	q.closed = true
 	q.cond.Signal()
+	q.mu.Unlock()
+	if goid() == q.gid {
+		return
+	}
+	select {
+	case <-q.done:
+	case <-time.After(drainWait):
+	}
+}
+
+// goid is the calling goroutine's ID, read from its stack header
+// ("goroutine N [..."): Go has no other way to ask, and it's read only
+// when a queue starts and closes.
+func goid() uint64 {
+	var buf [64]byte
+	b := buf[:runtime.Stack(buf[:], false)]
+	b = bytes.TrimPrefix(b, []byte("goroutine "))
+	if i := bytes.IndexByte(b, ' '); i > 0 {
+		b = b[:i]
+	}
+	n, _ := strconv.ParseUint(string(b), 10, 64)
+	return n
 }
 
 // testHook adjusts the app.Config, for tests on loopback.
@@ -185,7 +224,9 @@ func Open(o *Options, l Listener) (*Client, error) {
 }
 
 // Close stops every group, saving its state, and the network. Calls under
-// way end with code closed. A second Close returns the first's result. An
+// way end with code closed. Events already queued reach the Listener
+// before it returns (up to 5 seconds), and none after, unless the
+// Listener itself called it. A second Close returns the first's result. An
 // error here is a failure to shut down cleanly (a group not saved, say),
 // never code closed.
 func (c *Client) Close() error {
@@ -281,7 +322,7 @@ func (c *Client) Invite(group string, uses int64, ttlSeconds int64) (string, err
 		return "", err
 	}
 	// Checked as int64: int is 32 bits on armv7, and the duration overflows.
-	if uses < 1 || uses > math.MaxUint32 {
+	if uses < 1 || uses > min(math.MaxUint32, math.MaxInt) {
 		return "", coded(CodeInvalid, fmt.Errorf("uses %d out of range", uses))
 	}
 	if ttlSeconds < 1 || ttlSeconds > math.MaxInt64/int64(time.Second) {
@@ -438,14 +479,10 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 		return wrap(err)
 	}
 	defer func() { _ = r.Close() }()
-	dir, base := filepath.Dir(out), filepath.Base(out)
-	pattern := "." + base + ".*" + fetchSuffix
-	if stale, _ := filepath.Glob(filepath.Join(dir, pattern)); len(stale) > 0 {
-		for _, p := range stale {
-			_ = os.Remove(p)
-		}
-	}
-	tmp, err := os.CreateTemp(dir, pattern)
+	dir := filepath.Dir(out)
+	prefix := "." + shorten(filepath.Base(out), 100) + "." // room for the rest under NAME_MAX
+	clearStale(dir, prefix)
+	tmp, err := os.CreateTemp(dir, prefix+"*"+fetchSuffix)
 	if err != nil {
 		return coded(CodeInvalid, err)
 	}
@@ -472,6 +509,44 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 
 // fetchSuffix marks Fetch's temporary files, for the next to clear.
 const fetchSuffix = ".fetching"
+
+// staleAfter is how long a temporary file goes unwritten before Fetch
+// takes it for a killed fetch's: one under way keeps writing.
+const staleAfter = time.Minute
+
+// clearStale removes the temporary files killed fetches into the same
+// name left in dir: exactly prefix, CreateTemp's digits, fetchSuffix, and
+// unwritten for staleAfter, so another fetch's under way is kept.
+func clearStale(dir, prefix string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		mid, ok := strings.CutPrefix(name, prefix)
+		if !ok {
+			continue
+		}
+		if mid, ok = strings.CutSuffix(mid, fetchSuffix); !ok || mid == "" || strings.Trim(mid, "0123456789") != "" {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && time.Since(fi.ModTime()) > staleAfter {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+// shorten cuts s to at most n bytes, on a rune boundary.
+func shorten(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
 
 func isID(s string) bool {
 	b, err := hex.DecodeString(s)

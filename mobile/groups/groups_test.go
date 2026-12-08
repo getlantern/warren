@@ -6,6 +6,7 @@ import (
 	crand "crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -188,9 +189,21 @@ func TestTwoPhones(t *testing.T) {
 	// tick.
 	eventually(t, "a told of b's file", func() bool { return recA.has("message", author) })
 	out := filepath.Join(t.TempDir(), "got.jpg")
-	stale := filepath.Join(filepath.Dir(out), ".got.jpg.123"+fetchSuffix) // a killed fetch's
-	if err := os.WriteFile(stale, []byte("partial"), 0o600); err != nil {
-		t.Fatal(err)
+	// A killed fetch's temporary file; one under way (written just now);
+	// and another name's.
+	stale := filepath.Join(filepath.Dir(out), ".got.jpg.123"+fetchSuffix)
+	live := filepath.Join(filepath.Dir(out), ".got.jpg.456"+fetchSuffix)
+	other := filepath.Join(filepath.Dir(out), ".got.jpg.x7"+fetchSuffix)
+	for _, p := range []string{stale, live, other} {
+		if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-2 * staleAfter)
+	for _, p := range []string{stale, other} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := a.Fetch(gid, author, shared.ID, out); err != nil {
 		t.Fatal(err)
@@ -203,6 +216,11 @@ func TestTwoPhones(t *testing.T) {
 	}
 	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a killed fetch's temporary file is still there: %v", err)
+	}
+	for _, p := range []string{live, other} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s, not a killed fetch's, was removed: %v", filepath.Base(p), err)
+		}
 	}
 
 	var members []member
@@ -318,3 +336,56 @@ func TestCloseFromListener(t *testing.T) {
 type listenerFunc func(kind, group, author string, seq int64)
 
 func (f listenerFunc) OnEvent(kind, group, author string, seq int64) { f(kind, group, author, seq) }
+
+// TestCloseDrainsEvents: once Close returns, the Listener is told nothing
+// more.
+func TestCloseDrainsEvents(t *testing.T) {
+	loopback(t)
+	seed := network(t, 3)
+	var mu sync.Mutex
+	n := 0
+	l := listenerFunc(func(kind, group, author string, seq int64) {
+		time.Sleep(50 * time.Millisecond) // a slow listener, so events queue
+		mu.Lock()
+		n++
+		mu.Unlock()
+	})
+	c, err := Open(&Options{Dir: t.TempDir(), Seeds: seed}, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gid, err := c.Create("g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		if _, err := c.Post(gid, fmt.Sprint("post ", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(300 * time.Millisecond) // a tick or so: events queued behind the slow listener
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	at := n
+	mu.Unlock()
+	time.Sleep(500 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if n != at {
+		t.Fatalf("the listener was told %d more events after Close returned", n-at)
+	}
+	if at == 0 {
+		t.Fatal("no events delivered at all")
+	}
+}
+
+func TestGoid(t *testing.T) {
+	here := goid()
+	there := make(chan uint64)
+	go func() { there <- goid() }()
+	if other := <-there; here == 0 || other == 0 || here == other {
+		t.Fatalf("goid: here %d, another goroutine %d", here, other)
+	}
+}
