@@ -225,6 +225,27 @@ func TestTwoPhones(t *testing.T) {
 	if again, err := a.Fetch(gid, author, shared.ID); err != nil || again != fetched {
 		t.Errorf("a second Fetch = %s, %v; want %s at once", again, err, fetched)
 	}
+	_, err = a.Fetch(gid, groups[0].Me, shared.ID) // fetched, but not a's to have shared
+	if ErrCode(fmt.Sprint(err)) != CodeNotFound {
+		t.Errorf("Fetch of a fetched file under the wrong author: %v, want not_found", err)
+	}
+	if err := os.WriteFile(fetched, []byte("cropped"), 0o600); err != nil { // edited in place
+		t.Fatal(err)
+	}
+	if again, err := a.Fetch(gid, author, shared.ID); err != nil {
+		t.Fatal(err)
+	} else if got, _ := os.ReadFile(again); !bytes.Equal(got, data) {
+		t.Errorf("a copy edited in place came back as the file (%d bytes)", len(got))
+	}
+	if err := a.Forget(gid, shared.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(fetched); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Forget left the file: %v", err)
+	}
+	if err := a.Forget(gid, shared.ID); err != nil {
+		t.Errorf("Forget of a file not fetched: %v", err)
+	}
 
 	var members []member
 	eventually(t, "a lists Bob", func() bool {

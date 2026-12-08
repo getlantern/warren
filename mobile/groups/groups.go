@@ -86,6 +86,7 @@ type Client struct {
 	once   sync.Once
 	err    error // Close's
 
+	fetches sync.Map // a fetched file's path → *sync.Mutex, one Fetch of it at a time
 }
 
 // queue hands events to the Listener from a goroutine of its own, so the
@@ -465,11 +466,13 @@ func (c *Client) Messages(group string) (string, error) {
 // Fetch fetches a shared file whole into the Client's own storage and
 // returns its path, bounded by TransferSeconds: the app shows it from
 // there, or exports it (to a gallery, a share sheet) as the platform
-// does. It's written into a temporary file, synced, and renamed into
-// place, so the path only ever holds the whole file, private to the app
-// (0600); a file fetched before is returned at once. A killed fetch's
-// temporary file is removed at the next Open. An author or file ID that
-// isn't one is code invalid; a file no member announced, code not_found.
+// does, treating it as read-only. It's written into a temporary file,
+// synced, and renamed into place, so the path only ever holds the whole
+// file, private to the app (0600); a file fetched before is returned at
+// once. It's kept until Forget removes it (the group's store holds the
+// file too, sealed). A killed fetch's temporary file is removed at the
+// next Open. An author or file ID that isn't one is code invalid; a file
+// that author didn't announce, code not_found.
 func (c *Client) Fetch(group, author, fileID string) (string, error) {
 	g, err := c.group(group)
 	if err != nil {
@@ -478,22 +481,23 @@ func (c *Client) Fetch(group, author, fileID string) (string, error) {
 	if !isID(author) || !isID(fileID) {
 		return "", coded(CodeInvalid, errors.New("author and file are 64 hex digits"))
 	}
-	// By group and ID: a group's IDs are its own (its key seals them).
-	dir := filepath.Join(c.opts.Dir, filesDir, g.ID())
-	path := filepath.Join(dir, fileID)
-	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
-		return path, nil // only ever whole: renamed into place once fetched
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", c.wrap(err)
-	}
 	ctx, cancel := c.transfer()
 	defer cancel()
+	// The announcement first, a fetched copy or not: it says the author
+	// shared it (not_found if not), the Client is open (closed if not), and
+	// the size a fetched copy must have.
 	r, err := g.Open(ctx, author, fileID)
 	if err != nil {
 		return "", c.wrap(err)
 	}
 	defer func() { _ = r.Close() }()
+	path := c.fetchedPath(g.ID(), fileID)
+	mu, _ := c.fetches.LoadOrStore(path, new(sync.Mutex))
+	mu.(*sync.Mutex).Lock() // one fetch of a file at a time: the second finds the first's
+	defer mu.(*sync.Mutex).Unlock()
+	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && fi.Size() == r.Size() {
+		return path, nil // renamed into place only whole, and not since cut short
+	}
 	tmp, err := os.CreateTemp(filepath.Join(c.opts.Dir, fetchingDir), "*")
 	if err != nil {
 		return "", c.wrap(err)
@@ -511,6 +515,10 @@ func (c *Client) Fetch(group, author, fileID string) (string, error) {
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
+	dir := filepath.Dir(path)
+	if err == nil {
+		err = os.MkdirAll(dir, 0o700)
+	}
 	if err == nil {
 		err = os.Rename(tmp.Name(), path) // one filesystem: both in Options.Dir
 	}
@@ -520,6 +528,33 @@ func (c *Client) Fetch(group, author, fileID string) (string, error) {
 	placed = true
 	syncDir(dir)
 	return path, nil
+}
+
+// Forget removes a file Fetch stored, to reclaim its space; a later Fetch
+// fetches it again (from the group's store, or members). Forgetting one
+// not fetched is no error.
+func (c *Client) Forget(group, fileID string) error {
+	g, err := c.group(group)
+	if err != nil {
+		return err
+	}
+	if !isID(fileID) {
+		return coded(CodeInvalid, errors.New("file is 64 hex digits"))
+	}
+	path := c.fetchedPath(g.ID(), fileID)
+	mu, _ := c.fetches.LoadOrStore(path, new(sync.Mutex))
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return c.wrap(err)
+	}
+	return nil
+}
+
+// fetchedPath is where Fetch stores a group's file: by group and ID, a
+// group's IDs being its own (its key seals them).
+func (c *Client) fetchedPath(group, fileID string) string {
+	return filepath.Join(c.opts.Dir, filesDir, group, fileID)
 }
 
 // The Client's directories in Options.Dir, beside group/app's: fetched
