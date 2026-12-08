@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/getlantern/warren/group/app"
+	"github.com/getlantern/warren/group/join"
 	"github.com/getlantern/warren/group/node"
 )
 
@@ -30,7 +31,7 @@ const (
 	CodeUnfinished = "unfinished"
 	// CodeNotFound: no group with that ID, or no shared file.
 	CodeNotFound = "not_found"
-	// CodeInvalid: a bad argument (Options, a path).
+	// CodeInvalid: a bad argument (Options, a path, an invite link).
 	CodeInvalid = "invalid"
 	// CodeOther: anything else.
 	CodeOther = "error"
@@ -69,6 +70,8 @@ func wrap(err error) error {
 		return coded(CodeUnfinished, err)
 	case errors.Is(err, node.ErrNoAnnouncement):
 		return coded(CodeNotFound, err)
+	case errors.Is(err, join.ErrBadLink):
+		return coded(CodeInvalid, err)
 	}
 	return coded(CodeOther, err)
 }

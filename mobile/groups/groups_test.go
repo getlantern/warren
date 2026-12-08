@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -203,8 +204,10 @@ func TestTwoPhones(t *testing.T) {
 	if got, err := os.ReadFile(out); err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("fetched %d bytes (%v), want %d", len(got), err, len(data))
 	}
-	if fi, err := os.Stat(out); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("fetched file mode %v (%v), want 0600", fi.Mode().Perm(), err)
+	if fi, err := os.Stat(out); err != nil {
+		t.Fatal(err)
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 { // Windows has no such modes
+		t.Fatalf("fetched file mode %v, want 0600", fi.Mode().Perm())
 	}
 	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a killed fetch's temporary file is still there: %v", err)
@@ -255,6 +258,10 @@ func TestErrorCodes(t *testing.T) {
 	}
 	_, err = c.Share(gid, t.TempDir(), "")
 	check("Share of a directory", err, CodeInvalid)
+	_, err = c.Join("not a link", "Bob")
+	check("Join with a bad link", err, CodeInvalid)
+	_, err = Open(&Options{Dir: t.TempDir(), Seeds: "no-such-host.invalid:6881"}, nil)
+	check("Open with a seed that doesn't resolve", err, CodeInvalid)
 	_, err = c.Invite(gid, 1<<32, 60)
 	check("Invite of 2^32 uses", err, CodeInvalid)
 	_, err = c.Invite(gid, 1, 1<<62)

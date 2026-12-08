@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -68,7 +69,8 @@ func NewOptions(dir string) *Options { return &Options{Dir: dir} }
 // the Client, Close included. One event already taken may still reach it
 // after Close returns (Close), so it should check its owner is alive. kind is one
 // of "message", "members", "withdrawn", "save-failed" (group/app's Event
-// kinds); author and seq are set for "message" and "withdrawn".
+// kinds); author and seq are set for "message" and "withdrawn" (seq,
+// unsigned in the group, held at 2^63-1 should a log ever pass it).
 type Listener interface {
 	OnEvent(kind, group, author string, seq int64)
 }
@@ -115,7 +117,7 @@ func newQueue(l Listener) *queue {
 			e := q.q[0]
 			q.q = q.q[1:]
 			q.mu.Unlock()
-			l.OnEvent(e.Kind, e.Group, e.Author, int64(e.Seq))
+			l.OnEvent(e.Kind, e.Group, e.Author, int64(min(e.Seq, math.MaxInt64))) // gomobile has no uint64
 		}
 	}()
 	return q
@@ -151,8 +153,14 @@ func Open(o *Options, l Listener) (*Client, error) {
 	if o == nil || o.Dir == "" {
 		return nil, coded(CodeInvalid, errors.New("Options.Dir is required"))
 	}
-	seeds, err := resolve(o.Seeds)
+	// One minute for it all, the seeds' DNS lookups too.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	seeds, err := resolve(ctx, o.Seeds)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, wrap(err)
+		}
 		return nil, coded(CodeInvalid, err)
 	}
 	label := o.Community
@@ -179,8 +187,6 @@ func Open(o *Options, l Listener) (*Client, error) {
 	if testHook != nil {
 		testHook(&cfg)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
 	a, err := app.Open(ctx, cfg)
 	if err != nil {
 		if events != nil {
@@ -605,20 +611,28 @@ func marshal(v any) string {
 	return string(b)
 }
 
-func resolve(list string) ([]netip.AddrPort, error) {
+func resolve(ctx context.Context, list string) ([]netip.AddrPort, error) {
 	var out []netip.AddrPort
 	for _, h := range strings.Split(list, ",") {
 		if h = strings.TrimSpace(h); h == "" {
 			continue
 		}
-		a, err := net.ResolveUDPAddr("udp4", h)
+		host, portStr, err := net.SplitHostPort(h)
 		if err != nil {
 			return nil, fmt.Errorf("seed %s: %w", h, err)
 		}
-		if a.Port == 0 {
+		port, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil || port == 0 {
 			return nil, fmt.Errorf("seed %s has no port", h) // lookups drop port 0
 		}
-		out = append(out, a.AddrPort())
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+		if err != nil {
+			return nil, fmt.Errorf("seed %s: %w", h, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("seed %s: no IPv4 address", h)
+		}
+		out = append(out, netip.AddrPortFrom(ips[0].Unmap(), uint16(port)))
 	}
 	if len(out) == 0 {
 		return nil, errors.New("Options.Seeds is required: the overlay's routers")
