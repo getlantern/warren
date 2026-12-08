@@ -26,8 +26,10 @@ class _ChatScreenState extends State<ChatScreen> {
   final scroll = ScrollController();
   List<Message> messages = [];
   Map<String, Member> members = {};
-  final files = <String, Future<String>>{}; // file ID → its fetched path
-  final failedAt = <String, DateTime>{}; // file ID → when its last fetch failed
+  // By author and file ID, as the binding stores them: two authors may
+  // announce one ID, each with a key and meta of their own.
+  final files = <String, Future<String>>{}; // author/file → its fetched path
+  final failedAt = <String, DateTime>{}; // author/file → when its last fetch failed
   StreamSubscription<GroupEvent>? sub;
   bool sending = false;
   bool ending = false; // a restore's end under way
@@ -228,14 +230,15 @@ class _ChatScreenState extends State<ChatScreen> {
   /// every build, each a connection to its author, whom a member lets call
   /// three times a minute.
   Future<String> _fetch(String author, String id) {
-    final failed = failedAt[id];
+    final key = '$author/$id';
+    final failed = failedAt[key];
     if (failed != null && DateTime.now().difference(failed) >= retryAfter) {
-      files.remove(id);
-      failedAt.remove(id);
+      files.remove(key);
+      failedAt.remove(key);
     }
-    return files.putIfAbsent(id, () {
+    return files.putIfAbsent(key, () {
       return api.fetch(gid, author, id).catchError((Object e, StackTrace st) {
-        failedAt[id] = DateTime.now();
+        failedAt[key] = DateTime.now();
         return Future<String>.error(e, st);
       });
     });
