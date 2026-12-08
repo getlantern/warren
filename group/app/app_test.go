@@ -1180,12 +1180,13 @@ func TestEndRestoreAfterOwnLeave(t *testing.T) {
 	}
 }
 
-// TestDirInUse: a second App on a directory is refused, before it starts a
-// host, until the first has closed.
+// TestDirInUse: a second App on a directory is refused until the first has
+// closed.
 func TestDirInUse(t *testing.T) {
 	seed := network(t, 3)
 	dir := t.TempDir()
 	a, _ := open(t, dir, seed)
+	t.Cleanup(func() { _ = a.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if b, err := Open(ctx, Config{Dir: dir}); !errors.Is(err, ErrDirInUse) {

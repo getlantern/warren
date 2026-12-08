@@ -30,8 +30,9 @@ import (
 // Config sets up an App.
 type Config struct {
 	// Dir holds every group's state; it is created if need be. One App
-	// owns it: Open holds a lock on it until Close, and a second Open on
-	// it fails with ErrDirInUse.
+	// owns it: Open holds it until Close, and a second Open on it fails
+	// with ErrDirInUse, in this process always, from another process
+	// where Dir's filesystem takes OS file locks.
 	Dir string
 	// Endpoint configures the host's network endpoint (its DHT, its
 	// sockets).
@@ -99,7 +100,7 @@ type App struct {
 	evDone   chan struct{}
 
 	// lock is Dir's, held from Open until Close has finished.
-	lock *os.File
+	lock *dirLock
 
 	// closeDone is closed once Close has finished, closeErr its result.
 	closeDone chan struct{}
@@ -388,27 +389,6 @@ func (a *App) closeAll() error {
 	return errors.Join(errs...)
 }
 
-// lockFile is the file in Dir whose lock says an App owns it.
-const lockFile = ".lock"
-
-// lockDir takes dir for this App: two on one directory would load one
-// member identity and sign different entries at one sequence number.
-func lockDir(dir string) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("app: opening %s: %w", dir, err)
-	}
-	ok, err := tryLock(f)
-	if err == nil && !ok {
-		err = ErrDirInUse
-	}
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("app: locking %s: %w", dir, err)
-	}
-	return f, nil
-}
-
 // leaveBound is how long a group's Leave may wait at Close: a session
 // under way ends within SessionTimeout plus its admission (CallTimeout),
 // each at node's default when unset.
@@ -488,7 +468,8 @@ var ErrAlreadyMember = errors.New("app: already a member of the group")
 // ErrClosed means the App was closed.
 var ErrClosed = errors.New("app: closed")
 
-// ErrDirInUse means another App, in this process or another, has Dir open.
+// ErrDirInUse means another App has Dir open: in this process, or in
+// another where Dir's filesystem takes OS file locks.
 var ErrDirInUse = errors.New("app: another App has the directory open")
 
 // dirFor is the directory a membership's state is kept in: named by this

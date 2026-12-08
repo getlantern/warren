@@ -89,7 +89,7 @@ func main() {
 		OnEvent:  s.event,
 	})
 	if errors.Is(err, app.ErrDirInUse) {
-		log.Fatalf("groupdemo: %v: give each device its own -dir", err)
+		log.Fatalf("groupdemo: %v (give each device its own -dir)", err)
 	}
 	if err != nil {
 		log.Fatalf("groupdemo: %v", err)

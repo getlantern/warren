@@ -4,6 +4,6 @@ package app
 
 import "os"
 
-// tryLock has no lock to take here: one App per directory is left to the
-// caller.
+// tryLock has no OS lock to take here: lockDir's in-process guard is all
+// there is.
 func tryLock(*os.File) (bool, error) { return true, nil }
