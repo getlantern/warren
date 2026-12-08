@@ -536,3 +536,27 @@ func TestFetchDest(t *testing.T) {
 		t.Fatalf("fetchDir(%s) = %s, want %s (lexical)", out, dir, want)
 	}
 }
+
+// TestCreateLocked: a temporary file comes back locked (a second open
+// can't take it) and named by its path.
+func TestCreateLocked(t *testing.T) {
+	dir := t.TempDir()
+	f, err := createLocked(dir, ".f.*"+fetchSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	held, _ := f.Stat()
+	named, err := os.Stat(f.Name())
+	if err != nil || !os.SameFile(held, named) {
+		t.Fatalf("its name doesn't name it: %v", err)
+	}
+	other, err := os.OpenFile(f.Name(), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if ok, err := flock.TryLockStrict(other); ok || err != nil {
+		t.Fatalf("a second open took its lock: %v, %v", ok, err)
+	}
+}

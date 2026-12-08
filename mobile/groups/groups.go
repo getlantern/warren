@@ -487,12 +487,8 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	prefix := "." + shorten(filepath.Base(out), 100) + "." // room for the rest under NAME_MAX
 	c.fmu.Lock()
 	clearStale(dir, prefix, c.fetching)
-	tmp, err := createTemp(dir, prefix+"*"+fetchSuffix)
+	tmp, err := createLocked(dir, prefix+"*"+fetchSuffix)
 	if err == nil {
-		// Locked while it's written, so another process's cleanup (a second
-		// Client fetching into the same name) leaves it be; this one's
-		// fetches are known by name too, for where locks are per process.
-		_, _ = flock.TryLock(tmp)
 		if c.fetching == nil {
 			c.fetching = map[string]bool{}
 		}
@@ -553,6 +549,36 @@ func fetchDir(out string) string {
 	return dir
 }
 
+// createLocked makes a temporary file and locks it while it's written, so
+// another process's cleanup (a second Client fetching into the same name)
+// leaves it be; this Client's fetches are known by name too, for where
+// locks are per process. A cleanup can take the file in the moment between
+// its making and its lock (the app suspended there past freshFor), so once
+// locked it checks its name still names it, and makes another if not. A
+// lock that can't be taken now (ENOLCK) fails it, rather than fetch
+// unguarded.
+func createLocked(dir, pattern string) (*os.File, error) {
+	for range 3 {
+		f, err := createTemp(dir, pattern)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := flock.TryLock(f); err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return nil, err
+		}
+		held, herr := f.Stat()
+		named, nerr := os.Stat(f.Name())
+		if herr == nil && nerr == nil && os.SameFile(held, named) {
+			return f, nil
+		}
+		flock.Unlock(f)
+		_ = f.Close() // removed under it: another
+	}
+	return nil, errors.New("temporary files keep being removed")
+}
+
 // fetchSuffix marks Fetch's temporary files, for the next to clear.
 const fetchSuffix = ".fetching"
 
@@ -591,7 +617,7 @@ func clearStale(dir, prefix string, live map[string]bool) {
 		if err != nil {
 			continue
 		}
-		if ok, err := flock.TryLock(f); ok && err == nil {
+		if ok, err := flock.TryLockStrict(f); ok && err == nil { // a real lock: none taken (no locks here) leaves it
 			_ = os.Remove(p) // held while removed, so no fetch takes it between
 			flock.Unlock(f)
 		}
