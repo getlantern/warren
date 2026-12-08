@@ -52,29 +52,3 @@ func TestTryLock(t *testing.T) {
 		t.Fatalf("TryLock after unlock: %v, %v", ok, err)
 	}
 }
-
-// TestTryLockStrict: taken when free, not taken while another open of the
-// file holds it.
-func TestTryLockStrict(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "f")
-	first, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.Close()
-	second, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	ok, err := TryLockStrict(first)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok {
-		t.Skip("this filesystem takes no locks")
-	}
-	if ok, err := TryLockStrict(second); ok || err != nil {
-		t.Fatalf("second TryLockStrict while held: %v, %v; want false, nil (TMPDIR on NFS, whose locks are per process?)", ok, err)
-	}
-}

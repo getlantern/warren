@@ -40,7 +40,6 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/endpoint"
 	"github.com/getlantern/warren/group/app"
-	"github.com/getlantern/warren/internal/flock"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
 )
@@ -87,8 +86,7 @@ type Client struct {
 	once   sync.Once
 	err    error // Close's
 
-	fmu      sync.Mutex
-	fetching map[string]bool // Fetch's temporary files under way, kept from clearStale
+	fetchDir string // Fetch's temporary files, in Options.Dir
 }
 
 // queue hands events to the Listener from a goroutine of its own, so the
@@ -196,8 +194,15 @@ func Open(o *Options, l Listener) (*Client, error) {
 		}
 		return nil, wrap(err)
 	}
-	c := &Client{a: a, opts: *o, events: events}
+	c := &Client{a: a, opts: *o, events: events, fetchDir: filepath.Join(o.Dir, fetchingDir)}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
+	// Emptied of what killed fetches left: the App holds Dir, so no other
+	// Client is fetching into it.
+	_ = os.RemoveAll(c.fetchDir)
+	if err := os.MkdirAll(c.fetchDir, 0o700); err != nil {
+		_ = c.Close()
+		return nil, coded(CodeOther, err)
+	}
 	return c, nil
 }
 
@@ -457,15 +462,13 @@ func (c *Client) Messages(group string) (string, error) {
 }
 
 // Fetch fetches a shared file whole into out, bounded by TransferSeconds.
-// It writes a temporary file beside out, synced, and renames it into
-// place, so a fetch cut short leaves neither a partial file nor a
-// clobbered one; a new file is private to the app (0600), a replaced one
-// keeps its mode. out is read lexically (link/../x is ./x). A temporary
-// file a killed fetch left (the app killed mid-fetch, say) is removed by a
-// later fetch into out, once it's past freshFor, on a filesystem that
-// takes locks: without them a file can't be told from another process's
-// fetch under way, so it's left. An author or file ID that isn't one is code
-// invalid; a file no member announced, code not_found.
+// It writes into a temporary file in the Client's own directory, synced,
+// and renames it to out, so a fetch cut short leaves neither a partial
+// file nor a clobbered one; a new file is private to the app (0600), a
+// replaced one keeps its mode. Should out be on another filesystem, it's
+// copied beside out and renamed there instead. A killed fetch's
+// temporary file is removed at the next Open. An author or file ID that
+// isn't one is code invalid; a file no member announced, code not_found.
 func (c *Client) Fetch(group, author, fileID, out string) error {
 	g, err := c.group(group)
 	if err != nil {
@@ -481,167 +484,88 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 		return c.wrap(err)
 	}
 	defer func() { _ = r.Close() }()
-	dir := fetchDir(out)
-	// The destination beside the temporary file, so the rename stays in one
-	// directory and the sync after it covers it: out read lexically, as the
-	// App reads its paths (link/../x is ./x, not the link target's parent's x).
-	dest := filepath.Join(dir, filepath.Base(out))
-	prefix := "." + shorten(filepath.Base(out), 100) + "." // room for the rest under NAME_MAX
-	c.fmu.Lock()
-	clearStale(dir, prefix, c.fetching)
-	tmp, err := createLocked(dir, prefix+"*"+fetchSuffix)
-	if err == nil {
-		if c.fetching == nil {
-			c.fetching = map[string]bool{}
-		}
-		c.fetching[tmp.Name()] = true // dir is clean, so as clearStale joins it
+	tmp, err := os.CreateTemp(c.fetchDir, "*")
+	if err != nil {
+		return c.wrap(err) // the Client's directory, not out: not the caller's path
 	}
-	c.fmu.Unlock()
-	if errors.Is(err, errLock) {
-		return c.wrap(err) // the filesystem's trouble, not the path's
-	} else if err != nil {
-		return coded(CodeInvalid, err)
-	}
-	var once sync.Once
-	closeTmp := func() error {
-		var err error
-		once.Do(func() {
-			flock.Unlock(tmp)
-			err = tmp.Close()
-		})
-		return err
-	}
-	defer func() {
-		_ = closeTmp()
-		c.fmu.Lock()
-		delete(c.fetching, tmp.Name())
-		c.fmu.Unlock()
-	}()
+	defer func() { _ = os.Remove(tmp.Name()) }() // gone once renamed; else not left
 	_, err = io.Copy(tmp, r)
 	if err == nil {
 		err = tmp.Sync() // on disk before the rename can replace a good file
 	}
-	if fi, serr := os.Stat(dest); err == nil && serr == nil {
-		err = os.Chmod(tmp.Name(), fi.Mode().Perm())
-	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), dest) // still open and locked, until it has its name (createTemp shares deletion)
-	}
-	if cerr := closeTmp(); err == nil {
+	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		_ = os.Remove(tmp.Name())
 		return c.wrap(err)
 	}
-	syncDir(dir) // the rename durable
+	return place(tmp.Name(), out)
+}
+
+// fetchingDir holds Fetch's temporary files, in Options.Dir: the Client
+// owns it alone (app.Open locks Dir), so Open empties it of what killed
+// fetches left.
+const fetchingDir = "fetching"
+
+// rename is os.Rename; a test makes it fail as across filesystems.
+var rename = os.Rename
+
+// place moves the fetched file at tmp to out: a rename, or, should out be
+// on another filesystem (or the rename fail else how), a copy beside out
+// renamed into place. A new out is 0600, a replaced one keeps its mode.
+func place(tmp, out string) error {
+	mode := os.FileMode(0o600)
+	if fi, err := os.Stat(out); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		return coded(CodeOther, err)
+	}
+	if err := rename(tmp, out); err == nil {
+		syncDir(filepath.Dir(out))
+		return nil
+	} else if err := copyBeside(tmp, out, mode); err != nil {
+		return coded(CodeInvalid, err) // out's directory: the caller's path
+	}
 	return nil
 }
 
-// fetchDir is out's directory in one spelling, for the temporary file and
-// the cleanup alike (CreateTemp doesn't clean "./", and a relative path or
-// a symlink is another), so a fetch's live file is known under any name
-// for out.
-func fetchDir(out string) string {
-	dir := filepath.Dir(out)
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-		if real, err := filepath.EvalSymlinks(abs); err == nil {
-			dir = real
-		}
-	}
-	return dir
-}
-
-// createLocked makes a temporary file and locks it while it's written, so
-// another process's cleanup (a second Client fetching into the same name)
-// leaves it be; this Client's fetches are known by name too, for where
-// locks are per process. A cleanup can take the file in the moment between
-// its making and its lock (the app suspended there past freshFor), so once
-// locked it checks its name still names it, and makes another if not. A
-// lock that can't be taken now (ENOLCK) fails it, rather than fetch
-// unguarded.
-func createLocked(dir, pattern string) (*os.File, error) {
-	for range 3 {
-		f, err := createTemp(dir, pattern)
-		if err != nil {
-			return nil, err
-		}
-		ok, err := flock.TryLock(f)
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-			return nil, fmt.Errorf("%w: %w", errLock, err)
-		}
-		if !ok {
-			_ = f.Close() // a cleanup holds it, to remove it: another
-			continue
-		}
-		held, herr := f.Stat()
-		named, nerr := os.Stat(f.Name())
-		if herr == nil && nerr == nil && os.SameFile(held, named) {
-			return f, nil
-		}
-		flock.Unlock(f)
-		_ = f.Close()
-		if herr != nil || (nerr != nil && !errors.Is(nerr, os.ErrNotExist)) {
-			_ = os.Remove(f.Name()) // couldn't tell, so not left behind
-		} // else removed under it, or its name now another's: left be
-	}
-	return nil, fmt.Errorf("%w: temporary files keep being taken", errLock)
-}
-
-// errLock marks createLocked's failures that aren't the path's: the lock,
-// or a cleanup winning every try.
-var errLock = errors.New("locking a temporary file")
-
-// fetchSuffix marks Fetch's temporary files, for the next to clear.
-const fetchSuffix = ".fetching"
-
-// freshFor is how long clearStale leaves a temporary file just written,
-// whatever its lock: another process's fetch makes its file a moment
-// before it locks it.
-const freshFor = 30 * time.Second
-
-// clearStale removes the temporary files killed fetches into the same
-// name left in dir: exactly prefix, CreateTemp's digits and fetchSuffix,
-// not one of this Client's fetches under way (live), not locked by a
-// fetch under way in another process, and not written in the last
-// freshFor (another process's, made but not yet locked).
-func clearStale(dir, prefix string, live map[string]bool) {
-	entries, err := os.ReadDir(dir)
+// copyBeside copies tmp into a temporary file beside out, synced, and
+// renames it into place.
+func copyBeside(tmp, out string, mode os.FileMode) error {
+	src, err := os.Open(tmp)
 	if err != nil {
-		return
+		return err
 	}
-	for _, e := range entries {
-		name := e.Name()
-		mid, ok := strings.CutPrefix(name, prefix)
-		if !ok {
-			continue
-		}
-		if mid, ok = strings.CutSuffix(mid, fetchSuffix); !ok || mid == "" || strings.Trim(mid, "0123456789") != "" {
-			continue
-		}
-		p := filepath.Join(dir, name)
-		if live[p] || !e.Type().IsRegular() {
-			continue
-		}
-		if fi, err := e.Info(); err != nil || time.Since(fi.ModTime()) < freshFor {
-			continue
-		}
-		f, err := openShared(p) // removable while held, on Windows too
-		if err != nil {
-			continue
-		}
-		if ok, err := flock.TryLockStrict(f); ok && err == nil { // a real lock: none taken (no locks here) leaves it
-			_ = os.Remove(p) // held while removed, so no fetch takes it between
-			flock.Unlock(f)
-		}
-		_ = f.Close()
+	defer src.Close()
+	dir := filepath.Dir(out)
+	dst, err := os.CreateTemp(dir, "."+shorten(filepath.Base(out), 100)+".*.fetching")
+	if err != nil {
+		return err
 	}
+	_, err = io.Copy(dst, src)
+	if err == nil {
+		err = dst.Sync()
+	}
+	if cerr := dst.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(dst.Name(), mode)
+	}
+	if err == nil {
+		err = os.Rename(dst.Name(), out)
+	}
+	if err != nil {
+		_ = os.Remove(dst.Name())
+		return err
+	}
+	syncDir(dir)
+	return nil
 }
 
-// shorten cuts s to at most n bytes, on a rune boundary.
+// shorten cuts s to at most n bytes, on a rune boundary, leaving room under
+// NAME_MAX for what's put around it.
 func shorten(s string, n int) string {
 	if len(s) <= n {
 		return s

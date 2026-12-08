@@ -20,7 +20,6 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/driver"
 	"github.com/getlantern/warren/group/app"
-	"github.com/getlantern/warren/internal/flock"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
 )
@@ -209,18 +208,6 @@ func TestTwoPhones(t *testing.T) {
 		}
 	}
 	out := filepath.Join(t.TempDir(), "got.jpg")
-	// A killed fetch's temporary file, and another name's.
-	stale := filepath.Join(filepath.Dir(out), ".got.jpg.123"+fetchSuffix)
-	other := filepath.Join(filepath.Dir(out), ".got.jpg.x7"+fetchSuffix)
-	old := time.Now().Add(-2 * freshFor)
-	for _, p := range []string{stale, other} {
-		if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(p, old, old); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if err := a.Fetch(gid, author, shared.ID, out); err != nil {
 		t.Fatal(err)
 	}
@@ -232,11 +219,8 @@ func TestTwoPhones(t *testing.T) {
 	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 { // Windows has no such modes
 		t.Fatalf("fetched file mode %v, want 0600", fi.Mode().Perm())
 	}
-	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("a killed fetch's temporary file is still there: %v", err)
-	}
-	if _, err := os.Stat(other); err != nil {
-		t.Errorf("%s, not a killed fetch's, was removed: %v", filepath.Base(other), err)
+	if left, _ := os.ReadDir(a.fetchDir); len(left) > 0 {
+		t.Errorf("Fetch left %d temporary files", len(left))
 	}
 
 	var members []member
@@ -418,81 +402,6 @@ func TestCloseDropsQueued(t *testing.T) {
 	}
 }
 
-// TestClearStaleKeepsLive: a fetch under way keeps its temporary file,
-// however long it has gone unwritten, whether it's this Client's (by name)
-// or another process's (by its lock); a killed one's goes.
-func TestClearStaleKeepsLive(t *testing.T) {
-	dir := t.TempDir()
-	live := filepath.Join(dir, ".f.1"+fetchSuffix)
-	locked := filepath.Join(dir, ".f.3"+fetchSuffix)
-	dead := filepath.Join(dir, ".f.2"+fetchSuffix)
-	fresh := filepath.Join(dir, ".f.4"+fetchSuffix) // made, not yet locked
-	old := time.Now().Add(-2 * freshFor)
-	for _, p := range []string{live, dead, locked, fresh} {
-		if err := os.WriteFile(p, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if p != fresh {
-			if err := os.Chtimes(p, old, old); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	// Another process's fetch, standing in: locks are per open file.
-	f, err := os.OpenFile(locked, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if ok, err := flock.TryLock(f); !ok || err != nil {
-		t.Fatalf("locking: %v, %v", ok, err)
-	}
-	clearStale(dir, ".f.", map[string]bool{live: true})
-	if _, err := os.Stat(live); err != nil {
-		t.Errorf("this Client's live fetch's file was removed: %v", err)
-	}
-	if _, err := os.Stat(locked); err != nil {
-		t.Errorf("another process's live fetch's file was removed: %v", err)
-	}
-	if _, err := os.Stat(fresh); err != nil {
-		t.Errorf("a file just made (not yet locked) was removed: %v", err)
-	}
-	if _, err := os.Stat(dead); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("a killed fetch's file is still there: %v", err)
-	}
-}
-
-// TestFetchDir: every spelling of out's directory (bare name, absolute,
-// through a symlink) is one, and CreateTemp's name in it is the one
-// clearStale joins, so a live fetch's file is kept from another's cleanup.
-func TestFetchDir(t *testing.T) {
-	dir := t.TempDir()
-	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(dir, link); err != nil {
-		t.Skip("no symlinks here:", err)
-	}
-	t.Chdir(dir)
-	want := fetchDir(filepath.Join(dir, "f"))
-	for _, out := range []string{"f", "./f", filepath.Join(link, "f")} {
-		if got := fetchDir(out); got != want {
-			t.Errorf("fetchDir(%q) = %s, want %s", out, got, want)
-		}
-	}
-	tmp, err := os.CreateTemp(fetchDir("f"), ".f.*"+fetchSuffix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = tmp.Close()
-	old := time.Now().Add(-2 * freshFor) // past the grace, so only the live set keeps it
-	if err := os.Chtimes(tmp.Name(), old, old); err != nil {
-		t.Fatal(err)
-	}
-	clearStale(fetchDir("./f"), ".f.", map[string]bool{tmp.Name(): true})
-	if _, err := os.Stat(tmp.Name()); err != nil {
-		t.Fatalf("a live fetch's file was removed through another spelling of its directory: %v", err)
-	}
-}
-
 // TestEmptyPost: an empty post still says it's a post, with its (empty)
 // text, so an app can tell it from a file.
 func TestEmptyPost(t *testing.T) {
@@ -519,44 +428,44 @@ func TestEmptyPost(t *testing.T) {
 	}
 }
 
-// TestFetchDest: out with a symlink and .. lands where it reads
-// lexically, beside its temporary file, not in the link target's parent.
-func TestFetchDest(t *testing.T) {
-	base, other := t.TempDir(), t.TempDir()
-	child := filepath.Join(other, "child")
-	if err := os.Mkdir(child, 0o700); err != nil {
+// TestOpenClearsFetching: what a killed fetch left in the Client's own
+// directory is gone at the next Open.
+func TestOpenClearsFetching(t *testing.T) {
+	loopback(t)
+	seed := network(t, 3)
+	dir := t.TempDir()
+	left := filepath.Join(dir, fetchingDir, "123")
+	if err := os.MkdirAll(filepath.Dir(left), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(child, filepath.Join(base, "link")); err != nil {
-		t.Skip("no symlinks here:", err)
+	if err := os.WriteFile(left, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	out := filepath.Join(base, "link") + string(filepath.Separator) + ".." + string(filepath.Separator) + "x"
-	dir := fetchDir(out)
-	if want := fetchDir(filepath.Join(base, "x")); dir != want {
-		t.Fatalf("fetchDir(%s) = %s, want %s (lexical)", out, dir, want)
+	open(t, dir, seed)
+	if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a killed fetch's file is still there: %v", err)
 	}
 }
 
-// TestCreateLocked: a temporary file comes back locked (a second open
-// can't take it) and named by its path.
-func TestCreateLocked(t *testing.T) {
-	dir := t.TempDir()
-	f, err := createLocked(dir, ".f.*"+fetchSuffix)
-	if err != nil {
+// TestPlaceAcrossFilesystems: when out can't be renamed into (another
+// filesystem), the file is copied beside it and renamed there, leaving
+// nothing else beside it.
+func TestPlaceAcrossFilesystems(t *testing.T) {
+	rename = func(string, string) error { return &os.LinkError{Op: "rename", Err: errors.New("cross-device link")} }
+	t.Cleanup(func() { rename = os.Rename })
+	tmp := filepath.Join(t.TempDir(), "tmp")
+	if err := os.WriteFile(tmp, []byte("photo"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-	held, _ := f.Stat()
-	named, err := os.Stat(f.Name())
-	if err != nil || !os.SameFile(held, named) {
-		t.Fatalf("its name doesn't name it: %v", err)
-	}
-	other, err := os.OpenFile(f.Name(), os.O_RDWR, 0)
-	if err != nil {
+	outDir := t.TempDir()
+	out := filepath.Join(outDir, "got.jpg")
+	if err := place(tmp, out); err != nil {
 		t.Fatal(err)
 	}
-	defer other.Close()
-	if ok, err := flock.TryLockStrict(other); ok || err != nil {
-		t.Fatalf("a second open took its lock: %v, %v (TMPDIR on NFS, whose locks are per process?)", ok, err)
+	if got, err := os.ReadFile(out); err != nil || string(got) != "photo" {
+		t.Fatalf("out reads %q (%v)", got, err)
+	}
+	if entries, _ := os.ReadDir(outDir); len(entries) != 1 {
+		t.Fatalf("beside out: %d files, want just out", len(entries))
 	}
 }
