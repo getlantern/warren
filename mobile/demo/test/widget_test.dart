@@ -44,10 +44,11 @@ void main() {
     );
   });
 
-  test('share sends the name and type as meta, and returns the ID', () async {
+  test('share sends the name and type as meta, and returns the ID and held flag', () async {
     answer((_) => {'id': 'ff', 'queued': false});
-    final id = await Groups().share('g', '/tmp/a.png', name: 'a.png', type: 'image/png');
-    expect(id, 'ff');
+    final shared = await Groups().share('g', '/tmp/a.png', name: 'a.png', type: 'image/png');
+    expect(shared.id, 'ff');
+    expect(shared.queued, isFalse);
     expect((calls.single.arguments as Map)['meta'], '{"name":"a.png","type":"image/png"}');
   });
 

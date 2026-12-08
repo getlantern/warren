@@ -12,9 +12,10 @@ import 'theme.dart';
 
 /// One group's posts and photos, and a composer.
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({super.key, required this.api, required this.group});
+  const ChatScreen({super.key, required this.api, required this.group, this.historyPending = false});
   final Groups api;
   final GroupInfo group;
+  final bool historyPending; // joined, but no member answered the first sync yet
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -31,6 +32,8 @@ class _ChatScreenState extends State<ChatScreen> {
   bool sending = false;
   bool ending = false; // a restore's end under way
   late bool restoring = widget.group.restoring;
+  late bool historyPending = widget.historyPending;
+  bool get blocked => restoring || historyPending; // nothing posted yet
 
   Groups get api => widget.api;
   String get gid => widget.group.id;
@@ -162,7 +165,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> send() async {
     final t = text.text.trim();
-    if (t.isEmpty || sending || restoring) return; // Enter while one's under way: not twice
+    if (t.isEmpty || sending || blocked) return; // Enter while one's under way: not twice
     setState(() => sending = true);
     String? claim;
     try {
@@ -182,7 +185,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> sharePhoto() async {
-    if (sending || restoring) return;
+    if (sending || blocked) return;
     setState(() => sending = true);
     String? claim;
     try {
@@ -194,8 +197,9 @@ class _ChatScreenState extends State<ChatScreen> {
       await prefs.remove(pickingKey);
       if (picked == null || !mounted) return;
       claim = await _claimNext();
-      await api.share(gid, picked.path, name: picked.name, type: mimeOf(picked.name));
+      final shared = await api.share(gid, picked.path, name: picked.name, type: mimeOf(picked.name));
       claim = null;
+      if (shared.queued) _note('Held: it goes out once the group may post again.');
       await refresh();
     } catch (e) {
       _note(e is GroupsError ? e.message : 'Couldn\'t share it: $e'); // denied photo access, say
@@ -263,6 +267,7 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> syncNow() async {
     try {
       await api.sync(gid);
+      if (mounted) setState(() => historyPending = false); // a member answered: the history's in
       await refresh();
     } on GroupsError catch (e) {
       _note(e.message);
@@ -288,6 +293,12 @@ class _ChatScreenState extends State<ChatScreen> {
         glow: const Alignment(0.9, -1),
         child: Column(children: [
           if (restoring) _RestoringBanner(onCaughtUp: ending ? null : endRestore),
+          if (!restoring && historyPending)
+            _Banner(
+              text: 'Waiting for the group\'s history before you post here.',
+              action: 'Try again',
+              onAction: syncNow,
+            ),
           Expanded(
             child: messages.isEmpty
                 ? Center(
@@ -315,7 +326,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     },
                   ),
           ),
-          _Composer(controller: text, busy: sending || restoring, onSend: send, onPhoto: sharePhoto),
+          _Composer(controller: text, busy: sending || blocked, onSend: send, onPhoto: sharePhoto),
         ]),
       ),
     );
@@ -419,6 +430,20 @@ class _RestoringBanner extends StatelessWidget {
   final VoidCallback? onCaughtUp; // null while one is under way
 
   @override
+  Widget build(BuildContext context) => _Banner(
+        text: 'Restoring: catching up before you can post here.',
+        action: 'I\'m caught up',
+        onAction: onCaughtUp,
+      );
+}
+
+/// A note above the chat, with one action.
+class _Banner extends StatelessWidget {
+  const _Banner({required this.text, required this.action, required this.onAction});
+  final String text, action;
+  final VoidCallback? onAction;
+
+  @override
   Widget build(BuildContext context) {
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -429,10 +454,8 @@ class _RestoringBanner extends StatelessWidget {
         border: Border.all(color: Burrow.ember.withValues(alpha: 0.6)),
       ),
       child: Row(children: [
-        Expanded(
-          child: Text('Restoring: catching up before you can post here.', style: Burrow.body(14, color: Burrow.dust)),
-        ),
-        TextButton(onPressed: onCaughtUp, child: Text('I\'m caught up', style: Burrow.body(14, color: Burrow.lantern))),
+        Expanded(child: Text(text, style: Burrow.body(14, color: Burrow.dust))),
+        TextButton(onPressed: onAction, child: Text(action, style: Burrow.body(14, color: Burrow.lantern))),
       ]),
     );
   }

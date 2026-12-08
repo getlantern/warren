@@ -267,17 +267,22 @@ class _HomeScreenState extends State<HomeScreen> {
     await _guard(context, () async {
       final id = await api.join(link, widget.state.name);
       // The group's history first, so what's said here comes after it (a
-      // chat orders entries as they arrive: they carry no time).
+      // chat orders entries as they arrive: they carry no time). If no
+      // member answers yet, the chat waits for it before taking posts.
+      var caughtUp = true;
       try {
         await api.sync(id);
-      } on GroupsError catch (_) {}
+      } on GroupsError catch (_) {
+        caughtUp = false;
+      }
       await refresh();
-      if (mounted) _openChat(groups.firstWhere((g) => g.id == id));
+      if (mounted) _openChat(groups.firstWhere((g) => g.id == id), historyPending: !caughtUp);
     }, busy: 'Finding the burrow…');
   }
 
-  Future<void> _openChat(GroupInfo g) async {
-    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => ChatScreen(api: api, group: g)));
+  Future<void> _openChat(GroupInfo g, {bool historyPending = false}) async {
+    await Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => ChatScreen(api: api, group: g, historyPending: historyPending)));
     await refresh(); // a restore ended there, say
   }
 

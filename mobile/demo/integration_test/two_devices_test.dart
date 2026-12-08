@@ -36,7 +36,7 @@ void main() {
     print('E2E joined $gid');
     await api.post(gid, 'hello from the phone');
     final file = File('${dir.path}/beach.png')..writeAsBytesSync(photo);
-    final id = await api.share(gid, file.path, name: 'beach.png', type: 'image/png');
+    final id = (await api.share(gid, file.path, name: 'beach.png', type: 'image/png')).id;
     // ignore: avoid_print
     print('E2E shared $id');
 

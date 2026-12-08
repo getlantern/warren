@@ -35,13 +35,16 @@ xcrun simctl boot "$sim" 2>/dev/null
 (cd "$demo" && flutter test integration_test/screens_test.dart -d "$sim" \
 	--dart-define=SEEDS="$seeds" --dart-define=LINK="$link" >"$work/app.out" 2>&1; echo "APP EXIT $?" >>"$work/app.out") &
 pids+=($!)
-shots=0
+taken=" " # this run's shots: an older run's files in OUTDIR are overwritten
 for _ in $(seq 600); do
 	sleep 1
 	for name in $(grep -o 'SHOT [a-z-]*' "$work/app.out" | awk '{print $2}'); do
-		[ -f "$out/$name.png" ] && continue
-		xcrun simctl io "$sim" screenshot "$out/$name.png" >/dev/null 2>&1 && echo "shot $name"
-		shots=$((shots + 1))
+		case "$taken" in *" $name "*) continue ;; esac
+		if ! xcrun simctl io "$sim" screenshot "$out/$name.png" >"$work/shot.log" 2>&1; then
+			echo "screenshot $name failed:"; cat "$work/shot.log"; exit 1
+		fi
+		taken="$taken$name "
+		echo "shot $name"
 	done
 	if grep -q JOINED "$work/app.out" && ! grep -q "lantern.png" "$work/cli.out"; then
 		sleep 3
@@ -52,3 +55,6 @@ for _ in $(seq 600); do
 	grep -q "APP EXIT" "$work/app.out" && break
 done
 grep "APP EXIT" "$work/app.out"
+if ! grep -q "APP EXIT 0" "$work/app.out"; then
+	echo "the app test failed:"; tail -40 "$work/app.out"; exit 1
+fi

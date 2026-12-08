@@ -99,10 +99,12 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       lifecycle.lock()
       defer { lifecycle.unlock() }
       guard current() === c else { return nil } // closed already
+      defer { // even if close reports a failed save: the client is closed either way
+        lock.lock()
+        client = nil
+        lock.unlock()
+      }
       try c.close() // Dir let go before another open may run
-      lock.lock()
-      client = nil
-      lock.unlock()
       return nil
     case "groups": return c.groups()
     case "loadErrors": return c.loadErrors()

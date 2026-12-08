@@ -159,14 +159,16 @@ class Groups {
   Future<bool> post(String group, String text) async =>
       (await _call<bool>('post', {'group': group, 'text': text})) ?? false;
 
-  /// Shares the file at path, returning its ID.
-  Future<String> share(String group, String path, {required String name, required String type}) async {
+  /// Shares the file at path, returning its ID and whether its
+  /// announcement is held (publishing paused) rather than sent yet.
+  Future<({String id, bool queued})> share(String group, String path,
+      {required String name, required String type}) async {
     final r = await _call<Map>('share', {
       'group': group,
       'path': path,
       'meta': jsonEncode({'name': name, 'type': type}),
     });
-    return r!['id'] as String;
+    return (id: r!['id'] as String, queued: r['queued'] == true);
   }
 
   Future<List<Member>> members(String group) async =>
