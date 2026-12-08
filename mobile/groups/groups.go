@@ -29,7 +29,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -467,7 +466,7 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	prefix := "." + shorten(filepath.Base(out), 100) + "." // room for the rest under NAME_MAX
 	c.fmu.Lock()
 	clearStale(dir, prefix, c.fetching)
-	tmp, err := os.CreateTemp(dir, prefix+"*"+fetchSuffix)
+	tmp, err := createTemp(dir, prefix+"*"+fetchSuffix)
 	if err == nil {
 		// Locked while it's written, so another process's cleanup (a second
 		// Client fetching into the same name) leaves it be; this one's
@@ -501,16 +500,11 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	if err == nil {
 		err = tmp.Sync() // on disk before the rename can replace a good file
 	}
-	if runtime.GOOS == "windows" { // which won't rename an open file
-		if cerr := closeTmp(); err == nil {
-			err = cerr
-		}
-	}
 	if fi, serr := os.Stat(out); err == nil && serr == nil {
 		err = os.Chmod(tmp.Name(), fi.Mode().Perm())
 	}
 	if err == nil {
-		err = os.Rename(tmp.Name(), out) // still locked, until it has its name
+		err = os.Rename(tmp.Name(), out) // still open and locked, until it has its name (createTemp shares deletion)
 	}
 	if cerr := closeTmp(); err == nil {
 		err = cerr
@@ -563,7 +557,7 @@ func clearStale(dir, prefix string, live map[string]bool) {
 		if live[p] || !e.Type().IsRegular() {
 			continue
 		}
-		f, err := os.OpenFile(p, os.O_RDWR, 0)
+		f, err := openShared(p) // removable while held, on Windows too
 		if err != nil {
 			continue
 		}
