@@ -269,12 +269,10 @@ class _HomeScreenState extends State<HomeScreen> {
       // The group's history first, so what's said here comes after it (a
       // chat orders entries as they arrive: they carry no time). If no
       // member answers yet, the chat waits for it before taking posts.
-      var caughtUp = true;
       try {
         await api.sync(id);
-      } on GroupsError catch (_) {
-        caughtUp = false;
-      }
+      } on GroupsError catch (_) {} // one unreachable member fails it: the members tell
+      final caughtUp = await historyIn(api, id);
       await refresh();
       if (mounted) _openChat(groups.firstWhere((g) => g.id == id), historyPending: !caughtUp);
     }, busy: 'Finding the burrow…');

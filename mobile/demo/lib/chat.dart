@@ -41,6 +41,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    _loadHistoryGate();
     refresh();
     sub = api.events.where((e) => e.group == gid).listen((e) {
       if (e.kind == 'save-failed') {
@@ -267,11 +268,26 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> syncNow() async {
     try {
       await api.sync(gid);
-      if (mounted) setState(() => historyPending = false); // a member answered: the history's in
-      await refresh();
     } on GroupsError catch (e) {
-      _note(e.message);
+      _note(e.message); // one member unreachable fails it, though another may have answered
     }
+    if (historyPending && await historyIn(api, gid)) await _setHistoryPending(false);
+    await refresh();
+  }
+
+  /// The history gate is kept per group, so leaving the chat or
+  /// restarting the app doesn't lift it before a member has answered.
+  Future<void> _loadHistoryGate() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (widget.historyPending) await prefs.setBool(historyKey(gid), true);
+    final pending = prefs.getBool(historyKey(gid)) ?? false;
+    if (mounted && pending != historyPending) setState(() => historyPending = pending);
+  }
+
+  Future<void> _setHistoryPending(bool pending) async {
+    final prefs = await SharedPreferences.getInstance();
+    pending ? await prefs.setBool(historyKey(gid), true) : await prefs.remove(historyKey(gid));
+    if (mounted) setState(() => historyPending = pending);
   }
 
   @override
@@ -422,6 +438,22 @@ class _Bubble extends StatelessWidget {
 
 /// The group a photo is being picked for, kept while the gallery is open.
 const pickingKey = 'picking';
+
+/// Where a group's history gate is kept: set when a join's first sync
+/// reached no member, cleared once one has answered.
+String historyKey(String gid) => 'history-pending:$gid';
+
+/// Whether a member has answered this device in group gid: one it has
+/// been seen by (a session completed), whose logs came across then. A
+/// sync of every member fails if any is unreachable, so this, not its
+/// error, tells whether the history is in.
+Future<bool> historyIn(Groups api, String gid) async {
+  try {
+    return (await api.members(gid)).any((m) => !m.me && m.lastSeen != null);
+  } on GroupsError catch (_) {
+    return false;
+  }
+}
 
 /// Shown while the group restores: this device signs nothing until it's
 /// caught up with what it signed before (its saved state may be older).
