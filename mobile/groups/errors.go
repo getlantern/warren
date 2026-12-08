@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/getlantern/warren/group/app"
+	"github.com/getlantern/warren/group/node"
 )
 
 // Error codes: every error a Client returns starts with one and ": ", so a
@@ -27,7 +28,7 @@ const (
 	CodeUnsaved = "unsaved"
 	// CodeUnfinished: a group's create or join stopped before it was saved.
 	CodeUnfinished = "unfinished"
-	// CodeNotFound: no group with that ID.
+	// CodeNotFound: no group with that ID, or no shared file.
 	CodeNotFound = "not_found"
 	// CodeInvalid: a bad argument (Options, a path).
 	CodeInvalid = "invalid"
@@ -66,6 +67,8 @@ func wrap(err error) error {
 		return coded(CodeUnsaved, err)
 	case errors.Is(err, app.ErrUnfinished):
 		return coded(CodeUnfinished, err)
+	case errors.Is(err, node.ErrNoAnnouncement):
+		return coded(CodeNotFound, err)
 	}
 	return coded(CodeOther, err)
 }

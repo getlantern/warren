@@ -188,6 +188,10 @@ func TestTwoPhones(t *testing.T) {
 	// tick.
 	eventually(t, "a told of b's file", func() bool { return recA.has("message", author) })
 	out := filepath.Join(t.TempDir(), "got.jpg")
+	stale := filepath.Join(filepath.Dir(out), ".got.jpg.123"+fetchSuffix) // a killed fetch's
+	if err := os.WriteFile(stale, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.Fetch(gid, author, shared.ID, out); err != nil {
 		t.Fatal(err)
 	}
@@ -196,6 +200,9 @@ func TestTwoPhones(t *testing.T) {
 	}
 	if fi, err := os.Stat(out); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("fetched file mode %v (%v), want 0600", fi.Mode().Perm(), err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a killed fetch's temporary file is still there: %v", err)
 	}
 
 	var members []member
@@ -240,6 +247,25 @@ func TestErrorCodes(t *testing.T) {
 	}
 	_, err = c.Share(gid, t.TempDir(), "")
 	check("Share of a directory", err, CodeInvalid)
+	_, err = c.Invite(gid, 1<<32, 60)
+	check("Invite of 2^32 uses", err, CodeInvalid)
+	_, err = c.Invite(gid, 1, 1<<62)
+	check("Invite with a ttl past a Duration", err, CodeInvalid)
+	err = c.Fetch(gid, "zz", strings.Repeat("ab", 32), filepath.Join(t.TempDir(), "x"))
+	check("Fetch with a bad author", err, CodeInvalid)
+	me := ""
+	var gs []groupInfo
+	if json.Unmarshal([]byte(c.Groups()), &gs) == nil && len(gs) == 1 {
+		me = gs[0].Me
+	}
+	err = c.Fetch(gid, me, strings.Repeat("ab", 32), filepath.Join(t.TempDir(), "x"))
+	check("Fetch of a file nobody shared", err, CodeNotFound)
+	if _, err := c.Create("a group"); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(c.Groups()), &gs); err != nil || len(gs) != 2 || gs[0].Name != "a group" || gs[1].Name != "g" {
+		t.Errorf("Groups not by name: %s", c.Groups())
+	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -253,3 +279,42 @@ func TestErrorCodes(t *testing.T) {
 		t.Error("wrap(ErrUnsaved) lost its cause or its code")
 	}
 }
+
+// TestCloseFromListener: a Listener may call Close (on a failed save,
+// say) without waiting on itself.
+func TestCloseFromListener(t *testing.T) {
+	loopback(t)
+	seed := network(t, 3)
+	closed := make(chan error, 1)
+	var c *Client
+	var once sync.Once
+	ready := make(chan struct{})
+	l := listenerFunc(func(kind, group, author string, seq int64) {
+		<-ready
+		once.Do(func() { closed <- c.Close() })
+	})
+	c, err := Open(&Options{Dir: t.TempDir(), Seeds: seed}, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(ready)
+	gid, err := c.Create("g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Post(gid, "hi"); err != nil && ErrCode(err.Error()) != CodeClosed {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close from the listener: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close from the listener never returned")
+	}
+}
+
+type listenerFunc func(kind, group, author string, seq int64)
+
+func (f listenerFunc) OnEvent(kind, group, author string, seq int64) { f(kind, group, author, seq) }

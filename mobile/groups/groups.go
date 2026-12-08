@@ -16,16 +16,20 @@
 package groups
 
 import (
+	"cmp"
 	"context"
 	crand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,16 +53,18 @@ type Options struct {
 	// TickMillis, SyncMillis: how often groups tick and sync (group/app's
 	// Tick and Sync).
 	TickMillis, SyncMillis int64
-	// CallSeconds bounds each call but Fetch and Open (2 minutes if zero);
-	// FetchSeconds bounds Fetch (10 minutes if zero).
-	CallSeconds, FetchSeconds int64
+	// CallSeconds bounds each call but Open, Share and Fetch (2 minutes if
+	// zero); TransferSeconds bounds Share and Fetch, which take as long as
+	// a file does (10 minutes if zero).
+	CallSeconds, TransferSeconds int64
 }
 
 // NewOptions returns Options with Dir set, the rest zero.
 func NewOptions(dir string) *Options { return &Options{Dir: dir} }
 
 // Listener is told what changes, one event at a time and in order, from
-// a goroutine of the Client's own: hand it to the UI thread. kind is one
+// a goroutine of the Client's own: hand it to the UI thread. It may call
+// the Client, Close included. kind is one
 // of "message", "members", "withdrawn", "save-failed" (group/app's Event
 // kinds); author and seq are set for "message" and "withdrawn".
 type Listener interface {
@@ -71,7 +77,59 @@ type Client struct {
 	opts   Options
 	ctx    context.Context // ended by Close, cancelling every call under way
 	cancel context.CancelFunc
+	events *queue
 	once   sync.Once
+	err    error // Close's
+}
+
+// queue hands events to the Listener from a goroutine of its own, so the
+// App's dispatcher never waits on it: app.Close waits for that dispatcher,
+// and a Listener calling Close would otherwise wait on itself.
+type queue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	q      []app.Event
+	closed bool
+}
+
+func newQueue(l Listener) *queue {
+	q := &queue{}
+	q.cond = sync.NewCond(&q.mu)
+	go func() {
+		for {
+			q.mu.Lock()
+			for len(q.q) == 0 && !q.closed {
+				q.cond.Wait()
+			}
+			if len(q.q) == 0 {
+				q.mu.Unlock()
+				return // closed, and all delivered
+			}
+			e := q.q[0]
+			q.q = q.q[1:]
+			q.mu.Unlock()
+			l.OnEvent(e.Kind, e.Group, e.Author, int64(e.Seq))
+		}
+	}()
+	return q
+}
+
+func (q *queue) add(e app.Event) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.closed {
+		q.q = append(q.q, e)
+		q.cond.Signal()
+	}
+}
+
+// close ends the queue once what it holds is delivered, without waiting:
+// Close may be running on the delivering goroutine.
+func (q *queue) close() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	q.cond.Signal()
 }
 
 // testHook adjusts the app.Config, for tests on loopback.
@@ -104,8 +162,10 @@ func Open(o *Options, l Listener) (*Client, error) {
 		Tick:     time.Duration(o.TickMillis) * time.Millisecond,
 		Sync:     time.Duration(o.SyncMillis) * time.Millisecond,
 	}
+	var events *queue
 	if l != nil {
-		cfg.OnEvent = func(e app.Event) { l.OnEvent(e.Kind, e.Group, e.Author, int64(e.Seq)) }
+		events = newQueue(l)
+		cfg.OnEvent = events.add
 	}
 	if testHook != nil {
 		testHook(&cfg)
@@ -114,22 +174,39 @@ func Open(o *Options, l Listener) (*Client, error) {
 	defer cancel()
 	a, err := app.Open(ctx, cfg)
 	if err != nil {
+		if events != nil {
+			events.close()
+		}
 		return nil, wrap(err)
 	}
-	c := &Client{a: a, opts: *o}
+	c := &Client{a: a, opts: *o, events: events}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	return c, nil
 }
 
 // Close stops every group, saving its state, and the network. Calls under
-// way end with code closed. A second Close returns the first's result.
+// way end with code closed. A second Close returns the first's result. An
+// error here is a failure to shut down cleanly (a group not saved, say),
+// never code closed.
 func (c *Client) Close() error {
-	c.once.Do(c.cancel)
-	return wrap(c.a.Close())
+	c.once.Do(func() {
+		c.cancel()
+		if err := c.a.Close(); err != nil {
+			c.err = coded(CodeOther, err)
+		}
+		if c.events != nil {
+			c.events.close()
+		}
+	})
+	return c.err
 }
 
 func (c *Client) call() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(c.ctx, seconds(c.opts.CallSeconds, 2*time.Minute))
+}
+
+func (c *Client) transfer() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(c.ctx, seconds(c.opts.TransferSeconds, 10*time.Minute))
 }
 
 func (c *Client) group(id string) (*app.Group, error) {
@@ -148,12 +225,16 @@ type groupInfo struct {
 	Restoring bool   `json:"restoring"`
 }
 
-// Groups lists the groups, as a JSON array of {id, name, me, restoring}.
+// Groups lists the groups, as a JSON array of {id, name, me, restoring},
+// by name.
 func (c *Client) Groups() string {
 	var out []groupInfo
 	for _, g := range c.a.Groups() {
 		out = append(out, groupInfo{ID: g.ID(), Name: g.Name(), Me: g.Me(), Restoring: g.Restoring()})
 	}
+	slices.SortFunc(out, func(x, y groupInfo) int { // a stable order for a list on screen
+		return cmp.Or(strings.Compare(x.Name, y.Name), strings.Compare(x.ID, y.ID))
+	})
 	return marshal(out)
 }
 
@@ -199,6 +280,13 @@ func (c *Client) Invite(group string, uses int64, ttlSeconds int64) (string, err
 	if err != nil {
 		return "", err
 	}
+	// Checked as int64: int is 32 bits on armv7, and the duration overflows.
+	if uses < 1 || uses > math.MaxUint32 {
+		return "", coded(CodeInvalid, fmt.Errorf("uses %d out of range", uses))
+	}
+	if ttlSeconds < 1 || ttlSeconds > math.MaxInt64/int64(time.Second) {
+		return "", coded(CodeInvalid, fmt.Errorf("ttlSeconds %d out of range", ttlSeconds))
+	}
 	ctx, cancel := c.call()
 	defer cancel()
 	link, err := g.Invite(ctx, int(uses), time.Duration(ttlSeconds)*time.Second)
@@ -226,24 +314,19 @@ type Shared struct {
 }
 
 // Share shares the file at path with the group, with meta (a name and a
-// type, say: members see it). Only a regular file: opening a FIFO would
-// block past the call's timeout.
+// type, say: members see it), bounded by TransferSeconds: sealing a large
+// video takes a while. Only a regular file.
 func (c *Client) Share(group, path, meta string) (*Shared, error) {
 	g, err := c.group(group)
 	if err != nil {
 		return nil, err
 	}
-	if fi, err := os.Stat(path); err != nil {
-		return nil, coded(CodeInvalid, err)
-	} else if !fi.Mode().IsRegular() {
-		return nil, coded(CodeInvalid, fmt.Errorf("%s isn't a regular file", path))
-	}
-	f, err := os.Open(path)
+	f, err := openRegular(path)
 	if err != nil {
 		return nil, coded(CodeInvalid, err)
 	}
 	defer f.Close()
-	ctx, cancel := c.call()
+	ctx, cancel := c.transfer()
 	defer cancel()
 	id, queued, err := g.Share(ctx, f, []byte(meta))
 	if err != nil {
@@ -261,7 +344,8 @@ type member struct {
 }
 
 // Members lists the group's members, as a JSON array of {key, name, role,
-// me, lastSeen} (lastSeen in unix milliseconds, 0 for never).
+// me, lastSeen} (lastSeen in unix milliseconds, 0 for never), by role
+// (owner, admin, member, mirror), then name.
 func (c *Client) Members(group string) (string, error) {
 	g, err := c.group(group)
 	if err != nil {
@@ -281,6 +365,10 @@ func (c *Client) Members(group string) (string, error) {
 		}
 		out = append(out, member{Key: m.Key, Name: m.Name, Role: m.Role, Me: m.Me, LastSeen: seen})
 	}
+	rank := map[string]int{"owner": 0, "admin": 1, "member": 2, "mirror": 3}
+	slices.SortFunc(out, func(x, y member) int {
+		return cmp.Or(cmp.Compare(rank[x.Role], rank[y.Role]), strings.Compare(x.Name, y.Name), strings.Compare(x.Key, y.Key))
+	})
 	return marshal(out), nil
 }
 
@@ -328,27 +416,43 @@ func (c *Client) Messages(group string) (string, error) {
 	return marshal(out), nil
 }
 
-// Fetch fetches a shared file whole into out. It writes a temporary file
-// beside out and renames it into place, so a fetch cut short leaves
-// neither a partial file nor a clobbered one; a new file is private to
-// the app (0600), a replaced one keeps its mode.
+// Fetch fetches a shared file whole into out, bounded by TransferSeconds.
+// It writes a temporary file beside out, synced, and renames it into
+// place, so a fetch cut short leaves neither a partial file nor a
+// clobbered one; a new file is private to the app (0600), a replaced one
+// keeps its mode. A temporary file a killed fetch left is removed by the
+// next fetch into out. An author or file ID that isn't one is code
+// invalid; a file no member announced, code not_found.
 func (c *Client) Fetch(group, author, fileID, out string) error {
 	g, err := c.group(group)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(c.ctx, seconds(c.opts.FetchSeconds, 10*time.Minute))
+	if !isID(author) || !isID(fileID) {
+		return coded(CodeInvalid, errors.New("author and file are 64 hex digits"))
+	}
+	ctx, cancel := c.transfer()
 	defer cancel()
 	r, err := g.Open(ctx, author, fileID)
 	if err != nil {
 		return wrap(err)
 	}
 	defer func() { _ = r.Close() }()
-	tmp, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+".*")
+	dir, base := filepath.Dir(out), filepath.Base(out)
+	pattern := "." + base + ".*" + fetchSuffix
+	if stale, _ := filepath.Glob(filepath.Join(dir, pattern)); len(stale) > 0 {
+		for _, p := range stale {
+			_ = os.Remove(p)
+		}
+	}
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return coded(CodeInvalid, err)
 	}
 	_, err = io.Copy(tmp, r)
+	if err == nil {
+		err = tmp.Sync() // on disk before the rename can replace a good file
+	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
@@ -362,7 +466,24 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 		_ = os.Remove(tmp.Name())
 		return wrap(err)
 	}
+	syncDir(dir) // the rename durable
 	return nil
+}
+
+// fetchSuffix marks Fetch's temporary files, for the next to clear.
+const fetchSuffix = ".fetching"
+
+func isID(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == 32
+}
+
+// syncDir makes a rename in dir durable, where the OS can (not Windows).
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }
 
 // EndRestore lets the device sign again in a restoring group, once the app
