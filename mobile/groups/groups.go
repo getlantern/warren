@@ -460,8 +460,9 @@ func (c *Client) Messages(group string) (string, error) {
 // It writes a temporary file beside out, synced, and renames it into
 // place, so a fetch cut short leaves neither a partial file nor a
 // clobbered one; a new file is private to the app (0600), a replaced one
-// keeps its mode. A temporary file a killed fetch left (the app killed
-// mid-fetch, say) is removed by the next fetch into out. An author or file ID that isn't one is code
+// keeps its mode. out is read lexically (link/../x is ./x). A temporary
+// file a killed fetch left (the app killed mid-fetch, say) is removed by a
+// later fetch into out. An author or file ID that isn't one is code
 // invalid; a file no member announced, code not_found.
 func (c *Client) Fetch(group, author, fileID, out string) error {
 	g, err := c.group(group)
@@ -479,6 +480,10 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	}
 	defer func() { _ = r.Close() }()
 	dir := fetchDir(out)
+	// The destination beside the temporary file, so the rename stays in one
+	// directory and the sync after it covers it: out read lexically, as the
+	// App reads its paths (link/../x is ./x, not the link target's parent's x).
+	dest := filepath.Join(dir, filepath.Base(out))
 	prefix := "." + shorten(filepath.Base(out), 100) + "." // room for the rest under NAME_MAX
 	c.fmu.Lock()
 	clearStale(dir, prefix, c.fetching)
@@ -516,11 +521,11 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	if err == nil {
 		err = tmp.Sync() // on disk before the rename can replace a good file
 	}
-	if fi, serr := os.Stat(out); err == nil && serr == nil {
+	if fi, serr := os.Stat(dest); err == nil && serr == nil {
 		err = os.Chmod(tmp.Name(), fi.Mode().Perm())
 	}
 	if err == nil {
-		err = os.Rename(tmp.Name(), out) // still open and locked, until it has its name (createTemp shares deletion)
+		err = os.Rename(tmp.Name(), dest) // still open and locked, until it has its name (createTemp shares deletion)
 	}
 	if cerr := closeTmp(); err == nil {
 		err = cerr

@@ -518,3 +518,21 @@ func TestEmptyPost(t *testing.T) {
 		t.Fatalf("an empty post reads %s, want kind post with text \"\"", js)
 	}
 }
+
+// TestFetchDest: out with a symlink and .. lands where it reads
+// lexically, beside its temporary file, not in the link target's parent.
+func TestFetchDest(t *testing.T) {
+	base, other := t.TempDir(), t.TempDir()
+	child := filepath.Join(other, "child")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, filepath.Join(base, "link")); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	out := filepath.Join(base, "link") + string(filepath.Separator) + ".." + string(filepath.Separator) + "x"
+	dir := fetchDir(out)
+	if want := fetchDir(filepath.Join(base, "x")); dir != want {
+		t.Fatalf("fetchDir(%s) = %s, want %s (lexical)", out, dir, want)
+	}
+}
