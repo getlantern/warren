@@ -26,8 +26,7 @@ class AppState extends ChangeNotifier {
   String name = '';
   String? error;
 
-  static const _seedsKey = 'seeds', _nameKey = 'name';
-  static const _oldDefault = '127.0.0.1:7000';
+  static const _seedsKey = 'seeds', _nameKey = 'name', _versionKey = 'prefs-version';
 
   /// Whether the last connect failed for want of a name, not the bootstrap.
   bool nameMissing = false;
@@ -36,8 +35,14 @@ class AppState extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     // Saved only when the person set one: otherwise this build's default,
     // so a later build's BOOTSTRAP takes.
+    // Builds before this one saved even the default as a choice: dropped
+    // once, so this build's default takes; a bootstrap saved since is the
+    // person's own.
+    if ((prefs.getInt(_versionKey) ?? 0) < 2) {
+      await prefs.remove(_seedsKey);
+      await prefs.setInt(_versionKey, 2);
+    }
     seeds = prefs.getString(_seedsKey) ?? '';
-    if (seeds == _oldDefault) seeds = ''; // saved by builds that saved even the default
     name = prefs.getString(_nameKey) ?? '';
     if (name.isNotEmpty) await connect(seeds.isEmpty ? defaultBootstrap : seeds, name);
     notifyListeners();
@@ -61,8 +66,6 @@ class AppState extends ChangeNotifier {
       await api.open(dir: '${dir.path}/groups', seeds: seeds);
       opened = true;
       final prefs = await SharedPreferences.getInstance();
-      // Saved only when it's not this build's default (typed or prefilled,
-      // the same node), so a later build's default takes.
       if (seeds == defaultBootstrap) {
         await prefs.remove(_seedsKey);
         seeds = '';
@@ -218,6 +221,12 @@ class _SetupScreenState extends State<SetupScreen> {
                 const SizedBox(height: 6),
                 Text('Where this device first finds the group network; it finds the rest from there.',
                     style: Burrow.body(13, color: Burrow.dust)),
+                if (Platform.isAndroid && seeds.text == '10.0.2.2:7000') ...[
+                  const SizedBox(height: 6),
+                  Text('On an emulator this reaches a router on your computer, but not the devices it knows at '
+                      '127.0.0.1: run them on your computer\'s LAN address (see the README).',
+                      style: Burrow.body(13, color: Burrow.ember)),
+                ],
               ],
               if (widget.state.error != null) ...[
                 const SizedBox(height: 14),
