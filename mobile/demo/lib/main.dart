@@ -266,6 +266,10 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     await _guard(context, () async {
       final id = await api.join(link, widget.state.name);
+      // Gated from the moment the membership is saved: killed during the
+      // sync below, the group reopens gated, not open to posts.
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(historyKey(id), true);
       // The group's history first, so what's said here comes after it (a
       // chat orders entries as they arrive: they carry no time). If no
       // member answers yet, the chat waits for it before taking posts.
@@ -273,6 +277,7 @@ class _HomeScreenState extends State<HomeScreen> {
         await api.sync(id);
       } on GroupsError catch (_) {} // one unreachable member fails it: the members tell
       final caughtUp = await historyIn(api, id);
+      if (caughtUp) await prefs.remove(historyKey(id));
       await refresh();
       if (mounted) _openChat(groups.firstWhere((g) => g.id == id), historyPending: !caughtUp);
     }, busy: 'Finding the burrow…');
