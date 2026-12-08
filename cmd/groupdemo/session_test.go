@@ -134,6 +134,8 @@ func (d *device) waitFor(t *testing.T, want string) {
 func TestTwoDevices(t *testing.T) {
 	seed := network(t, 10)
 	a, b := start(t, seed), start(t, seed)
+	a.run(t, "status")
+	a.waitFor(t, "role: read-only")
 	a.run(t, "create family")
 	a.run(t, "invite")
 	var link string

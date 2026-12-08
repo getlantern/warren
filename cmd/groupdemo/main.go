@@ -53,6 +53,7 @@ func main() {
 	addr := flag.String("addr", ":0", "DHT socket bind address")
 	community := flag.String("community", "groupdemo", "the community overlay (overlay.NewKey label) devices and routers share")
 	seeds := flag.String("seeds", "", "comma-separated host:port overlay routers to bootstrap from")
+	promote := flag.Bool("promote", true, "route for the overlay once this device shows it's reachable (a desktop on an open network, say); the status command shows its role")
 	router := flag.String("router", "", "run as an overlay router at this public IPv4 address instead of a device; it must be the address devices see, or they won't count it a member")
 	flag.Parse()
 
@@ -84,7 +85,7 @@ func main() {
 	out.printf("bootstrapping...\n")
 	a, err := app.Open(openCtx, app.Config{
 		Dir:      *dir,
-		Endpoint: endpoint.Config{DHT: cfg, DHTAddr: *addr},
+		Endpoint: endpoint.Config{DHT: cfg, DHTAddr: *addr, Promote: *promote},
 		Seeds:    seedAddrs,
 		OnEvent:  s.event,
 	})

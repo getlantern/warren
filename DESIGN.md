@@ -1577,10 +1577,14 @@ fixed. In stages, each its own PR:
    length, doubling to six hours). Promoted, it goes back when its address
    changes or loses its quorum (a new network clears its reflections).
    `Endpoint.Role` reports it. IPv4 only for now.
-4. **Opt-in per device** (`group/app`, `mobile/groups`, `cmd/groupdemo`):
-   on by default on desktops and servers; on phones only on unmetered
-   networks and charging, as the OS allows, since routing costs battery
-   and traffic.
+4. **Opt-in per device** (`group/app`, `mobile/groups`, `cmd/groupdemo`,
+   built): `cmd/groupdemo` promotes by default (`-promote`, a desktop
+   tool) and its `status` shows the role; `mobile/groups` takes
+   `Options.Promote` and reports `Client.Role`, for the app to set per
+   platform (on desktops; on phones only on unmetered networks and
+   charging, as the OS allows, since routing costs battery and traffic);
+   `App.Role` reports it. Next: the demo app on macOS sets it, and a
+   field run on a real network.
 
 **D. Maintenance**: field-validate stall detection's 1 s ack grace on
 phones, and rebind debounce, once C gives real-network data; signaling's
