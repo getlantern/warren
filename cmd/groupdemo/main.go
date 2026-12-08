@@ -146,6 +146,10 @@ func resolve(hosts []string) []netip.AddrPort {
 			fmt.Fprintf(os.Stderr, "groupdemo: resolving %s: %v\n", h, err)
 			continue
 		}
+		if a.Port == 0 {
+			fmt.Fprintf(os.Stderr, "groupdemo: seed %s has no port\n", h) // lookups drop port 0
+			continue
+		}
 		out = append(out, a.AddrPort())
 	}
 	return out

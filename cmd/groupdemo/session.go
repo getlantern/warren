@@ -309,6 +309,13 @@ func (s *session) share(ctx context.Context, line string) error {
 	if path == "" {
 		return errors.New("share PATH")
 	}
+	// Only a regular file: opening a FIFO blocks where neither the
+	// command's timeout nor an interrupt reaches.
+	if fi, err := os.Stat(path); err != nil {
+		return err
+	} else if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s isn't a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -421,8 +428,8 @@ func (s *session) fetch(ctx context.Context, args []string, line string) error {
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
-	if err == nil {
-		err = os.Chmod(out.Name(), 0o644) // as a file created anew, not CreateTemp's 0600
+	if fi, serr := os.Stat(dst); err == nil && serr == nil {
+		err = os.Chmod(out.Name(), fi.Mode().Perm()) // replacing a file keeps its mode; a new one stays 0600, private as the group
 	}
 	if err == nil {
 		err = os.Rename(out.Name(), dst)
