@@ -40,6 +40,9 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/endpoint"
 	"github.com/getlantern/warren/group/app"
+	"github.com/getlantern/warren/group/content"
+	"github.com/getlantern/warren/group/keys"
+	"github.com/getlantern/warren/group/node"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
 )
@@ -86,7 +89,57 @@ type Client struct {
 	once   sync.Once
 	err    error // Close's
 
-	fetches sync.Map // a fetched file's path → *sync.Mutex, one Fetch of it at a time
+	files keyed // a fetched file's path: one Fetch or Forget of it at a time
+}
+
+// keyed is a lock per key that a caller can stop waiting for, its entries
+// dropped once unused.
+type keyed struct {
+	mu sync.Mutex
+	m  map[string]*keyedEntry
+}
+
+type keyedEntry struct {
+	slot chan struct{} // one held at a time
+	refs int           // holders and waiters
+}
+
+// lock takes key's lock, or returns ctx's error once it ends first.
+func (k *keyed) lock(ctx context.Context, key string) error {
+	k.mu.Lock()
+	if k.m == nil {
+		k.m = map[string]*keyedEntry{}
+	}
+	e := k.m[key]
+	if e == nil {
+		e = &keyedEntry{slot: make(chan struct{}, 1)}
+		k.m[key] = e
+	}
+	e.refs++
+	k.mu.Unlock()
+	select {
+	case e.slot <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		k.drop(key, e)
+		return ctx.Err()
+	}
+}
+
+func (k *keyed) unlock(key string) {
+	k.mu.Lock()
+	e := k.m[key]
+	k.mu.Unlock()
+	<-e.slot
+	k.drop(key, e)
+}
+
+func (k *keyed) drop(key string, e *keyedEntry) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if e.refs--; e.refs == 0 {
+		delete(k.m, key)
+	}
 }
 
 // queue hands events to the Listener from a goroutine of its own, so the
@@ -468,36 +521,50 @@ func (c *Client) Messages(group string) (string, error) {
 // there, or exports it (to a gallery, a share sheet) as the platform
 // does, treating it as read-only. It's written into a temporary file,
 // synced, and renamed into place, so the path only ever holds the whole
-// file, private to the app (0600); a file fetched before is returned at
-// once. It's kept until Forget removes it (the group's store holds the
-// file too, sealed). A killed fetch's temporary file is removed at the
+// file, private to the app (0600). A file fetched before is returned at
+// once, without touching the network, if it still has its announced size
+// (one cut short or resized is fetched again; one edited in place at the
+// same size isn't noticed). It's kept until Forget removes it (the
+// group's store holds the file too, sealed): an app forgets a file when
+// told it's withdrawn. A killed fetch's temporary file is removed at the
 // next Open. An author or file ID that isn't one is code invalid; a file
-// that author didn't announce, code not_found.
+// that author didn't announce (any copy stored then removed), code
+// not_found.
 func (c *Client) Fetch(group, author, fileID string) (string, error) {
 	g, err := c.group(group)
 	if err != nil {
 		return "", err
 	}
-	if !isID(author) || !isID(fileID) {
-		return "", coded(CodeInvalid, errors.New("author and file are 64 hex digits"))
+	au, id, err := ids(author, fileID)
+	if err != nil {
+		return "", err
 	}
 	ctx, cancel := c.transfer()
 	defer cancel()
-	// The announcement first, a fetched copy or not: it says the author
-	// shared it (not_found if not), the Client is open (closed if not), and
-	// the size a fetched copy must have.
+	path := c.fetchedPath(g.ID(), fileID)
+	// One at a time per file, taken before any fetch starts: the second
+	// finds the first's file. It stops waiting at the deadline or Close.
+	if err := c.files.lock(ctx, path); err != nil {
+		return "", c.wrap(err)
+	}
+	defer c.files.unlock(path)
+	// The announcement only, no fetch: it says the author shared it, the
+	// Client is open, and the size a stored copy must have.
+	a, err := g.Node().Announcement(ctx, au, id)
+	if errors.Is(err, node.ErrNoAnnouncement) {
+		_ = os.Remove(path) // nothing announces it now: no plaintext kept
+		return "", coded(CodeNotFound, err)
+	} else if err != nil {
+		return "", c.wrap(err)
+	}
+	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && uint64(fi.Size()) == a.Size {
+		return path, nil
+	}
 	r, err := g.Open(ctx, author, fileID)
 	if err != nil {
 		return "", c.wrap(err)
 	}
 	defer func() { _ = r.Close() }()
-	path := c.fetchedPath(g.ID(), fileID)
-	mu, _ := c.fetches.LoadOrStore(path, new(sync.Mutex))
-	mu.(*sync.Mutex).Lock() // one fetch of a file at a time: the second finds the first's
-	defer mu.(*sync.Mutex).Unlock()
-	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && fi.Size() == r.Size() {
-		return path, nil // renamed into place only whole, and not since cut short
-	}
 	tmp, err := os.CreateTemp(filepath.Join(c.opts.Dir, fetchingDir), "*")
 	if err != nil {
 		return "", c.wrap(err)
@@ -531,8 +598,8 @@ func (c *Client) Fetch(group, author, fileID string) (string, error) {
 }
 
 // Forget removes a file Fetch stored, to reclaim its space; a later Fetch
-// fetches it again (from the group's store, or members). Forgetting one
-// not fetched is no error.
+// fetches it again. Forgetting one not fetched is no error. It waits for
+// a Fetch of the file under way, up to CallSeconds.
 func (c *Client) Forget(group, fileID string) error {
 	g, err := c.group(group)
 	if err != nil {
@@ -541,14 +608,38 @@ func (c *Client) Forget(group, fileID string) error {
 	if !isID(fileID) {
 		return coded(CodeInvalid, errors.New("file is 64 hex digits"))
 	}
+	if err := c.ctx.Err(); err != nil {
+		return coded(CodeClosed, errors.New("closed")) // another Client may own Dir by now
+	}
+	ctx, cancel := c.call()
+	defer cancel()
 	path := c.fetchedPath(g.ID(), fileID)
-	mu, _ := c.fetches.LoadOrStore(path, new(sync.Mutex))
-	mu.(*sync.Mutex).Lock()
-	defer mu.(*sync.Mutex).Unlock()
+	if err := c.files.lock(ctx, path); err != nil {
+		return c.wrap(err)
+	}
+	defer c.files.unlock(path)
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return c.wrap(err)
 	}
+	syncDir(filepath.Dir(path))
 	return nil
+}
+
+// ids parses an author key and a file ID, code invalid if either isn't one.
+func ids(author, fileID string) (keys.PublicKey, content.ID, error) {
+	var au keys.PublicKey
+	var id content.ID
+	bad := coded(CodeInvalid, errors.New("author and file are 64 hex digits"))
+	if len(author) != 2*len(au) || len(fileID) != 2*len(id) { // first: Decode writes len/2 bytes
+		return au, id, bad
+	}
+	if _, err := hex.Decode(au[:], []byte(author)); err != nil {
+		return au, id, bad
+	}
+	if _, err := hex.Decode(id[:], []byte(fileID)); err != nil {
+		return au, id, bad
+	}
+	return au, id, nil
 }
 
 // fetchedPath is where Fetch stores a group's file: by group and ID, a

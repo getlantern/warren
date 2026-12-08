@@ -299,6 +299,8 @@ func TestErrorCodes(t *testing.T) {
 	check("Invite with a ttl past a Duration", err, CodeInvalid)
 	_, err = c.Fetch(gid, "zz", strings.Repeat("ab", 32))
 	check("Fetch with a bad author", err, CodeInvalid)
+	_, err = c.Fetch(gid, strings.Repeat("ab", 40), strings.Repeat("ab", 32))
+	check("Fetch with a too-long author", err, CodeInvalid)
 	me := ""
 	var gs []groupInfo
 	if json.Unmarshal([]byte(c.Groups()), &gs) == nil && len(gs) == 1 {
@@ -468,5 +470,32 @@ func TestOpenClearsFetching(t *testing.T) {
 	open(t, dir, seed)
 	if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a killed fetch's file is still there: %v", err)
+	}
+}
+
+// TestKeyed: a second lock of a key waits for the first, stops waiting
+// at its context's end, and the entry goes once unused.
+func TestKeyed(t *testing.T) {
+	var k keyed
+	ctx := context.Background()
+	if err := k.lock(ctx, "f"); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := k.lock(short, "f"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a second lock while held: %v, want its deadline", err)
+	}
+	if err := k.lock(ctx, "g"); err != nil { // another key: free
+		t.Fatal(err)
+	}
+	k.unlock("g")
+	k.unlock("f")
+	if err := k.lock(ctx, "f"); err != nil {
+		t.Fatal(err)
+	}
+	k.unlock("f")
+	if len(k.m) != 0 {
+		t.Fatalf("%d entries left once unused", len(k.m))
 	}
 }
