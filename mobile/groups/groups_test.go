@@ -157,6 +157,7 @@ func TestTwoPhones(t *testing.T) {
 	var msgs []message
 	eventually(t, "b lists a's post", func() bool {
 		js, err := b.Messages(gid)
+		msgs = nil // Unmarshal into a used slice keeps fields the new JSON lacks
 		return err == nil && json.Unmarshal([]byte(js), &msgs) == nil && len(msgs) > 0 && msgs[0].Kind == "post" && msgs[0].Text != nil && *msgs[0].Text == "hello from a"
 	})
 
@@ -175,6 +176,7 @@ func TestTwoPhones(t *testing.T) {
 	var author string
 	eventually(t, "a lists b's file", func() bool {
 		js, err := a.Messages(gid)
+		msgs = nil
 		if err != nil || json.Unmarshal([]byte(js), &msgs) != nil {
 			return false
 		}
@@ -189,6 +191,22 @@ func TestTwoPhones(t *testing.T) {
 	// Messages reads the node at once; the event comes at the group's next
 	// tick.
 	eventually(t, "a told of b's file", func() bool { return recA.has("message", author) })
+	// The raw keys: a file has no text, a post no file.
+	js, err := a.Messages(gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw []map[string]any
+	if err := json.Unmarshal([]byte(js), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range raw {
+		_, text := m["text"]
+		_, f := m["file"]
+		if (m["kind"] == "file") != f || (m["kind"] == "post") != text {
+			t.Errorf("entry %v: kind %v with text %v, file %v", m, m["kind"], text, f)
+		}
+	}
 	out := filepath.Join(t.TempDir(), "got.jpg")
 	// A killed fetch's temporary file, and another name's.
 	stale := filepath.Join(filepath.Dir(out), ".got.jpg.123"+fetchSuffix)

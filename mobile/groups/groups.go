@@ -400,7 +400,7 @@ type file struct {
 type message struct {
 	Kind   string  `json:"kind"` // "post" or "file"
 	Author string  `json:"author"`
-	Seq    uint64  `json:"seq"`
+	Seq    int64   `json:"seq"`
 	Text   *string `json:"text,omitempty"` // a post's, present even when empty
 	File   *file   `json:"file,omitempty"`
 }
@@ -408,8 +408,9 @@ type message struct {
 // Messages lists the posts and shared files this device can show, as a
 // JSON array of {kind: "post", author, seq, text} or {kind: "file",
 // author, seq, file: {id, size, meta}}, author by author in sequence
-// order. Withheld entries (their
-// epoch stopped counting) are left out.
+// order; withheld entries (their epoch stopped counting) are left out.
+// Either kind is announced by the Listener's "message" event, its author
+// and seq naming the entry here (seq held at 2^63-1, as there).
 func (c *Client) Messages(group string) (string, error) {
 	g, err := c.group(group)
 	if err != nil {
@@ -426,7 +427,7 @@ func (c *Client) Messages(group string) (string, error) {
 		if m.Withheld {
 			continue
 		}
-		e := message{Kind: "post", Author: m.Author, Seq: m.Seq}
+		e := message{Kind: "post", Author: m.Author, Seq: int64(min(m.Seq, math.MaxInt64))} // as OnEvent's
 		if m.File != nil {
 			e.Kind, e.File = "file", &file{ID: m.File.ID, Size: m.File.Size, Meta: string(m.File.Meta)}
 		} else {
