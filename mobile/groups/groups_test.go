@@ -1,0 +1,255 @@
+package groups
+
+import (
+	"bytes"
+	"context"
+	crand "crypto/rand"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/getlantern/warren/dht"
+	"github.com/getlantern/warren/driver"
+	"github.com/getlantern/warren/group/app"
+	"github.com/getlantern/warren/krpc"
+	"github.com/getlantern/warren/overlay"
+)
+
+var community = overlay.NewKey("groups-test")
+
+func dhtConfig(readOnly bool) dht.Config {
+	var id krpc.NodeID
+	_, _ = crand.Read(id[:])
+	return dht.Config{
+		ID:           community.Tag(krpc.SecureID(netip.MustParseAddr("127.0.0.1"), id)),
+		Community:    &community,
+		ReadOnly:     readOnly,
+		Unrestricted: true,
+		QueryTimeout: time.Second,
+	}
+}
+
+// network starts overlay routers on loopback and returns a seed, as
+// host:port.
+func network(t *testing.T, size int) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var nodes []*driver.Node
+	for i := range size {
+		n, err := driver.Listen("127.0.0.1:0", dhtConfig(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { n.Close() })
+		if i > 0 {
+			_, _ = n.Bootstrap(ctx, []netip.AddrPort{nodes[0].Addr()})
+		}
+		nodes = append(nodes, n)
+	}
+	for _, n := range nodes {
+		_, _ = n.Bootstrap(ctx, []netip.AddrPort{nodes[len(nodes)-1].Addr()})
+	}
+	return nodes[0].Addr().String()
+}
+
+// loopback makes Open run on the loopback network rather than as a phone.
+// Sync stays at group/app's 30s: an endpoint takes three connections a
+// minute from one caller and address (all of them 127.0.0.1 here), so
+// faster syncs lock out the connections the test waits on.
+func loopback(t *testing.T) {
+	testHook = func(c *app.Config) {
+		c.Endpoint.DHT = dhtConfig(true)
+		c.Endpoint.DHTAddr = "127.0.0.1:0"
+		c.Endpoint.DataIP = net.IPv4(127, 0, 0, 1)
+		c.Tick, c.Directory = 200*time.Millisecond, time.Hour
+		c.CallTimeout, c.SessionTimeout = 3*time.Second, 15*time.Second
+	}
+	t.Cleanup(func() { testHook = nil })
+}
+
+type event struct {
+	kind, group, author string
+	seq                 int64
+}
+
+// recorder is a Listener keeping what it was told.
+type recorder struct {
+	mu     sync.Mutex
+	events []event
+}
+
+func (r *recorder) OnEvent(kind, group, author string, seq int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event{kind, group, author, seq})
+}
+
+func (r *recorder) has(kind, author string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range r.events {
+		if e.kind == kind && (author == "" || e.author == author) {
+			return true
+		}
+	}
+	return false
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(40 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("never:", what)
+		}
+	}
+}
+
+func open(t *testing.T, dir, seed string) (*Client, *recorder) {
+	t.Helper()
+	rec := &recorder{}
+	c, err := Open(&Options{Dir: dir, Seeds: seed, CallSeconds: 60}, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c, rec
+}
+
+// TestTwoPhones drives the binding as an app would, across the bridge's
+// types only: string IDs, JSON lists, files by path.
+func TestTwoPhones(t *testing.T) {
+	loopback(t)
+	seed := network(t, 10)
+	a, recA := open(t, t.TempDir(), seed)
+	b, recB := open(t, t.TempDir(), seed)
+
+	gid, err := a.Create("family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var groups []groupInfo
+	if err := json.Unmarshal([]byte(a.Groups()), &groups); err != nil || len(groups) != 1 || groups[0].ID != gid || groups[0].Name != "family" {
+		t.Fatalf("Groups = %s (%v)", a.Groups(), err)
+	}
+	link, err := a.Invite(gid, 1, 3600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := b.Join(link, "Bob"); err != nil || got != gid {
+		t.Fatalf("Join = %s, %v; want %s", got, err, gid)
+	}
+
+	if _, err := a.Post(gid, "hello from a"); err != nil {
+		t.Fatal(err)
+	}
+	me := groups[0].Me
+	eventually(t, "b told of a's post", func() bool { return recB.has("message", me) })
+	var msgs []message
+	eventually(t, "b lists a's post", func() bool {
+		js, err := b.Messages(gid)
+		return err == nil && json.Unmarshal([]byte(js), &msgs) == nil && len(msgs) > 0 && msgs[0].Text == "hello from a"
+	})
+
+	data := bytes.Repeat([]byte("photo "), 50000) // 300 KB, several pieces
+	path := filepath.Join(t.TempDir(), "beach.jpg")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shared, err := b.Share(gid, path, `{"name":"beach.jpg","type":"image/jpeg"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Sync(gid); err != nil { // rather than wait out Sync
+		t.Fatal(err)
+	}
+	var author string
+	eventually(t, "a lists b's file", func() bool {
+		js, err := a.Messages(gid)
+		if err != nil || json.Unmarshal([]byte(js), &msgs) != nil {
+			return false
+		}
+		for _, m := range msgs {
+			if m.File != nil && m.File.ID == shared.ID && m.File.Meta == `{"name":"beach.jpg","type":"image/jpeg"}` && m.File.Size == uint64(len(data)) {
+				author = m.Author
+				return true
+			}
+		}
+		return false
+	})
+	// Messages reads the node at once; the event comes at the group's next
+	// tick.
+	eventually(t, "a told of b's file", func() bool { return recA.has("message", author) })
+	out := filepath.Join(t.TempDir(), "got.jpg")
+	if err := a.Fetch(gid, author, shared.ID, out); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(out); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("fetched %d bytes (%v), want %d", len(got), err, len(data))
+	}
+	if fi, err := os.Stat(out); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("fetched file mode %v (%v), want 0600", fi.Mode().Perm(), err)
+	}
+
+	var members []member
+	eventually(t, "a lists Bob", func() bool {
+		js, err := a.Members(gid)
+		if err != nil || json.Unmarshal([]byte(js), &members) != nil {
+			return false
+		}
+		for _, m := range members {
+			if m.Name == "Bob" && m.Role == "member" && !m.Me {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestErrorCodes: errors cross the bridge as messages starting with their
+// code.
+func TestErrorCodes(t *testing.T) {
+	loopback(t)
+	seed := network(t, 3)
+	dir := t.TempDir()
+	c, _ := open(t, dir, seed)
+	check := func(what string, err error, code string) {
+		t.Helper()
+		if err == nil || ErrCode(err.Error()) != code || !strings.HasPrefix(err.Error(), code+": ") {
+			t.Errorf("%s: %v, want code %s", what, err, code)
+		}
+	}
+	_, err := Open(&Options{Dir: dir, Seeds: seed}, nil)
+	check("second Open on the directory", err, CodeDirInUse)
+	_, err = c.Post("nope", "hi")
+	check("Post to no group", err, CodeNotFound)
+	_, err = Open(&Options{Dir: t.TempDir()}, nil)
+	check("Open with no seeds", err, CodeInvalid)
+	_, err = Open(&Options{Dir: t.TempDir(), Seeds: "127.0.0.1:0"}, nil)
+	check("Open with a port-0 seed", err, CodeInvalid)
+	gid, err := c.Create("g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Share(gid, t.TempDir(), "")
+	check("Share of a directory", err, CodeInvalid)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Create("after")
+	check("Create after Close", err, CodeClosed)
+
+	if got := ErrCode("no code here"); got != CodeOther {
+		t.Errorf("ErrCode of an uncoded message = %s", got)
+	}
+	if !errors.Is(wrap(app.ErrUnsaved), app.ErrUnsaved) || ErrCode(wrap(app.ErrUnsaved).Error()) != CodeUnsaved {
+		t.Error("wrap(ErrUnsaved) lost its cause or its code")
+	}
+}

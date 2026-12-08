@@ -703,8 +703,16 @@ node at the next start (`node.Config.Held`). A restore (`node.Config.Restored`)
 lasts across restarts until the app ends it, and the logs reload as they
 were held (`memberlog` `Restore`, `RestoreFork`, `RestorePeak`), including
 what a removal left unanchored and each log's high-water mark. What `group/app` doesn't wrap is
-reached through `Group.Node`. A mobile binding (gomobile, for the
-Flutter demo app) is the next layer, over this one.
+reached through `Group.Node`.
+
+`mobile/groups` is the mobile binding over it (built), shaped for
+gomobile (`gomobile bind -target=ios,android ./mobile/groups`): a
+`Client` per app, calls keyed by group ID, lists as JSON strings, events
+through a `Listener`, files shared and fetched by path so photos never
+cross the bridge as bytes, and errors that start with a stable code
+(`dir_in_use: ...`). A device runs read-only in a community overlay and
+needs its routers as seeds, as `cmd/groupdemo` does. The Flutter demo
+app is the next layer, over this one.
 
 ## Scale and cost
 
