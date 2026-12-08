@@ -7,6 +7,13 @@ demo=$(cd "$(dirname "$0")/.." && pwd)
 repo=$(cd "$demo/../.." && pwd)
 cd "$repo"
 platform=${1:-all}
+case "$platform" in
+all | android | ios) ;;
+*)
+	echo "usage: tool/bind.sh [all|android|ios]" >&2
+	exit 2
+	;;
+esac
 if [ "$platform" = all ] || [ "$platform" = android ]; then
 	: "${ANDROID_HOME:=$HOME/Library/Android/sdk}" # macOS's default; set it elsewhere
 	export ANDROID_HOME
