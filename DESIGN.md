@@ -1560,11 +1560,13 @@ fixed. In stages, each its own PR:
    two thirds of reflections) and the queries from addresses we never sent
    to, the sign of an inbound path. A read-only node is never referred, so
    it gets none: the evidence comes from trying.
-2. **Swap** (`driver`, `dht`): replace a family's node with one of another
-   config (an ID valid for the external address under BEP 42 and the
-   community tag, read-only off), carrying its routing contacts, listeners
-   and owned records over, and back. The hard part: listeners re-sign and
-   republish under the new node, and signaling sessions in flight finish.
+2. **Role change** (`dht`, `driver`, built): `Node.SetRole` changes a
+   node's ID and read-only setting in place, so its listeners (keys,
+   sessions) stay put: routing contacts refiled under the new ID (live
+   first, then cached, none forgotten), queries in flight abandoned,
+   listeners re-signed and republished at once as after a network change;
+   demoted, it drops the records it held. `driver.Node.SetRole` runs it on
+   one family's node: each family has its own BEP 42 ID.
 3. **Policy** (`endpoint`): try routing once the external address has a
    quorum and has held (mapping endpoint-independent, as `natprobe`
    classifies it), as any libtorrent node joining from a new network would

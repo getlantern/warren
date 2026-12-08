@@ -557,10 +557,18 @@ func (n *Node) Rebound(now time.Time) {
 	n.reflections, n.destOrder = nil, nil
 	// Reachability on the old network says nothing about the new one.
 	n.contacted, n.contactedOrder, n.unsolicited, n.lastUnsolicited = nil, nil, 0, time.Time{}
-	n.gen++
 	// Queries in flight went out from the old socket: abandon them, so a
 	// late reply can neither report the old mapping nor finish an old
 	// publication with tokens bound to the old address.
+	n.abandonInflight(now)
+	n.refreshListeners(now)
+	n.maintain(now)
+}
+
+// abandonInflight drops every query in flight, finishing what waits on
+// them, so a late reply can't act for a node that changed under it.
+func (n *Node) abandonInflight(now time.Time) {
+	n.gen++
 	var tids []uint16
 	for tid := range n.txns {
 		tids = append(tids, tid)
@@ -572,10 +580,14 @@ func (n *Node) Rebound(now time.Time) {
 			n.abandon(now, t)
 		}
 	}
+}
+
+// refreshListeners drops every listener's write tokens, bound to who we
+// were (holders would reject answers carrying them; keepalives and
+// answer-token fetches get fresh ones), and has maintain re-sign and
+// republish their records under a newer seq and keep alive at once.
+func (n *Node) refreshListeners(now time.Time) {
 	for _, l := range n.lsts {
-		// Write tokens are bound to our old source IP; holders would reject
-		// answers carrying them. Keepalives and answer-token fetches get
-		// fresh ones.
 		for _, h := range l.holders {
 			h.token = nil
 		}
@@ -584,12 +596,11 @@ func (n *Node) Rebound(now time.Time) {
 		}
 		for _, t := range l.records {
 			if o := n.owned[t]; o != nil {
-				o.next = now // maintain republishes due records under a newer seq
+				o.next = now
 			}
 		}
 		l.nextKA = now
 	}
-	n.maintain(now)
 }
 
 // SignalKey is the X25519 key callers encrypt offers to, of the first

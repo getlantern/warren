@@ -938,3 +938,42 @@ func TestTap(t *testing.T) {
 		t.Fatalf("a removed tap saw %d queries", gets)
 	}
 }
+
+// A read-only node promoted in place answers its peers: one bootstrapping
+// from it finds it before none could, and demoted it goes quiet again.
+func TestSetRole(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, err := Listen("127.0.0.1:0", memberConfig(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	answered := func() bool {
+		b, err := Listen("127.0.0.1:0", memberConfig(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		res, err := b.Bootstrap(ctx, []netip.AddrPort{a.Addr()})
+		return err == nil && len(res.Closest) > 0
+	}
+	if answered() {
+		t.Fatal("a read-only node answered a bootstrap")
+	}
+	if err := a.SetRole(ctx, "udp4", memberConfig(false).ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if !answered() {
+		t.Fatal("promoted, it didn't answer a bootstrap")
+	}
+	if err := a.SetRole(ctx, "udp4", memberConfig(true).ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if answered() {
+		t.Fatal("demoted, it still answered")
+	}
+	if err := a.SetRole(ctx, "udp6", memberConfig(false).ID, false); err == nil {
+		t.Fatal("SetRole on a family it doesn't run succeeded")
+	}
+}

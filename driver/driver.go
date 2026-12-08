@@ -999,6 +999,27 @@ func (n *Node) Signal(ctx context.Context, priv crypto.Signer, provider [32]byte
 	return nil, fail
 }
 
+// SetRole changes the ID and read-only setting of the node on network
+// ("udp4" or "udp6"), in place (dht.Node.SetRole): promoted to route and
+// hold records for the overlay once it's shown reachable, or demoted back.
+// Each family has its own ID, a BEP 42 ID deriving from that family's
+// external address.
+func (n *Node) SetRole(ctx context.Context, network string, id krpc.NodeID, readOnly bool) error {
+	errs := make(chan error, 1)
+	if err := n.do(ctx, func(now time.Time) {
+		for _, f := range n.fams {
+			if f.network == network {
+				errs <- f.node.SetRole(now, id, readOnly)
+				return
+			}
+		}
+		errs <- fmt.Errorf("driver: no %s node", network)
+	}); err != nil {
+		return err
+	}
+	return <-errs
+}
+
 // Inspect runs f against the primary node on the loop goroutine, for status
 // queries.
 func (n *Node) Inspect(ctx context.Context, f func(*dht.Node)) error {
