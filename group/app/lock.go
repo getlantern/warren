@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+
+	"github.com/getlantern/warren/internal/flock"
 )
 
 // lockFile is the file in Dir whose OS lock says an App owns it.
@@ -17,12 +19,12 @@ const lockFile = ".lock"
 var held struct {
 	mu   sync.Mutex
 	dirs []*dirLock
-	// osLock takes the lock file's OS lock (tryLock); tests swap it for
+	// osLock takes the lock file's OS lock (flock.TryLock); tests swap it for
 	// none, as a filesystem without locks gives.
 	osLock func(*os.File) (bool, error)
 }
 
-func init() { held.osLock = tryLock }
+func init() { held.osLock = flock.TryLock }
 
 // dirLock is an App's hold on its directory.
 type dirLock struct {
@@ -84,7 +86,7 @@ func lockDir(dir string) (*dirLock, error) {
 // Close lets the directory go, for another App to open: it stays reserved
 // until its lock file is unlocked and closed.
 func (l *dirLock) Close() error {
-	unlock(l.f)
+	flock.Unlock(l.f)
 	err := l.f.Close()
 	l.release()
 	return err

@@ -1,6 +1,6 @@
 //go:build unix
 
-package app
+package flock
 
 import (
 	"errors"
@@ -9,19 +9,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// tryLock takes f's exclusive OS lock without waiting, false if another
+// TryLock takes f's exclusive OS lock without waiting, false if another
 // open of the file holds it. The lock goes with the file, so a crash frees
 // it.
-func tryLock(f *os.File) (bool, error) { return lockResult(rawLock(f)) }
+func TryLock(f *os.File) (bool, error) { return lockResult(rawLock(f)) }
 
 // rawLock is the OS's answer to taking f's lock, unread.
 func rawLock(f *os.File) error { return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) }
 
 // lockResult reads flock's answer. A filesystem that takes no locks at all
-// (some FUSE and network mounts) leaves only lockDir's in-process guard,
-// rather than failing Open; a lock it can't take now (ENOLCK, its lock
-// daemon down, say) fails Open, since going on would drop the guard
-// against another process.
+// (some FUSE and network mounts) reads as taken, the caller's own guards
+// being all there is; a lock it can't take now (ENOLCK, its lock daemon
+// down, say) is an error, since going on would drop the guard against
+// another process.
 func lockResult(err error) (bool, error) {
 	switch {
 	case err == nil:
@@ -34,5 +34,5 @@ func lockResult(err error) (bool, error) {
 	return false, err
 }
 
-// unlock lets f's OS lock go before it closes.
-func unlock(f *os.File) { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN) }
+// Unlock lets f's OS lock go before it closes.
+func Unlock(f *os.File) { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN) }
