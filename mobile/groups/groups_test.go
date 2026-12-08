@@ -189,19 +189,11 @@ func TestTwoPhones(t *testing.T) {
 	// tick.
 	eventually(t, "a told of b's file", func() bool { return recA.has("message", author) })
 	out := filepath.Join(t.TempDir(), "got.jpg")
-	// A killed fetch's temporary file; one under way (written just now);
-	// and another name's.
+	// A killed fetch's temporary file, and another name's.
 	stale := filepath.Join(filepath.Dir(out), ".got.jpg.123"+fetchSuffix)
-	live := filepath.Join(filepath.Dir(out), ".got.jpg.456"+fetchSuffix)
 	other := filepath.Join(filepath.Dir(out), ".got.jpg.x7"+fetchSuffix)
-	for _, p := range []string{stale, live, other} {
-		if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	old := time.Now().Add(-2 * staleAfter)
 	for _, p := range []string{stale, other} {
-		if err := os.Chtimes(p, old, old); err != nil {
+		if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -217,10 +209,8 @@ func TestTwoPhones(t *testing.T) {
 	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a killed fetch's temporary file is still there: %v", err)
 	}
-	for _, p := range []string{live, other} {
-		if _, err := os.Stat(p); err != nil {
-			t.Errorf("%s, not a killed fetch's, was removed: %v", filepath.Base(p), err)
-		}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("%s, not a killed fetch's, was removed: %v", filepath.Base(other), err)
 	}
 
 	var members []member
@@ -337,18 +327,24 @@ type listenerFunc func(kind, group, author string, seq int64)
 
 func (f listenerFunc) OnEvent(kind, group, author string, seq int64) { f(kind, group, author, seq) }
 
-// TestCloseDrainsEvents: once Close returns, the Listener is told nothing
-// more.
-func TestCloseDrainsEvents(t *testing.T) {
+// TestCloseDropsQueued: Close doesn't wait on a Listener that's busy
+// (handing an event to a UI thread, say), and once it returns no OnEvent
+// starts.
+func TestCloseDropsQueued(t *testing.T) {
 	loopback(t)
 	seed := network(t, 3)
 	var mu sync.Mutex
 	n := 0
+	busy, release := make(chan struct{}, 1), make(chan struct{})
 	l := listenerFunc(func(kind, group, author string, seq int64) {
-		time.Sleep(50 * time.Millisecond) // a slow listener, so events queue
 		mu.Lock()
 		n++
 		mu.Unlock()
+		select {
+		case busy <- struct{}{}:
+		default:
+		}
+		<-release // held, as by a UI thread busy closing
 	})
 	c, err := Open(&Options{Dir: t.TempDir(), Seeds: seed}, l)
 	if err != nil {
@@ -358,34 +354,48 @@ func TestCloseDrainsEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 10 {
+	for i := range 5 {
 		if _, err := c.Post(gid, fmt.Sprint("post ", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	time.Sleep(300 * time.Millisecond) // a tick or so: events queued behind the slow listener
-	if err := c.Close(); err != nil {
-		t.Fatal(err)
+	<-busy                             // the listener holds one event
+	time.Sleep(500 * time.Millisecond) // and more queue behind it
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close waited on a busy listener")
 	}
-	mu.Lock()
-	at := n
-	mu.Unlock()
-	time.Sleep(500 * time.Millisecond)
+	close(release)
+	time.Sleep(300 * time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
-	if n != at {
-		t.Fatalf("the listener was told %d more events after Close returned", n-at)
-	}
-	if at == 0 {
-		t.Fatal("no events delivered at all")
+	if n != 1 {
+		t.Fatalf("the listener was told %d events; want just the one under way at Close", n)
 	}
 }
 
-func TestGoid(t *testing.T) {
-	here := goid()
-	there := make(chan uint64)
-	go func() { there <- goid() }()
-	if other := <-there; here == 0 || other == 0 || here == other {
-		t.Fatalf("goid: here %d, another goroutine %d", here, other)
+// TestClearStaleKeepsLive: a fetch under way keeps its temporary file,
+// however long it has gone unwritten; a killed one's goes.
+func TestClearStaleKeepsLive(t *testing.T) {
+	dir := t.TempDir()
+	live := filepath.Join(dir, ".f.1"+fetchSuffix)
+	dead := filepath.Join(dir, ".f.2"+fetchSuffix)
+	for _, p := range []string{live, dead} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clearStale(dir, ".f.", map[string]bool{live: true})
+	if _, err := os.Stat(live); err != nil {
+		t.Errorf("a live fetch's file was removed: %v", err)
+	}
+	if _, err := os.Stat(dead); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a killed fetch's file is still there: %v", err)
 	}
 }

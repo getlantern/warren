@@ -16,7 +16,6 @@
 package groups
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	crand "crypto/rand"
@@ -30,9 +29,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +81,9 @@ type Client struct {
 	events *queue
 	once   sync.Once
 	err    error // Close's
+
+	fmu      sync.Mutex
+	fetching map[string]bool // Fetch's temporary files under way, kept from clearStale
 }
 
 // queue hands events to the Listener from a goroutine of its own, so the
@@ -96,30 +96,20 @@ type queue struct {
 	cond   *sync.Cond
 	q      []app.Event
 	closed bool
-	gid    uint64        // the delivering goroutine's ID
-	done   chan struct{} // closed once it has delivered everything and stopped
 }
 
-// drainWait bounds how long Close waits for the Listener to take what's
-// queued, as app.Close bounds its dispatcher's.
-const drainWait = 5 * time.Second
-
 func newQueue(l Listener) *queue {
-	q := &queue{done: make(chan struct{})}
+	q := &queue{}
 	q.cond = sync.NewCond(&q.mu)
-	started := make(chan struct{})
 	go func() {
-		defer close(q.done)
-		q.gid = goid()
-		close(started)
 		for {
 			q.mu.Lock()
 			for len(q.q) == 0 && !q.closed {
 				q.cond.Wait()
 			}
-			if len(q.q) == 0 {
+			if q.closed {
 				q.mu.Unlock()
-				return // closed, and all delivered
+				return
 			}
 			e := q.q[0]
 			q.q = q.q[1:]
@@ -127,7 +117,6 @@ func newQueue(l Listener) *queue {
 			l.OnEvent(e.Kind, e.Group, e.Author, int64(e.Seq))
 		}
 	}()
-	<-started
 	return q
 }
 
@@ -140,35 +129,15 @@ func (q *queue) add(e app.Event) {
 	}
 }
 
-// close ends the queue once what it holds is delivered, waiting for that
-// (up to drainWait) unless it's called from the Listener itself, which
-// would wait on itself.
+// close drops what the Listener hasn't taken, so no OnEvent starts after
+// it returns. It never waits on the Listener: one may be calling Close,
+// or waiting on a thread that is.
 func (q *queue) close() {
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.closed = true
+	q.q = nil
 	q.cond.Signal()
-	q.mu.Unlock()
-	if goid() == q.gid {
-		return
-	}
-	select {
-	case <-q.done:
-	case <-time.After(drainWait):
-	}
-}
-
-// goid is the calling goroutine's ID, read from its stack header
-// ("goroutine N [..."): Go has no other way to ask, and it's read only
-// when a queue starts and closes.
-func goid() uint64 {
-	var buf [64]byte
-	b := buf[:runtime.Stack(buf[:], false)]
-	b = bytes.TrimPrefix(b, []byte("goroutine "))
-	if i := bytes.IndexByte(b, ' '); i > 0 {
-		b = b[:i]
-	}
-	n, _ := strconv.ParseUint(string(b), 10, 64)
-	return n
 }
 
 // testHook adjusts the app.Config, for tests on loopback.
@@ -224,19 +193,20 @@ func Open(o *Options, l Listener) (*Client, error) {
 }
 
 // Close stops every group, saving its state, and the network. Calls under
-// way end with code closed. Events already queued reach the Listener
-// before it returns (up to 5 seconds), and none after, unless the
-// Listener itself called it. A second Close returns the first's result. An
+// way end with code closed. Events the Listener hasn't taken are dropped:
+// no OnEvent starts once Close returns, though one under way may finish.
+// Close never waits on the Listener, which may call it. A second Close
+// returns the first's result. An
 // error here is a failure to shut down cleanly (a group not saved, say),
 // never code closed.
 func (c *Client) Close() error {
 	c.once.Do(func() {
 		c.cancel()
+		if c.events != nil {
+			c.events.close() // first: the groups are going, and calls from OnEvent would say closed
+		}
 		if err := c.a.Close(); err != nil {
 			c.err = coded(CodeOther, err)
-		}
-		if c.events != nil {
-			c.events.close()
 		}
 	})
 	return c.err
@@ -461,8 +431,8 @@ func (c *Client) Messages(group string) (string, error) {
 // It writes a temporary file beside out, synced, and renames it into
 // place, so a fetch cut short leaves neither a partial file nor a
 // clobbered one; a new file is private to the app (0600), a replaced one
-// keeps its mode. A temporary file a killed fetch left is removed by the
-// next fetch into out. An author or file ID that isn't one is code
+// keeps its mode. A temporary file a killed fetch left (the app killed
+// mid-fetch, say) is removed by the next fetch into out. An author or file ID that isn't one is code
 // invalid; a file no member announced, code not_found.
 func (c *Client) Fetch(group, author, fileID, out string) error {
 	g, err := c.group(group)
@@ -481,11 +451,24 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	defer func() { _ = r.Close() }()
 	dir := filepath.Dir(out)
 	prefix := "." + shorten(filepath.Base(out), 100) + "." // room for the rest under NAME_MAX
-	clearStale(dir, prefix)
+	c.fmu.Lock()
+	clearStale(dir, prefix, c.fetching)
 	tmp, err := os.CreateTemp(dir, prefix+"*"+fetchSuffix)
+	if err == nil {
+		if c.fetching == nil {
+			c.fetching = map[string]bool{}
+		}
+		c.fetching[tmp.Name()] = true
+	}
+	c.fmu.Unlock()
 	if err != nil {
 		return coded(CodeInvalid, err)
 	}
+	defer func() {
+		c.fmu.Lock()
+		delete(c.fetching, tmp.Name())
+		c.fmu.Unlock()
+	}()
 	_, err = io.Copy(tmp, r)
 	if err == nil {
 		err = tmp.Sync() // on disk before the rename can replace a good file
@@ -510,14 +493,10 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 // fetchSuffix marks Fetch's temporary files, for the next to clear.
 const fetchSuffix = ".fetching"
 
-// staleAfter is how long a temporary file goes unwritten before Fetch
-// takes it for a killed fetch's: one under way keeps writing.
-const staleAfter = time.Minute
-
 // clearStale removes the temporary files killed fetches into the same
-// name left in dir: exactly prefix, CreateTemp's digits, fetchSuffix, and
-// unwritten for staleAfter, so another fetch's under way is kept.
-func clearStale(dir, prefix string) {
+// name left in dir: exactly prefix, CreateTemp's digits and fetchSuffix,
+// and not one of this Client's fetches under way (live).
+func clearStale(dir, prefix string, live map[string]bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -531,8 +510,8 @@ func clearStale(dir, prefix string) {
 		if mid, ok = strings.CutSuffix(mid, fetchSuffix); !ok || mid == "" || strings.Trim(mid, "0123456789") != "" {
 			continue
 		}
-		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && time.Since(fi.ModTime()) > staleAfter {
-			_ = os.Remove(filepath.Join(dir, name))
+		if p := filepath.Join(dir, name); !live[p] && e.Type().IsRegular() {
+			_ = os.Remove(p)
 		}
 	}
 }
