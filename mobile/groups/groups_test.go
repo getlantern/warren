@@ -212,8 +212,12 @@ func TestTwoPhones(t *testing.T) {
 	// A killed fetch's temporary file, and another name's.
 	stale := filepath.Join(filepath.Dir(out), ".got.jpg.123"+fetchSuffix)
 	other := filepath.Join(filepath.Dir(out), ".got.jpg.x7"+fetchSuffix)
+	old := time.Now().Add(-2 * freshFor)
 	for _, p := range []string{stale, other} {
 		if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, old, old); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -415,9 +419,16 @@ func TestClearStaleKeepsLive(t *testing.T) {
 	live := filepath.Join(dir, ".f.1"+fetchSuffix)
 	locked := filepath.Join(dir, ".f.3"+fetchSuffix)
 	dead := filepath.Join(dir, ".f.2"+fetchSuffix)
-	for _, p := range []string{live, dead, locked} {
+	fresh := filepath.Join(dir, ".f.4"+fetchSuffix) // made, not yet locked
+	old := time.Now().Add(-2 * freshFor)
+	for _, p := range []string{live, dead, locked, fresh} {
 		if err := os.WriteFile(p, nil, 0o600); err != nil {
 			t.Fatal(err)
+		}
+		if p != fresh {
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	// Another process's fetch, standing in: locks are per open file.
@@ -435,6 +446,9 @@ func TestClearStaleKeepsLive(t *testing.T) {
 	}
 	if _, err := os.Stat(locked); err != nil {
 		t.Errorf("another process's live fetch's file was removed: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("a file just made (not yet locked) was removed: %v", err)
 	}
 	if _, err := os.Stat(dead); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a killed fetch's file is still there: %v", err)
@@ -462,6 +476,10 @@ func TestFetchDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = tmp.Close()
+	old := time.Now().Add(-2 * freshFor) // past the grace, so only the live set keeps it
+	if err := os.Chtimes(tmp.Name(), old, old); err != nil {
+		t.Fatal(err)
+	}
 	clearStale(fetchDir("./f"), ".f.", map[string]bool{tmp.Name(): true})
 	if _, err := os.Stat(tmp.Name()); err != nil {
 		t.Fatalf("a live fetch's file was removed through another spelling of its directory: %v", err)

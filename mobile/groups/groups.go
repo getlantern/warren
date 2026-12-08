@@ -535,10 +535,16 @@ func fetchDir(out string) string {
 // fetchSuffix marks Fetch's temporary files, for the next to clear.
 const fetchSuffix = ".fetching"
 
+// freshFor is how long clearStale leaves a temporary file just written,
+// whatever its lock: another process's fetch makes its file a moment
+// before it locks it.
+const freshFor = 30 * time.Second
+
 // clearStale removes the temporary files killed fetches into the same
 // name left in dir: exactly prefix, CreateTemp's digits and fetchSuffix,
-// not one of this Client's fetches under way (live), and not locked by a
-// fetch under way in another process.
+// not one of this Client's fetches under way (live), not locked by a
+// fetch under way in another process, and not written in the last
+// freshFor (another process's, made but not yet locked).
 func clearStale(dir, prefix string, live map[string]bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -555,6 +561,9 @@ func clearStale(dir, prefix string, live map[string]bool) {
 		}
 		p := filepath.Join(dir, name)
 		if live[p] || !e.Type().IsRegular() {
+			continue
+		}
+		if fi, err := e.Info(); err != nil || time.Since(fi.ModTime()) < freshFor {
 			continue
 		}
 		f, err := openShared(p) // removable while held, on Windows too
