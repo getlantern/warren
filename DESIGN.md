@@ -1185,8 +1185,9 @@ and carrier allocator. The design therefore splits measurement in two:
 
 ## Next steps
 
-The plan, in order of what unblocks what. Four tracks; A is the main
-line, B runs alongside it, C waits on device time, D is maintenance.
+The plan, in order of what unblocks what. Five tracks; A is the main
+line, B runs alongside it, C waits on device time, D is maintenance, E
+makes the overlay support itself.
 
 **A. Private groups** (`docs/groups-design.md`, *Phasing*)
 
@@ -1544,6 +1545,36 @@ median, and 8 was chosen for its query cost, so B has no step planned.
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
 `Rebind`), then measure `phys_footprint` and `RLIMIT_NOFILE` on a device.
 Needs device time and changes in those repos.
+
+**E. Self-supporting overlay: automatic promotion to router.** Today a
+device runs read-only, and the overlay's holders and routers are nodes
+someone set up (`groupdemo -router`). HyperDHT, whose signaling this
+follows, has no such class: every peer starts ephemeral and becomes a
+persistent node, routing and holding records for everyone, once it shows
+it's reachable. Warren should too, so desktops on open networks, servers
+and phones with real IPv6 carry the overlay, and only bootstrap nodes are
+fixed. In stages, each its own PR:
+
+1. **Evidence** (`dht`, built): `Node.Reachability` reports the external
+   address a quorum of distinct peers reflect (BEP 42: at least three, and
+   two thirds of reflections) and the queries from addresses we never sent
+   to, the sign of an inbound path. A read-only node is never referred, so
+   it gets none: the evidence comes from trying.
+2. **Swap** (`driver`, `dht`): replace a family's node with one of another
+   config (an ID valid for the external address under BEP 42 and the
+   community tag, read-only off), carrying its routing contacts, listeners
+   and owned records over, and back. The hard part: listeners re-sign and
+   republish under the new node, and signaling sessions in flight finish.
+3. **Policy** (`endpoint`): try routing once the external address has a
+   quorum and has held (mapping endpoint-independent, as `natprobe`
+   classifies it), as any libtorrent node joining from a new network would
+   (indistinguishable on the wire); keep it if unsolicited queries arrive
+   within a window, else go back to read-only. Go back too on a network
+   change, an address change, or failures (`health`).
+4. **Opt-in per device** (`group/app`, `mobile/groups`, `cmd/groupdemo`):
+   on by default on desktops and servers; on phones only on unmetered
+   networks and charging, as the OS allows, since routing costs battery
+   and traffic.
 
 **D. Maintenance**: field-validate stall detection's 1 s ack grace on
 phones, and rebind debounce, once C gives real-network data; signaling's

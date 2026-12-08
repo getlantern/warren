@@ -190,6 +190,13 @@ type Node struct {
 	rtt         rttEstimator // answered queries' round trips, for the short timeout
 	iso         isolation
 	reflections []Reflection
+	// contacted is the destinations we sent to, the most recent
+	// maxContacted in contactedOrder; a query from elsewhere is unsolicited
+	// (Reachability).
+	contacted       map[netip.AddrPort]bool
+	contactedOrder  []netip.AddrPort
+	unsolicited     int
+	lastUnsolicited time.Time
 
 	sends  []Send
 	events []Event
@@ -334,6 +341,7 @@ func (n *Node) send(now time.Time, to netip.AddrPort, q string, a krpc.Args, t *
 	t.to, t.sent = to, now
 	t.tracked = n.primary.contains(to) || n.main.contains(to)
 	n.noteDestination(to)
+	n.noteContacted(to)
 	n.txns[tid] = t
 	a.ID = n.cfg.ID
 	var tb [2]byte
@@ -771,6 +779,7 @@ func (n *Node) lookupReply(now time.Time, l *lookup, from netip.AddrPort, m *krp
 }
 
 func (n *Node) handleQuery(now time.Time, from netip.AddrPort, q *krpc.Msg) {
+	n.noteQuery(now, from) // read-only too: the evidence for routing
 	if n.handleSignal(now, from, q) {
 		if !n.cfg.ReadOnly {
 			r := krpc.Msg{T: q.T, Y: krpc.Response, IP: from, V: n.cfg.Version, R: krpc.Return{ID: n.cfg.ID, P: int(from.Port())}}
