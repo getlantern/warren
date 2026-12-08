@@ -68,6 +68,7 @@ func sameBlob(t *testing.T, a, b content.Store, blob content.Blob) bool {
 // published after the stream opened: the publisher's Advertise is how it
 // learns of it.
 func TestContentFetch(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -96,7 +97,7 @@ func TestContentFetch(t *testing.T) {
 
 // TestContentNeedsMember: a content stream from a caller known only by a
 // sync key (no member's key) is refused.
-func TestContentNeedsMember(t *testing.T) {
+func TestContentNeedsMember(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -143,6 +144,7 @@ func TestContentNeedsMember(t *testing.T) {
 // TestContentFallsBackToSuperseded: a member still on the secret a rekey
 // superseded is reached for content under it, as a call reaches it.
 func TestContentFallsBackToSuperseded(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -162,6 +164,7 @@ func TestContentFallsBackToSuperseded(t *testing.T) {
 // TestRemovedMemberContentClosed: removing a member closes its content
 // streams.
 func TestRemovedMemberContentClosed(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -190,6 +193,7 @@ func TestRemovedMemberContentClosed(t *testing.T) {
 // TestContentOutlastsSession: a content stream isn't ended by the session
 // timeout, and a group session runs alongside it.
 func TestContentOutlastsSession(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.joinWith(t, host(t, seed), x.m1, x.r, func(c *Config) { c.SessionTimeout = time.Second })
@@ -214,7 +218,7 @@ func TestContentOutlastsSession(t *testing.T) {
 // TestServedConnectionsLeaveNothing: a served connection's transport
 // goroutines end with it, not with the host. (hysteria2 keeps a watcher per
 // authenticated connection until its context ends.)
-func TestServedConnectionsLeaveNothing(t *testing.T) {
+func TestServedConnectionsLeaveNothing(t *testing.T) { // not parallel: it reads every goroutine's stack
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -241,6 +245,7 @@ func TestServedConnectionsLeaveNothing(t *testing.T) {
 // outranks it (both ends order them alike), and the one it replaces is
 // closed.
 func TestContentRank(t *testing.T) {
+	t.Parallel()
 	m := me(3)
 	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
@@ -277,6 +282,7 @@ func (c *closeRecorder) Close() error { c.closed = true; return nil }
 // TestNoContentAfterLeave: once the group has left the host (a failed Join
 // included), no content stream is kept.
 func TestNoContentAfterLeave(t *testing.T) {
+	t.Parallel()
 	m := me(3)
 	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
@@ -290,6 +296,7 @@ func TestNoContentAfterLeave(t *testing.T) {
 // members, either way and twice the same way, leave one kept, the same at
 // both ends, which carries a fetch.
 func TestConcurrentContentStreams(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -321,6 +328,7 @@ func TestConcurrentContentStreams(t *testing.T) {
 // announcement held) is advertised to open content streams all the same:
 // a stream can outlast the pause.
 func TestHeldBlobAdvertised(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	x.admins(t)
 	f, err := x.r.Fold()
@@ -360,6 +368,7 @@ func TestHeldBlobAdvertised(t *testing.T) {
 // its place until that one is done, even once its context ends, so a
 // stream after it can't reach the hub while the first still might.
 func TestReplacementWaitsThroughCancel(t *testing.T) {
+	t.Parallel()
 	m := me(3)
 	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	n.roles.Store(&rolesView{roles: map[keys.PublicKey]roster.Role{m.Public(): roster.Member}})
@@ -393,6 +402,7 @@ func TestReplacementWaitsThroughCancel(t *testing.T) {
 // TestContentOpenOnce: openContent with a stream kept with the member
 // already doesn't dial another.
 func TestContentOpenOnce(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)
@@ -412,6 +422,7 @@ func TestContentOpenOnce(t *testing.T) {
 // TestDroppedStreamWaitedFor: a member's next stream after one dropped (its
 // member left the roster, say) waits for the dropped one's hub session.
 func TestDroppedStreamWaitedFor(t *testing.T) {
+	t.Parallel()
 	m := me(3)
 	n := &Node{cfg: Config{Me: me(2)}, contents: map[keys.PublicKey]*contentSlot{}, draining: map[keys.PublicKey]*contentSlot{}}
 	roles := map[keys.PublicKey]roster.Role{m.Public(): roster.Member}
@@ -436,6 +447,7 @@ func TestDroppedStreamWaitedFor(t *testing.T) {
 // that outlived the session timeout is open hears of it promptly: the
 // stream's close isn't lost to the connection's teardown.
 func TestRemovedPastSessionTimeout(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.joinWith(t, host(t, seed), x.owner, x.r, func(c *Config) { c.SessionTimeout = time.Second })
@@ -463,6 +475,7 @@ func TestRemovedPastSessionTimeout(t *testing.T) {
 // while it waited for the one before it doesn't reach the hub. (n has no
 // hub: reaching it panics.)
 func TestReplacedWhileWaitingStaysOff(t *testing.T) {
+	t.Parallel()
 	for _, how := range []string{"replaced", "left"} {
 		t.Run(how, func(t *testing.T) {
 			m := me(3)
@@ -500,7 +513,7 @@ func TestReplacedWhileWaitingStaysOff(t *testing.T) {
 
 // TestRefusalsDontKeepConnection: content streams refused one after another
 // on a connection don't put off its end: it's fixed when first asked for.
-func TestRefusalsDontKeepConnection(t *testing.T) {
+func TestRefusalsDontKeepConnection(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	a := x.join(t, host(t, seed), x.m1, x.r)

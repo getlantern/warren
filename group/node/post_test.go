@@ -100,6 +100,7 @@ func ops(t *testing.T, n *Node) int {
 // TestPostAppends: unpaused, posts go straight onto the member's own log,
 // chained.
 func TestPostAppends(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
 	if n.Paused() {
@@ -119,7 +120,7 @@ func TestPostAppends(t *testing.T) {
 // TestPausedPostsFlushAfterRekey: while the roster calls for a rekey, posts
 // are held, then appended in order under the corrective rekey's epoch
 // once it arrives; past MaxQueued, a post is refused.
-func TestPausedPostsFlushAfterRekey(t *testing.T) {
+func TestPausedPostsFlushAfterRekey(t *testing.T) { // not parallel: it sets the package-level MaxQueued
 	x := newGroup(t)
 	x.admins(t)
 	if err := x.expose(x.r); err != nil {
@@ -175,6 +176,7 @@ func TestPausedPostsFlushAfterRekey(t *testing.T) {
 // owner's or admin's node writes the corrective rekey on its next Tick,
 // once; a member's doesn't, and stays paused.
 func TestAdminCorrectsOnTick(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	a := x.admins(t)
 	f, err := x.r.Fold()
@@ -236,6 +238,7 @@ func TestAdminCorrectsOnTick(t *testing.T) {
 // TestAdminJoiningExposedCorrects: an admin's node joining an exposed
 // roster corrects it straight away (Join ticks).
 func TestAdminJoiningExposedCorrects(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	x.admins(t)
 	if err := x.expose(x.r); err != nil {
@@ -257,6 +260,7 @@ func TestAdminJoiningExposedCorrects(t *testing.T) {
 // holds no key for the current epoch, though nothing calls for a rekey, so
 // its posts are held until a deliver brings the key.
 func TestPostWithoutEpochKeyQueues(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	a := x.admins(t)
 	k := me(6)
@@ -301,6 +305,7 @@ func TestPostWithoutEpochKeyQueues(t *testing.T) {
 // TestPostRefusals: a mirror's post is refused, and a post goes in behind
 // anything held.
 func TestPostRefusals(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	mirror := me(7)
 	if _, err := (&roster.Writer{R: x.r, Me: x.owner}).Add(mirror.Public(), "mirror", roster.Mirror, keys.PublicKey{}); err != nil {
@@ -335,6 +340,7 @@ func TestPostRefusals(t *testing.T) {
 // TestPausedMemberTickDoesntWait: a paused member's node has no rekey to
 // write, so its Tick doesn't wait for the group.
 func TestPausedMemberTickDoesntWait(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	x.admins(t)
 	if err := x.expose(x.r); err != nil {
@@ -369,6 +375,7 @@ func TestPausedMemberTickDoesntWait(t *testing.T) {
 // while paused for the owner's rekey is held, then flushed under it, and
 // later posts append, with no fork.
 func TestPostAfterEpochStopsCounting(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	a := x.admins(t)
 	if err := x.expose(x.r); err != nil {
@@ -446,6 +453,7 @@ func TestPostAfterEpochStopsCounting(t *testing.T) {
 // it, though this member holds the epoch key; one announced after, under
 // the owner's rekey, is found.
 func TestWithheldAnnouncement(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	a := x.admins(t)
 	if err := x.expose(x.r); err != nil {
@@ -511,6 +519,7 @@ func TestWithheldAnnouncement(t *testing.T) {
 // later posts (ErrHeldFailed) rather than piling them up behind it, until
 // TakeHeld hands it over.
 func TestHeldFailureSurfaces(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
 	ctx := context.Background()
@@ -534,6 +543,7 @@ func TestHeldFailureSurfaces(t *testing.T) {
 // TestLeaveDoesntFlush: Leave's own refresh leaves held posts to the
 // caller, even once they could be appended.
 func TestLeaveDoesntFlush(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
 	n.mu.Lock()
@@ -556,6 +566,7 @@ func TestLeaveDoesntFlush(t *testing.T) {
 // TestPostOnForkedOwnLog: a forked own log refuses posts as forked, not as
 // stalled.
 func TestPostOnForkedOwnLog(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
 	ctx := context.Background()
@@ -588,6 +599,7 @@ func TestPostOnForkedOwnLog(t *testing.T) {
 // one) refuse posts: the next entry after the head would fork against
 // them.
 func TestPostPastGapInOwnLog(t *testing.T) {
+	t.Parallel()
 	for _, skip := range []int{1, 0} { // a gap after the head, or no head yet
 		t.Run(fmt.Sprintf("missing-%d", skip+1), func(t *testing.T) { postPastGap(t, skip) })
 	}
@@ -631,6 +643,7 @@ func postPastGap(t *testing.T, skip int) {
 // the removal. Peers keep the dropped entries, so posting at the shortened
 // head would fork the log: Post refuses until they're back.
 func TestPostAfterCutStopsCounting(t *testing.T) {
+	t.Parallel()
 	for _, gap := range []bool{false, true} {
 		t.Run(fmt.Sprintf("gap=%v", gap), func(t *testing.T) { postAfterCut(t, gap) })
 	}
@@ -727,6 +740,7 @@ func postAfterCut(t *testing.T, gap bool) {
 // EndRestore lands the held post at 4, with no fork. Unrestored, the same
 // post would fork the log at 2.
 func TestRestoredNodeWaitsToSign(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -807,6 +821,7 @@ func TestRestoredNodeWaitsToSign(t *testing.T) {
 // under an invite it restored (an approval signs an add), and an admin's
 // node writes no corrective rekey for an exposed roster.
 func TestRestoredNodeDefersSigning(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

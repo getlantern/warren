@@ -41,6 +41,7 @@ var joinCfg = Config{CallTimeout: 3 * time.Second, SessionTimeout: 15 * time.Sec
 // it, and the newcomer then reaches the owner as a member, under its own
 // rendezvous key.
 func TestJoinByInvite(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -84,6 +85,7 @@ func TestJoinByInvite(t *testing.T) {
 // TestRejoinByInvite: a member rejoins on a new host through an invite and
 // gets a working node.
 func TestRejoinByInvite(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -106,6 +108,7 @@ func TestRejoinByInvite(t *testing.T) {
 // TestJoinRefusals: a wrong invite secret reaches no listener; an expired
 // invite and a declined request are refused, writing nothing.
 func TestJoinRefusals(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	var clock atomic.Int64 // UnixNano, read by the serving goroutine
@@ -166,6 +169,7 @@ func TestJoinRefusals(t *testing.T) {
 // next period's blinded keys, rotates with the clock, and is dropped past
 // its retry grace.
 func TestInviteListenerRotates(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	now := time.Now()
@@ -221,6 +225,7 @@ func TestInviteListenerRotates(t *testing.T) {
 
 // TestLeave: a node that leaves is routed nothing and drops its listeners.
 func TestLeave(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -249,6 +254,7 @@ func TestLeave(t *testing.T) {
 // ahead of the admin's still reaches the invite's listener, by trying the
 // next and the previous period's keys.
 func TestJoinAcrossPeriodBoundary(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	// One fixed instant, mid-period, for the admin and both joiners, so the
@@ -279,6 +285,7 @@ func TestJoinAcrossPeriodBoundary(t *testing.T) {
 // TestStalledInviteCaller: a caller on an invite listener that never
 // finishes its request doesn't take the group: members still sync.
 func TestStalledInviteCaller(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -329,6 +336,7 @@ func TestStalledInviteCaller(t *testing.T) {
 // TestSlowApproval: a join whose Approve takes longer than the idle bound
 // (twice CallTimeout) but within SessionTimeout still completes.
 func TestSlowApproval(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -353,6 +361,7 @@ func TestSlowApproval(t *testing.T) {
 // TestNothingBeginsAfterLeave: once a node has left, a Do or session
 // refuses, so the roster and logs stay the caller's.
 func TestNothingBeginsAfterLeave(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	n := x.join(t, host(t, seed), x.owner, x.r)
@@ -373,6 +382,7 @@ func TestNothingBeginsAfterLeave(t *testing.T) {
 // TestJoinFromHints: a joiner whose host has never bootstrapped finds the
 // admin through the invite's hints alone.
 func TestJoinFromHints(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -395,6 +405,7 @@ func TestJoinFromHints(t *testing.T) {
 // TestNoListenersAfterLeave: Tick and Invite after Leave refuse, adding no
 // listeners to a node the host no longer routes.
 func TestNoListenersAfterLeave(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	n := x.join(t, host(t, seed), x.owner, x.r)
@@ -427,6 +438,7 @@ func TestNoListenersAfterLeave(t *testing.T) {
 // TestRejoinKeepsLogs: a member that rejoins with its logs keeps its own
 // entries, so its log carries on rather than restarting.
 func TestRejoinKeepsLogs(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -463,6 +475,7 @@ func TestRejoinKeepsLogs(t *testing.T) {
 // TestRejoinAfterRekey: a member rejoining after a rekey gets a node on the
 // new group secret, and reaches a current member with it.
 func TestRejoinAfterRekey(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	if _, err := (&roster.Writer{R: x.r, Me: x.owner}).Rekey(); err != nil {
@@ -504,6 +517,7 @@ func TestRejoinAfterRekey(t *testing.T) {
 // admin hasn't seen, and its saved logs an entry under that epoch; the
 // rejoin merges the saved roster, so the entry survives.
 func TestRejoinMergesSavedRoster(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -567,6 +581,7 @@ func TestRejoinMergesSavedRoster(t *testing.T) {
 // removal, unseen by the admin, refuses the rejoin rather than make a node
 // off the roster.
 func TestRejoinRefusedBySavedRemoval(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -598,6 +613,7 @@ func TestRejoinRefusedBySavedRemoval(t *testing.T) {
 // listeners, Invite returns the invite with the error, holding it so Tick
 // can retry.
 func TestInvitePartlyListened(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -627,6 +643,7 @@ func TestInvitePartlyListened(t *testing.T) {
 // TestApprovalPastSessionTimeout: an approval that outlives the session
 // commits nothing, even if it then says yes, and frees the group.
 func TestApprovalPastSessionTimeout(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -662,6 +679,7 @@ func TestApprovalPastSessionTimeout(t *testing.T) {
 // TestJoinIgnoresSavedState: JoinByInvite fills the roster and logs from
 // the answer, whatever cfg held (here, another group's).
 func TestJoinIgnoresSavedState(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x, y := newGroup(t), newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -686,6 +704,7 @@ func TestJoinIgnoresSavedState(t *testing.T) {
 // so a joiner given the new secret reaches it (once, before nodes followed
 // a rekey, such an admin had to refuse joins).
 func TestAdminFollowsRekey(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -728,6 +747,7 @@ func TestAdminFollowsRekey(t *testing.T) {
 // TestApproveRunsWithGroupFree: while Approve decides, the group is free,
 // so members still sync; the join completes once it says yes.
 func TestApproveRunsWithGroupFree(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -780,6 +800,7 @@ func TestApproveRunsWithGroupFree(t *testing.T) {
 // TestDoAfterContextEnds: a Do whose context ended doesn't run its
 // callback, and a left node's Call returns ErrLeft.
 func TestDoAfterContextEnds(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	n := x.join(t, host(t, seed), x.owner, x.r)
@@ -802,6 +823,7 @@ func TestDoAfterContextEnds(t *testing.T) {
 // TestRetryNotPutToApprove: a joiner retrying after a lost answer gets the
 // roster again without the app being asked to approve it a second time.
 func TestRetryNotPutToApprove(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -838,6 +860,7 @@ func TestRetryNotPutToApprove(t *testing.T) {
 // isn't asked) but whose final check passes is refused, not admitted
 // without approval.
 func TestApprovalFailsClosed(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -892,6 +915,7 @@ func TestApprovalFailsClosed(t *testing.T) {
 // TestServeOptions: a second client on the same endpoint connection here
 // would lose its packets to the first whatever the server does.)
 func TestInviteCallerTransportLimits(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	owner := x.join(t, host(t, seed), x.owner, x.r)
@@ -942,6 +966,7 @@ func TestInviteCallerTransportLimits(t *testing.T) {
 // Member and invite sessions serve with these options: one QUIC
 // connection, maxStreams streams.
 func TestServeOptions(t *testing.T) {
+	t.Parallel()
 	o := serveOptions([]byte("secret-secret-secret"))
 	if o.MaxStreams != maxStreams || !o.SingleConn {
 		t.Fatalf("serveOptions: MaxStreams %d, SingleConn %v; want %d, true", o.MaxStreams, o.SingleConn, maxStreams)
@@ -953,6 +978,7 @@ func TestServeOptions(t *testing.T) {
 // a removed member holding an old link can't locate the issuer through it.
 // An invite issued after the removal is listened for as usual.
 func TestRemovalStopsInviteListener(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -994,6 +1020,7 @@ func TestRemovalStopsInviteListener(t *testing.T) {
 // written concurrently with its own admission, say) still drops the
 // invites it killed when the session or Do ends, not at the next rekey.
 func TestKilledInviteDroppedWithoutRekey(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -1023,6 +1050,7 @@ func TestKilledInviteDroppedWithoutRekey(t *testing.T) {
 // An invite whose record no longer counts (a concurrent demotion of its
 // issuer drops it from the fold) admits no one, and isn't listened for.
 func TestUncountedInviteDropped(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -1051,6 +1079,7 @@ func TestUncountedInviteDropped(t *testing.T) {
 // A killed invite is refused at once, even while its listener lingers
 // because removing it failed: no caller is authorized or served under it.
 func TestKilledInviteRefusedBeforeCleanup(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 6)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -1097,7 +1126,7 @@ func TestKilledInviteRefusedBeforeCleanup(t *testing.T) {
 
 // TestJoinSessionEndsAtDeadline: a join session ends at its invite's retry
 // deadline, though CallTimeout and SessionTimeout would hold it longer.
-func TestJoinSessionEndsAtDeadline(t *testing.T) {
+func TestJoinSessionEndsAtDeadline(t *testing.T) { // not parallel: it bounds a wall-clock time tightly
 	seed := network(t, 10)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -1178,6 +1207,7 @@ func (s stallReads) Read([]byte) (int, error) {
 // the group: the add is committed, Do runs and another joiner is answered
 // meanwhile, and another session for its key is refused until it ends.
 func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	c := copyRoster(t, x.r)
@@ -1187,11 +1217,13 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	// Folding and sending 1.4 MB of operations is CPU-bound: its limits
+	// scale under the race detector.
+	ctx, cancel := context.WithTimeout(context.Background(), raceScale(90*time.Second))
 	defer cancel()
 	h := host(t, seed)
 	o, err := h.Join(ctx, Config{Me: x.owner, Group: x.g, Roster: c, Logs: memberlogSet(t, c),
-		CallTimeout: 5 * time.Second, SessionTimeout: 60 * time.Second})
+		CallTimeout: raceScale(5 * time.Second), SessionTimeout: raceScale(60 * time.Second)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1205,7 +1237,7 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 	}
 	// A single Connect waits for the listener's record, as in
 	// TestStalledInviteCaller.
-	eventually(t, "the invite's listener was never published", func() bool {
+	eventuallyFor(t, raceScale(10*time.Second), "the invite's listener was never published", func() bool {
 		var ok bool
 		h.Endpoint().DHT().Inspect(ctx, func(d *dht.Node) { ok = len(d.HoldersFor(listener)) > 0 })
 		return ok
@@ -1232,8 +1264,8 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 	go func() {
 		_, _ = join.Join(ctx, stallReads{stream, stalled}, join.JoinConfig{Invite: issued.Invite, Me: joiner, Name: "slow", Secret: conn.Secret})
 	}()
-	eventually(t, "the group stayed held while a joiner didn't read its answer", func() bool {
-		dctx, dcancel := context.WithTimeout(ctx, time.Second)
+	eventuallyFor(t, raceScale(10*time.Second), "the group stayed held while a joiner didn't read its answer", func() bool {
+		dctx, dcancel := context.WithTimeout(ctx, raceScale(time.Second))
 		defer dcancel()
 		added := false
 		err := o.Do(dctx, func(r *roster.Roster, _ *memberlog.Set) error {
@@ -1243,15 +1275,16 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 		})
 		return err == nil && added
 	})
+	slowCfg := Config{CallTimeout: raceScale(joinCfg.CallTimeout), SessionTimeout: raceScale(joinCfg.SessionTimeout)}
 	// A second session for the same key is refused while the first is
 	// under way, so stalled sessions are bounded by the keys that can pass
 	// the proofs. (Three calls: the endpoint takes three a minute from one
 	// address, and every host here is on 127.0.0.1.)
-	if _, err := host(t, seed).JoinByInvite(ctx, issued.Invite, joiner, "slow", joinCfg); err == nil {
+	if _, err := host(t, seed).JoinByInvite(ctx, issued.Invite, joiner, "slow", slowCfg); err == nil {
 		t.Fatal("a second session for a key with one under way was answered")
 	}
 	// Another joiner isn't held up by it.
-	other, err := host(t, seed).JoinByInvite(ctx, issued.Invite, me(58), "other", joinCfg)
+	other, err := host(t, seed).JoinByInvite(ctx, issued.Invite, me(58), "other", slowCfg)
 	if err != nil {
 		t.Fatalf("another joiner while one stalled: %v", err)
 	}
@@ -1261,6 +1294,7 @@ func TestSlowJoinerDoesntHoldGroup(t *testing.T) {
 // TestStartJoin: one join session per member key at a time, claimable
 // again once it ends.
 func TestStartJoin(t *testing.T) {
+	t.Parallel()
 	var n Node
 	a, b := me(60).Public(), me(61).Public()
 	if !n.startJoin(a) || n.startJoin(a) || !n.startJoin(b) {
@@ -1276,6 +1310,7 @@ func TestStartJoin(t *testing.T) {
 // the stream open still holds its key's claim, so a second session for the
 // key is refused until the stream is let go.
 func TestKeyClaimHeldWithStream(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	h := host(t, seed)
@@ -1385,6 +1420,7 @@ func (s *memInvites) load(t *testing.T, k keys.PublicKey) *join.Issued {
 // before the receipt, the retry is refused. The invite is deleted from the
 // store once past its deadline.
 func TestReceiptSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	var clock atomic.Int64 // mid-period, as in TestJoinRefusals
@@ -1457,6 +1493,7 @@ func (s *memInvites) holds(k keys.PublicKey) bool {
 // or listened for; one whose deletion fails past its deadline is kept, and
 // deleted at a later Tick.
 func TestInviteStoreFailures(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	var clock atomic.Int64
@@ -1510,6 +1547,7 @@ func TestInviteStoreFailures(t *testing.T) {
 // TestRestoreOverfull: restoring more invites than the listener table
 // holds doesn't fail the join; those that fit are listened for.
 func TestRestoreOverfull(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	c := copyRoster(t, x.r)
@@ -1545,6 +1583,7 @@ func TestRestoreOverfull(t *testing.T) {
 // TestRestoreCancelled: restoring takes the invites back even when the
 // join's context has ended, so Tick can listen for them.
 func TestRestoreCancelled(t *testing.T) {
+	t.Parallel()
 	seed := network(t, 10)
 	x := newGroup(t)
 	c := copyRoster(t, x.r)
@@ -1574,9 +1613,13 @@ func TestRestoreCancelled(t *testing.T) {
 // its record (one stored at a few nodes can be missed under load). A miss
 // reaches no one, so it costs none of the listener's inbound budget.
 func connectFound(ctx context.Context, h *Host, caller *keys.Identity, listener keys.PublicKey) (*endpoint.Conn, error) {
+	tries := 5
+	if raceEnabled {
+		tries = 25 // lookups are slower under the race detector: misses aren't proof of absence
+	}
 	for i := 0; ; i++ {
 		c, err := h.ep.Connect(ctx, keys.CryptoSigner(caller), listener)
-		if !errors.Is(err, dht.ErrNoRecord) || i == 4 {
+		if !errors.Is(err, dht.ErrNoRecord) || i == tries-1 {
 			return c, err
 		}
 		select {
@@ -1590,6 +1633,7 @@ func connectFound(ctx context.Context, h *Host, caller *keys.Identity, listener 
 // TestInviteDead: a restored invite is dead when the fold fails (with no
 // result to read), its record is missing, or a removal killed it.
 func TestInviteDead(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	c := copyRoster(t, x.r)
 	is, _, err := join.Issue(&roster.Writer{R: c, Me: x.owner}, 1, time.Hour, nil, nil)

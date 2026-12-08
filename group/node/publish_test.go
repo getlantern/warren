@@ -103,6 +103,7 @@ func blobData(t *testing.T, n int) []byte {
 // TestPublishBlob: a published blob is announced in the member's log and
 // reads back from the store by its announcement.
 func TestPublishBlob(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
 	data := blobData(t, 3*content.DefaultPieceSize+17)
@@ -128,6 +129,7 @@ func TestPublishBlob(t *testing.T) {
 // order with posts, and appended with them after the corrective rekey;
 // TakeHeld would hand it over with its kind.
 func TestPublishBlobPaused(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	x.admins(t)
 	if err := x.expose(x.r); err != nil {
@@ -178,6 +180,7 @@ func TestPublishBlobPaused(t *testing.T) {
 // pieces; without a store, or with meta over content.MaxMeta, nothing is
 // sealed.
 func TestPublishBlobRefused(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	mirror := me(7)
 	if _, err := (&roster.Writer{R: x.r, Me: x.owner}).Add(mirror.Public(), "mirror", roster.Mirror, keys.PublicKey{}); err != nil {
@@ -218,6 +221,7 @@ func (deleteFails) Delete(content.ID) error { return errors.New("delete failed")
 // TestPublishBlobDeleteError: a refused blob the store can't delete comes
 // back named, with both errors.
 func TestPublishBlobDeleteError(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	mirror := me(7)
 	if _, err := (&roster.Writer{R: x.r, Me: x.owner}).Add(mirror.Public(), "mirror", roster.Mirror, keys.PublicKey{}); err != nil {
@@ -248,6 +252,7 @@ func (c *cancelAfter) Read(p []byte) (int, error) {
 // TestPublishBlobCancelled: a publish cancelled before or during sealing
 // stops and leaves nothing in the store.
 func TestPublishBlobCancelled(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	n := x.join(t, host(t, network(t, 5)), x.m1, x.r)
 	store := newRecordingStore()
@@ -274,6 +279,7 @@ func TestPublishBlobCancelled(t *testing.T) {
 // TestRepostBlob: a blob announcement TakeHeld hands over goes back as a
 // blob announcement through Repost, not as app data.
 func TestRepostBlob(t *testing.T) {
+	t.Parallel()
 	x := newGroup(t)
 	x.admins(t)
 	if err := x.expose(x.r); err != nil {
