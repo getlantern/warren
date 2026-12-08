@@ -65,7 +65,8 @@ func NewOptions(dir string) *Options { return &Options{Dir: dir} }
 
 // Listener is told what changes, one event at a time and in order, from
 // a goroutine of the Client's own: hand it to the UI thread. It may call
-// the Client, Close included. kind is one
+// the Client, Close included. One event already taken may still reach it
+// after Close returns (Close), so it should check its owner is alive. kind is one
 // of "message", "members", "withdrawn", "save-failed" (group/app's Event
 // kinds); author and seq are set for "message" and "withdrawn".
 type Listener interface {
@@ -129,9 +130,9 @@ func (q *queue) add(e app.Event) {
 	}
 }
 
-// close drops what the Listener hasn't taken, so no OnEvent starts after
-// it returns. It never waits on the Listener: one may be calling Close,
-// or waiting on a thread that is.
+// close drops what the Listener hasn't taken: past the one the worker may
+// have taken already, nothing more is delivered. It never waits on the
+// Listener: one may be calling Close, or waiting on a thread that is.
 func (q *queue) close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -193,8 +194,9 @@ func Open(o *Options, l Listener) (*Client, error) {
 }
 
 // Close stops every group, saving its state, and the network. Calls under
-// way end with code closed. Events the Listener hasn't taken are dropped:
-// no OnEvent starts once Close returns, though one under way may finish.
+// way end with code closed. Events the Listener hasn't taken are dropped;
+// at most one, already taken, may still be delivered (or be under way)
+// after Close returns, so a Listener should check its owner is alive.
 // Close never waits on the Listener, which may call it. A second Close
 // returns the first's result. An
 // error here is a failure to shut down cleanly (a group not saved, say),
@@ -449,7 +451,7 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 		return wrap(err)
 	}
 	defer func() { _ = r.Close() }()
-	dir := filepath.Dir(out)
+	dir := fetchDir(out)
 	prefix := "." + shorten(filepath.Base(out), 100) + "." // room for the rest under NAME_MAX
 	c.fmu.Lock()
 	clearStale(dir, prefix, c.fetching)
@@ -458,7 +460,7 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 		if c.fetching == nil {
 			c.fetching = map[string]bool{}
 		}
-		c.fetching[tmp.Name()] = true
+		c.fetching[tmp.Name()] = true // dir is clean, so as clearStale joins it
 	}
 	c.fmu.Unlock()
 	if err != nil {
@@ -488,6 +490,21 @@ func (c *Client) Fetch(group, author, fileID, out string) error {
 	}
 	syncDir(dir) // the rename durable
 	return nil
+}
+
+// fetchDir is out's directory in one spelling, for the temporary file and
+// the cleanup alike (CreateTemp doesn't clean "./", and a relative path or
+// a symlink is another), so a fetch's live file is known under any name
+// for out.
+func fetchDir(out string) string {
+	dir := filepath.Dir(out)
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			dir = real
+		}
+	}
+	return dir
 }
 
 // fetchSuffix marks Fetch's temporary files, for the next to clear.
@@ -561,9 +578,16 @@ func (c *Client) Sync(group string) error {
 	if err != nil {
 		return err
 	}
+	if err := c.ctx.Err(); err != nil {
+		return coded(CodeClosed, errors.New("closed")) // SyncAll of a lone member wouldn't notice
+	}
 	ctx, cancel := c.call()
 	defer cancel()
-	return wrap(g.Node().SyncAll(ctx))
+	err = g.Node().SyncAll(ctx)
+	if err != nil && c.ctx.Err() != nil {
+		return coded(CodeClosed, err) // Close raced it: the node says it left
+	}
+	return wrap(err)
 }
 
 func seconds(n int64, def time.Duration) time.Duration {

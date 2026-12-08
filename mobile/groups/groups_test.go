@@ -279,6 +279,7 @@ func TestErrorCodes(t *testing.T) {
 	}
 	_, err = c.Create("after")
 	check("Create after Close", err, CodeClosed)
+	check("Sync of a lone member after Close", c.Sync(gid), CodeClosed)
 
 	if got := ErrCode("no code here"); got != CodeOther {
 		t.Errorf("ErrCode of an uncoded message = %s", got)
@@ -397,5 +398,32 @@ func TestClearStaleKeepsLive(t *testing.T) {
 	}
 	if _, err := os.Stat(dead); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a killed fetch's file is still there: %v", err)
+	}
+}
+
+// TestFetchDir: every spelling of out's directory (bare name, absolute,
+// through a symlink) is one, and CreateTemp's name in it is the one
+// clearStale joins, so a live fetch's file is kept from another's cleanup.
+func TestFetchDir(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	t.Chdir(dir)
+	want := fetchDir(filepath.Join(dir, "f"))
+	for _, out := range []string{"f", "./f", filepath.Join(link, "f")} {
+		if got := fetchDir(out); got != want {
+			t.Errorf("fetchDir(%q) = %s, want %s", out, got, want)
+		}
+	}
+	tmp, err := os.CreateTemp(fetchDir("f"), ".f.*"+fetchSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tmp.Close()
+	clearStale(fetchDir("./f"), ".f.", map[string]bool{tmp.Name(): true})
+	if _, err := os.Stat(tmp.Name()); err != nil {
+		t.Fatalf("a live fetch's file was removed through another spelling of its directory: %v", err)
 	}
 }
