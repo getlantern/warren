@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -351,13 +352,25 @@ func (s *session) messages(ctx context.Context) error {
 	return nil
 }
 
+// fileName is a shared file's name from its meta: the demo app writes
+// {"name","type"} as JSON, groupdemo the bare name.
+func fileName(meta []byte) string {
+	var m struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(meta, &m) == nil && m.Name != "" {
+		return m.Name
+	}
+	return string(meta)
+}
+
 func describe(m app.Message) string {
 	if m.Withheld {
 		return fmt.Sprintf("%s #%d (withheld: its epoch stopped counting)", short(m.Author), m.Seq)
 	}
 	w := ""
 	if m.File != nil {
-		return fmt.Sprintf("%s #%d file %q %d bytes, id %s%s", short(m.Author), m.Seq, m.File.Meta, m.File.Size, short(m.File.ID), w)
+		return fmt.Sprintf("%s #%d file %q %d bytes, id %s%s", short(m.Author), m.Seq, fileName(m.File.Meta), m.File.Size, short(m.File.ID), w)
 	}
 	return fmt.Sprintf("%s #%d %s%s", short(m.Author), m.Seq, printable(string(m.Text)), w)
 }
