@@ -132,6 +132,7 @@ const help = `commands:
   sync                        sync with every member now, not at the next round
   fetch AUTHOR FILE OUT       fetch a shared file (ID prefixes) into OUT
   endrestore                  end a restore once caught up (see messages)
+  status                      this device's role for the overlay
   quit                        close and exit
 `
 
@@ -156,6 +157,8 @@ func (s *session) do(ctx context.Context, line string) (bool, error) {
 		s.out.printf("%s", help)
 	case "quit", "exit":
 		return true, nil
+	case "status":
+		s.out.printf("role: %v\n", a.Role())
 	case "groups":
 		s.list()
 	case "create":

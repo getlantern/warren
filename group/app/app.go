@@ -179,6 +179,10 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 	return a, nil
 }
 
+// Role is what this device's DHT node does for its overlay: read-only,
+// trying routing, or routing (endpoint.Config.Promote).
+func (a *App) Role() endpoint.Role { return a.host.Endpoint().Role() }
+
 // LoadErrors lists the groups Open couldn't start, and why: their state is
 // kept, for a later Open to try again.
 func (a *App) LoadErrors() []error {

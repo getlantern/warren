@@ -1,6 +1,7 @@
 package dht
 
 import (
+	"container/list"
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
@@ -184,12 +185,21 @@ type Node struct {
 	// destOrder numbers destinations in first-contact order, for NAT
 	// analysis; bounded like reflections.
 	destOrder   map[netip.AddrPort]int
+	destQueue   []netip.AddrPort // destOrder's keys, oldest first
+	destNext    int
 	rotated     time.Time
 	nextMaint   time.Time
 	health      health
 	rtt         rttEstimator // answered queries' round trips, for the short timeout
 	iso         isolation
 	reflections []Reflection
+	// contacted is the maxContacted destinations most recently sent to; a
+	// query from elsewhere is unsolicited (Reachability).
+	contacted       map[netip.AddrPort]*list.Element // by peerKey
+	contactedOrder  *list.List                       // least recently sent to first
+	unsolicited     int
+	unsolicitedFrom map[netip.AddrPort]bool // by peerKey
+	lastUnsolicited time.Time
 
 	sends  []Send
 	events []Event
@@ -334,6 +344,7 @@ func (n *Node) send(now time.Time, to netip.AddrPort, q string, a krpc.Args, t *
 	t.to, t.sent = to, now
 	t.tracked = n.primary.contains(to) || n.main.contains(to)
 	n.noteDestination(to)
+	n.noteContacted(to)
 	n.txns[tid] = t
 	a.ID = n.cfg.ID
 	var tb [2]byte
@@ -771,6 +782,7 @@ func (n *Node) lookupReply(now time.Time, l *lookup, from netip.AddrPort, m *krp
 }
 
 func (n *Node) handleQuery(now time.Time, from netip.AddrPort, q *krpc.Msg) {
+	n.noteQuery(now, from) // read-only too: the evidence for routing
 	if n.handleSignal(now, from, q) {
 		if !n.cfg.ReadOnly {
 			r := krpc.Msg{T: q.T, Y: krpc.Response, IP: from, V: n.cfg.Version, R: krpc.Return{ID: n.cfg.ID, P: int(from.Port())}}
@@ -1264,25 +1276,46 @@ func (n *Node) noteDestination(to netip.AddrPort) {
 	if n.destOrder == nil {
 		n.destOrder = map[netip.AddrPort]int{}
 	}
-	if _, ok := n.destOrder[to]; !ok && len(n.destOrder) < 4*maxReflections {
-		n.destOrder[to] = len(n.destOrder)
+	if _, ok := n.destOrder[to]; ok {
+		return
 	}
+	// Numbered on, the oldest forgotten past the bound: the order is the
+	// NAT's allocation sequence, which goes on as reflections roll.
+	if len(n.destQueue) >= 4*maxReflections {
+		delete(n.destOrder, n.destQueue[0])
+		n.destQueue = n.destQueue[1:]
+	}
+	n.destOrder[to] = n.destNext
+	n.destNext++
+	n.destQueue = append(n.destQueue, to)
 }
 
 // reflect records one observation per destination, ordered by mapping
-// creation rather than reply arrival.
+// creation rather than reply arrival: the newest maxReflections, the
+// oldest dropped, so they follow the network a device is on even when
+// nothing tells it it moved (Reachability, NAT analysis).
 func (n *Node) reflect(from, mapped netip.AddrPort, now time.Time) {
-	if !mapped.IsValid() || len(n.reflections) >= maxReflections {
+	if !mapped.IsValid() {
 		return
-	}
-	for _, r := range n.reflections {
-		if r.From == from {
-			return // a reused mapping adds no allocation information
-		}
 	}
 	order, ok := n.destOrder[from]
 	if !ok {
 		order = -1
+	}
+	for i, r := range n.reflections {
+		if r.From == from {
+			if r.Mapped == mapped {
+				return // a reused mapping adds no allocation information
+			}
+			// It sees us elsewhere now (we moved, or the NAT remapped): its
+			// newest word counts, but not as an allocation at its old order.
+			n.reflections = slices.Delete(n.reflections, i, i+1)
+			order = -1
+			break
+		}
+	}
+	if len(n.reflections) >= maxReflections {
+		n.reflections = slices.Delete(n.reflections, 0, 1)
 	}
 	n.reflections = append(n.reflections, Reflection{From: from, Mapped: mapped, At: now, Order: order})
 }

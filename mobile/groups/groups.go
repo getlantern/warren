@@ -59,6 +59,12 @@ type Options struct {
 	// TickMillis, SyncMillis: how often groups tick and sync (group/app's
 	// Tick and Sync).
 	TickMillis, SyncMillis int64
+	// Promote lets the device route for the overlay once it shows it's
+	// reachable (Role): on a desktop, say, or a phone on an unmetered
+	// network and charging: routing costs traffic and battery (a router
+	// also relays others' connections, bounded). It holds for the Client's
+	// life: to change it, Close and Open again.
+	Promote bool
 	// CallSeconds bounds each call but Open, Share and Fetch (2 minutes if
 	// zero); TransferSeconds bounds Share and Fetch, which take as long as
 	// a file does (10 minutes if zero; a Fetch waiting on another of the
@@ -228,7 +234,7 @@ func Open(o *Options, l Listener) (*Client, error) {
 		Dir: o.Dir,
 		// Read-only: the ID isn't checked against an address, so any one
 		// tagged for the community works.
-		Endpoint: endpoint.Config{DHT: dht.Config{ID: k.Tag(id), Community: &k, ReadOnly: true}},
+		Endpoint: endpoint.Config{DHT: dht.Config{ID: k.Tag(id), Community: &k, ReadOnly: true}, Promote: o.Promote},
 		Seeds:    seeds,
 		Tick:     time.Duration(o.TickMillis) * time.Millisecond,
 		Sync:     time.Duration(o.SyncMillis) * time.Millisecond,
@@ -334,6 +340,11 @@ func (c *Client) Groups() string {
 	})
 	return marshal(out)
 }
+
+// Role is what this device does for the overlay: "read-only", "trying"
+// (routing, until a peer it never contacted shows it's reachable) or
+// "router" (Options.Promote).
+func (c *Client) Role() string { return c.a.Role().String() }
 
 // LoadErrors lists, as a JSON array of strings, the groups Open couldn't
 // start and why; their state is kept for a later Open.

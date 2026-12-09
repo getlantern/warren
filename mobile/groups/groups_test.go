@@ -505,3 +505,26 @@ func TestKeyed(t *testing.T) {
 		t.Fatalf("%d entries left once unused", len(k.m))
 	}
 }
+
+// Options.Promote reaches the endpoint: a device whose address a quorum of
+// routers agree on tries routing, and Role says so.
+func TestPromoteRole(t *testing.T) {
+	loopback(t)
+	hook := testHook
+	testHook = func(c *app.Config) {
+		hook(c)
+		c.Endpoint.PromoteAfter, c.Endpoint.PromoteTrial, c.Endpoint.PromoteCheck = time.Millisecond, time.Minute, 50*time.Millisecond
+	}
+	seed := network(t, 8)
+	c, err := Open(&Options{Dir: t.TempDir(), Seeds: seed, Promote: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	eventually(t, "the device tries routing", func() bool { return c.Role() == "trying" || c.Role() == "router" })
+
+	plain, _ := open(t, t.TempDir(), seed)
+	if got := plain.Role(); got != "read-only" {
+		t.Fatalf("a device without Promote is %q", got)
+	}
+}

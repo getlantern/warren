@@ -1185,8 +1185,9 @@ and carrier allocator. The design therefore splits measurement in two:
 
 ## Next steps
 
-The plan, in order of what unblocks what. Four tracks; A is the main
-line, B runs alongside it, C waits on device time, D is maintenance.
+The plan, in order of what unblocks what. Five tracks; A is the main
+line, B runs alongside it, C waits on device time, D is maintenance, E
+makes the overlay support itself.
 
 **A. Private groups** (`docs/groups-design.md`, *Phasing*)
 
@@ -1544,6 +1545,53 @@ median, and 8 was chosen for its query cost, so B has no step planned.
 monitor to `CloseOldest`/`CloseAll`/`SetRefusing`, path monitor to
 `Rebind`), then measure `phys_footprint` and `RLIMIT_NOFILE` on a device.
 Needs device time and changes in those repos.
+
+**E. Self-supporting overlay: automatic promotion to router.** Today a
+device runs read-only, and the overlay's holders and routers are nodes
+someone set up (`groupdemo -router`). HyperDHT, whose signaling this
+follows, has no such class: every peer starts ephemeral and becomes a
+persistent node, routing and holding records for everyone, once it shows
+it's reachable. Warren should too, so desktops on open networks, servers
+and phones with real IPv6 carry the overlay, and only bootstrap nodes are
+fixed. In stages, each its own PR:
+
+1. **Evidence** (`dht`, built): `Node.Reachability` reports the external
+   address a quorum of distinct peers reflect (BEP 42: at least three, and
+   two thirds of reflections) and the queries from addresses we haven't
+   sent to recently (the 1024 most recent), the sign of an inbound path. A read-only node is never referred, so
+   it gets none: the evidence comes from trying.
+2. **Role change** (`dht`, `driver`, built): `Node.SetRole` changes a
+   node's ID and read-only setting in place, so its listeners (keys,
+   sessions) stay put: routing contacts refiled under the new ID (live
+   first, then cached, keeping their failures, up to what each bucket and
+   cache hold), queries in flight kept (the socket and address are the
+   same), listeners re-signed and republished at once as after a network
+   change;
+   demoted, it drops the records it held. `driver.Node.SetRole` runs it on
+   one family's node: each family has its own BEP 42 ID.
+3. **Policy** (`endpoint`, built): with `Config.Promote`, a read-only
+   endpoint's IPv4 node tries routing once a quorum agree on its external
+   address, steady for `PromoteAfter` behind endpoint-independent mapping
+   (`natprobe` on its reflections), under an ID valid for that address, as
+   any node joining from a new network would (indistinguishable on the
+   wire); it stays a router if a peer it never contacted queries it within
+   `PromoteTrial`, else goes back to read-only and backs off (a trial's
+   length, doubling to six hours). Promoted, it goes back when its address
+   changes or loses its quorum, or its mapping stops being endpoint-
+   independent (reflections keep the newest 64, so they follow a device
+   that moved with nothing telling it). Like every router it also relays
+   (peers pick relays among their routing contacts, with no way to tell a
+   non-relaying one), bounded by `MaxRelayPairs`; whether a device promotes
+   is the cost knob. `Promote` refuses `RelayOnly`. `Endpoint.Role`
+   reports it. IPv4 only for now.
+4. **Opt-in per device** (`group/app`, `mobile/groups`, `cmd/groupdemo`,
+   built): `cmd/groupdemo` promotes by default (`-promote`, a desktop
+   tool) and its `status` shows the role; `mobile/groups` takes
+   `Options.Promote` and reports `Client.Role`, for the app to set per
+   platform (on desktops; on phones only on unmetered networks and
+   charging, as the OS allows, since routing costs battery and traffic);
+   `App.Role` reports it. Next: the demo app on macOS sets it, and a
+   field run on a real network.
 
 **D. Maintenance**: field-validate stall detection's 1 s ack grace on
 phones, and rebind debounce, once C gives real-network data; signaling's

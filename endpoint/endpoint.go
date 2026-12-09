@@ -78,6 +78,20 @@ type Config struct {
 	// dropped. An in-memory key, an ed25519.PrivateKey or a blinded key
 	// from group/keys, never fails.
 	SignerFailed func(listener [32]byte, err error)
+	// Promote lets a read-only endpoint route and hold records for its
+	// overlay once it shows it's reachable (Role, promoter): its IPv4 node
+	// tries routing when a quorum of peers agree on its external address,
+	// steady for PromoteAfter (10 minutes if zero) behind endpoint-
+	// independent mapping, and keeps routing if queries from peers it never
+	// contacted arrive within PromoteTrial (15 minutes if zero). It looks
+	// every PromoteCheck (a minute if zero). A router also relays others'
+	// connections, as every overlay router does (peers choose relays among
+	// their routing contacts), up to the DHT's MaxRelayPairs at RelayRate:
+	// routing costs traffic and battery, so a phone should promote only on
+	// unmetered networks and charging. Promote can't go with RelayOnly,
+	// whose addresses a router would reveal.
+	Promote                                  bool
+	PromoteAfter, PromoteTrial, PromoteCheck time.Duration
 	// RelayOnly never reveals this endpoint's addresses to peers: every
 	// connection goes through a relay router.
 	RelayOnly bool
@@ -223,16 +237,17 @@ func parseResume(b []byte) (id [16]byte, seq uint64, ok bool) {
 // public keys (Listen, Accept) and connects to them (Connect). It is safe
 // for concurrent use.
 type Endpoint struct {
-	cfg     Config
-	node    *driver.Node
-	limiter inboundLimiter
-	accept  chan *Conn
-	slots   chan struct{}
-	done    chan struct{}
-	once    sync.Once
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	closed  bool // guards wg.Add for outbound Connects against Close's Wait
+	cfg      Config
+	node     *driver.Node
+	promoter *promoter // nil unless Config.Promote
+	limiter  inboundLimiter
+	accept   chan *Conn
+	slots    chan struct{}
+	done     chan struct{}
+	once     sync.Once
+	wg       sync.WaitGroup
+	mu       sync.Mutex
+	closed   bool // guards wg.Add for outbound Connects against Close's Wait
 	// stallWatching: watchStalls is running (under mu).
 	stallWatching bool
 	stallTimeout  atomic.Int64 // a time.Duration; read by the watcher
@@ -454,6 +469,23 @@ func New(cfg Config) (*Endpoint, error) {
 	if cfg.MaxPunchSockets == 0 {
 		cfg.MaxPunchSockets = defaultPunchSockets()
 	}
+	if cfg.PromoteAfter == 0 {
+		cfg.PromoteAfter = defaultPromoteAfter
+	}
+	if cfg.PromoteTrial == 0 {
+		cfg.PromoteTrial = defaultPromoteTrial
+	}
+	if cfg.PromoteCheck == 0 {
+		cfg.PromoteCheck = defaultPromoteCheck
+	}
+	if cfg.PromoteAfter < 0 || cfg.PromoteTrial < 0 || cfg.PromoteCheck < 0 {
+		return nil, errors.New("endpoint: PromoteAfter, PromoteTrial and PromoteCheck can't be negative")
+	}
+	if cfg.Promote {
+		if cfg.RelayOnly {
+			return nil, errors.New("endpoint: Promote reveals this endpoint's address, which RelayOnly mustn't")
+		}
+	}
 	var node *driver.Node
 	var err error
 	if cfg.DHTAddr6 != "" {
@@ -480,6 +512,10 @@ func New(cfg Config) (*Endpoint, error) {
 	e.stallTimeout.Store(int64(cfg.StallTimeout))
 	e.sockets.free = cfg.MaxPunchSockets
 	e.wg.Go(e.events)
+	if cfg.Promote && cfg.DHT.ReadOnly {
+		e.promoter = &promoter{e: e}
+		e.wg.Go(e.promoter.run)
+	}
 	return e, nil
 }
 
