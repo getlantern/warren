@@ -68,14 +68,21 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     DispatchQueue.main.async { [weak self] in self?.sink?(event) }
   }
 
-  // closeForQuit closes the client, if open, before the app exits, waiting
-  // at most a few seconds (an open under way holds lifecycle until it's
-  // done) so quitting never hangs; no open starts after it.
-  func closeForQuit() {
+  // closeForQuit closes the client, if open, then calls done on the main
+  // queue; no open starts after it. Close may take group/app's whole bound
+  // (drain, then each group's leave: about 85s at the defaults) before it
+  // saves, so done waits for it, but no longer than 90s: a stuck close
+  // mustn't keep the app from quitting.
+  func closeForQuit(done: @escaping () -> Void) {
     lock.lock()
     quitting = true
     lock.unlock()
-    let done = DispatchSemaphore(value: 0)
+    var answered = false // main queue only
+    let answer = {
+      if answered { return }
+      answered = true
+      done()
+    }
     DispatchQueue.global().async {
       self.lifecycle.lock()
       defer { self.lifecycle.unlock() }
@@ -84,9 +91,12 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       self.client = nil
       self.lock.unlock()
       try? c?.close()
-      done.signal()
+      DispatchQueue.main.async(execute: answer)
     }
-    _ = done.wait(timeout: .now() + 5)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 90) {
+      if !answered { NSLog("warren: quitting before the groups finished closing") }
+      answer()
+    }
   }
 
   private func current() -> GroupsClient? {
@@ -164,32 +174,49 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     }
   }
 
-  // shrinkImage is the macOS picker's missing maxWidth and imageQuality: a
-  // still image over 2400px on its longer side is scaled to that, decoded
-  // straight to the size (ImageIO's thumbnail), turned upright by its EXIF
-  // orientation and keeping its colour profile; a JPEG, or a PNG if it has
-  // transparency. Anything else (animated, smaller, unreadable) comes back
+  // shrinkImage is the macOS picker's missing maxWidth and imageQuality:
+  // every still image is re-encoded, scaled to 2400px on its longer side
+  // if larger (decoded at that size, by ImageIO's thumbnail), turned
+  // upright by its EXIF orientation, in sRGB (receivers that don't manage
+  // colour show it as meant) and without metadata (no location, whatever
+  // its size); a JPEG, or a PNG if a pixel is actually transparent. An
+  // animation (GIF, PNG or HEIC sequence) or an unreadable file comes back
   // as is.
   private func shrinkImage(_ path: String) -> String {
     let maxSide = 2400
-    let url = URL(fileURLWithPath: path)
-    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) == 1,
-          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-          let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
-          max(w, h) > maxSide else { return path }
+    guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+          let type = CGImageSourceGetType(src) as String? else { return path }
+    // Several images in a GIF, PNG or HEICS file are frames; in a JPEG or
+    // HEIC they're previews and gain maps, the first the photo.
+    if CGImageSourceGetCount(src) > 1, ["com.compuserve.gif", "public.png", "public.heics"].contains(type) {
+      return path
+    }
     let opts: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
       kCGImageSourceCreateThumbnailWithTransform: true,
       kCGImageSourceThumbnailMaxPixelSize: maxSide,
     ]
-    guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return path }
-    let alpha = (props[kCGImagePropertyHasAlpha] as? Bool) ?? false
-    let type = alpha ? "public.png" : "public.jpeg"
-    let out = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString + (alpha ? ".png" : ".jpg"))
-    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out) as CFURL, type as CFString, 1, nil)
+    guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary),
+          let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return path }
+    let w = thumb.width, h = thumb.height
+    guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: srgb,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+          let px = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return path }
+    ctx.draw(thumb, in: CGRect(x: 0, y: 0, width: w, height: h))
+    var clear = false // an alpha channel says nothing: a screenshot has one, all opaque
+    for i in stride(from: 3, to: w * h * 4, by: 4) where px[i] < 255 {
+      clear = true
+      break
+    }
+    guard let flat = ctx.makeImage() else { return path }
+    let out = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString + (clear ? ".png" : ".jpg"))
+    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out) as CFURL,
+                                                     (clear ? "public.png" : "public.jpeg") as CFString, 1, nil)
     else { return path }
-    CGImageDestinationAddImage(dest, thumb, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
-    return CGImageDestinationFinalize(dest) ? out : path
+    CGImageDestinationAddImage(dest, flat, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
+    if CGImageDestinationFinalize(dest) { return out }
+    try? FileManager.default.removeItem(atPath: out) // a partial file
+    return path
   }
 
   // excludeFromBackup keeps the groups directory out of iCloud and device

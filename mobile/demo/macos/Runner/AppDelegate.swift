@@ -8,9 +8,11 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   // Quitting is how a desktop app ends (a phone's is killed): the groups
-  // leave and save first.
-  override func applicationWillTerminate(_ notification: Notification) {
-    GroupsBridge.shared.closeForQuit()
+  // leave and save first, the app answering meanwhile (terminateLater),
+  // and it quits once they have.
+  override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    GroupsBridge.shared.closeForQuit { sender.reply(toApplicationShouldTerminate: true) }
+    return .terminateLater
   }
 
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {

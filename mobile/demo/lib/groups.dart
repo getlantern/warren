@@ -151,9 +151,10 @@ class Groups {
   /// until strangers show it's reachable) or "router". Only macOS promotes.
   Future<String> role() async => (await _call<String>('role')) ?? 'read-only';
 
-  /// On macOS (whose picker ignores maxWidth), a still photo over 2400px on
-  /// its longer side scaled to that, upright, as a JPEG (a PNG if it has
-  /// transparency) in a temporary file; the path unchanged otherwise.
+  /// On macOS (whose picker ignores maxWidth and imageQuality), a still
+  /// image re-encoded in a temporary file: at most 2400px on its longer
+  /// side, upright, sRGB, without metadata, a JPEG (a PNG if a pixel is
+  /// transparent). An animation or unreadable file's path comes back as is.
   Future<String> shrink(String path) async => (await _call<String>('shrink', {'path': path})) ?? path;
 
   Future<String> create(String name) async => (await _call<String>('create', {'name': name}))!;
