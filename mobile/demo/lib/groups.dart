@@ -147,6 +147,10 @@ class Groups {
   Future<List<String>> loadErrors() async =>
       (jsonDecode(await _call<String>('loadErrors') ?? '[]') as List).cast<String>();
 
+  /// What this device does for the overlay: "read-only", "trying" (routing,
+  /// until strangers show it's reachable) or "router". Only macOS promotes.
+  Future<String> role() async => (await _call<String>('role')) ?? 'read-only';
+
   Future<String> create(String name) async => (await _call<String>('create', {'name': name}))!;
 
   Future<String> join(String link, String name) async =>

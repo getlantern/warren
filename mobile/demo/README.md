@@ -35,6 +35,13 @@ Advanced, to change. To return to the build's default sooner, clear the
 app's data (on Android, its storage in Settings; on iOS, delete the app),
 which also deletes the device's groups and signing keys.
 
+The macOS app routes for the overlay once it shows it's reachable (the
+binding's `Options.Promote`): after its outside address has held for ten
+minutes behind a NAT that maps the same way to every peer, it tries routing,
+and stays a router if two strangers reach it within fifteen. The home
+screen's greeting says so ("trying to route", "routing for the overlay").
+Phones don't: routing costs traffic and battery.
+
 ## Building
 
 From `mobile/demo`:

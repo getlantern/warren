@@ -85,6 +85,9 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       guard let opts = GroupsNewOptions(s("dir")) else { throw bridgeError("invalid: no options") }
       opts.seeds = s("seeds")
       opts.community = s("community")
+      // A desktop routes for the overlay once it shows it's reachable:
+      // what promotion is for (a phone's traffic and battery are dearer).
+      opts.promote = true
       let c = try checked { GroupsOpen(opts, self, $0) }
       lock.lock()
       client = c
@@ -106,6 +109,7 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       return nil
     case "groups": return c.groups()
     case "loadErrors": return c.loadErrors()
+    case "role": return c.role()
     case "create": return try checked { c.create(s("name"), error: $0) }
     case "join": return try checked { c.join(s("link"), name: s("name"), error: $0) }
     case "invite": return try checked { c.invite(s("group"), uses: n("uses"), ttlSeconds: n("ttlSeconds"), error: $0) }
