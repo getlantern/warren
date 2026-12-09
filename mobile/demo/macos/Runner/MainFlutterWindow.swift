@@ -134,7 +134,7 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       return nil
     }
     if call.method == "shrink" {
-      guard let out = shrinkImage(s("path")) else { throw bridgeError("invalid: couldn't re-encode the image") }
+      guard let out = shrinkImage(s("path")) else { throw bridgeError("invalid: couldn't read or re-encode the image") }
       return out
     }
     guard let c = current() else { throw bridgeError("closed: not open") }
@@ -186,12 +186,13 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
   // thumbnail), turned upright by its EXIF orientation, converted to sRGB
   // (receivers that don't manage colour show it as meant) and without
   // metadata (no location, whatever its size); a JPEG, or a PNG if a pixel
-  // is actually transparent. An animation (a GIF, PNG, HEICS, WebP or AVIF
-  // sequence) or a file ImageIO doesn't know comes back as is; an image it
-  // can't decode or re-encode is nil, not sent with its metadata.
+  // is actually transparent. An animation (a GIF, PNG, HEICS, WebP, AVIF or
+  // JPEG XL sequence) or a file ImageIO doesn't know comes back as is; an
+  // image it can't read or re-encode is nil, not sent with its metadata.
   private func shrinkImage(_ path: String) -> String? {
     let maxSide = 2400
-    let sequences: Set = ["com.compuserve.gif", "public.png", "public.heics", "org.webmproject.webp", "public.avis"]
+    let sequences: Set = ["com.compuserve.gif", "public.png", "public.heics", "org.webmproject.webp", "public.avis",
+                          "public.avif", "public.jpeg-xl"]
     guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
           let type = CGImageSourceGetType(src) as String? else { return path }
     let count = CGImageSourceGetCount(src)
@@ -216,7 +217,14 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       clear = true
       break
     }
-    guard let image = ctx.makeImage() else { return nil }
+    guard var image = ctx.makeImage() else { return nil }
+    if clear { // a PNG keeps its depth: 8 bits, as the JPEG gets, not twice the size
+      guard let ctx8 = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: srgb,
+                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+      ctx8.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+      guard let image8 = ctx8.makeImage() else { return nil }
+      image = image8
+    }
     let out = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString + (clear ? ".png" : ".jpg"))
     guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out) as CFURL,
                                                      (clear ? "public.png" : "public.jpeg") as CFString, 1, nil)
