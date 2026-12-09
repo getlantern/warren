@@ -156,3 +156,33 @@ func TestReflectionsRefreshed(t *testing.T) {
 		}
 	}
 }
+
+// One host answering on three ports is one vote: it can't make a quorum
+// alone.
+func TestReachabilityOneVotePerHost(t *testing.T) {
+	n := New(Config{ID: outsiderID(rng(70)), Rand: rng(71)})
+	liar := netip.MustParseAddr("192.0.2.66")
+	for port := uint16(1); port <= 3; port++ {
+		n.reflect(netip.AddrPortFrom(liar, port), netip.MustParseAddrPort("203.0.113.7:4000"), t0)
+	}
+	if r := n.Reachability(); r.External.IsValid() || r.Reflections != 1 {
+		t.Fatalf("one host on three ports: external %v of %d reflectors; want none of 1", r.External, r.Reflections)
+	}
+}
+
+// Destinations are numbered on past the bound, so reflections keep their
+// allocation order as they roll.
+func TestDestinationOrderRolls(t *testing.T) {
+	n := New(Config{ID: outsiderID(rng(72)), Rand: rng(73)})
+	last := netip.AddrPort{}
+	for i := 0; i < 5*maxReflections; i++ {
+		last = netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}), 1)
+		n.noteDestination(last)
+	}
+	if got := n.destOrder[last]; got != 5*maxReflections-1 {
+		t.Fatalf("the newest destination is number %d, want %d", got, 5*maxReflections-1)
+	}
+	if len(n.destOrder) > 4*maxReflections {
+		t.Fatalf("%d destinations numbered, want at most %d", len(n.destOrder), 4*maxReflections)
+	}
+}

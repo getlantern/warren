@@ -18,8 +18,8 @@ type Reachability struct {
 	// all reflections, so a lone liar or a dual-homed host's mix doesn't
 	// decide it. Invalid without a quorum.
 	External netip.Addr
-	// Votes is how many reflections named External; Reflections how many
-	// there are in all.
+	// Votes is how many reflectors (by IP, or address when Unrestricted)
+	// named External; Reflections how many reflectors there are in all.
 	Votes, Reflections int
 	// Unsolicited counts queries from IPs we haven't sent to recently, and
 	// UnsolicitedSources the distinct IPs they came from (to maxContacted),
@@ -40,13 +40,20 @@ const (
 
 // Reachability reports the node's reachability evidence (Reachability).
 func (n *Node) Reachability() Reachability {
-	r := Reachability{Reflections: len(n.reflections), Unsolicited: n.unsolicited, UnsolicitedSources: len(n.unsolicitedFrom), LastUnsolicited: n.lastUnsolicited}
-	votes := map[netip.Addr]int{}
+	r := Reachability{Unsolicited: n.unsolicited, UnsolicitedSources: len(n.unsolicitedFrom), LastUnsolicited: n.lastUnsolicited}
+	// One vote per reflector (its newest word): one host answering on many
+	// ports mustn't make a quorum alone.
+	word := map[netip.AddrPort]netip.Addr{}
 	for _, ref := range n.reflections {
-		votes[ref.Mapped.Addr().Unmap()]++
+		word[n.peerKey(ref.From)] = ref.Mapped.Addr().Unmap()
+	}
+	r.Reflections = len(word)
+	votes := map[netip.Addr]int{}
+	for _, a := range word {
+		votes[a]++
 	}
 	for a, v := range votes {
-		if v >= minExternalVotes && 3*v >= 2*len(n.reflections) && v > r.Votes {
+		if v >= minExternalVotes && 3*v >= 2*r.Reflections && v > r.Votes {
 			r.External, r.Votes = a, v
 		}
 	}
@@ -101,4 +108,10 @@ func (n *Node) peerKey(a netip.AddrPort) netip.AddrPort {
 		return netip.AddrPortFrom(ip, a.Port())
 	}
 	return netip.AddrPortFrom(ip, 0)
+}
+
+// resetUnsolicited starts the unsolicited evidence over: a role change asks
+// whether strangers reach the node now.
+func (n *Node) resetUnsolicited() {
+	n.unsolicited, n.unsolicitedFrom, n.lastUnsolicited = 0, nil, time.Time{}
 }

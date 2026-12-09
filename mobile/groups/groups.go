@@ -61,8 +61,8 @@ type Options struct {
 	TickMillis, SyncMillis int64
 	// Promote lets the device route for the overlay once it shows it's
 	// reachable (Role): on a desktop, say, or a phone on an unmetered
-	// network and charging; routing costs traffic and battery (a promoted
-	// device doesn't relay others' connections). It holds for the Client's
+	// network and charging: routing costs traffic and battery (a router
+	// also relays others' connections, bounded). It holds for the Client's
 	// life: to change it, Close and Open again.
 	Promote bool
 	// CallSeconds bounds each call but Open, Share and Fetch (2 minutes if

@@ -1579,9 +1579,11 @@ fixed. In stages, each its own PR:
    length, doubling to six hours). Promoted, it goes back when its address
    changes or loses its quorum, or its mapping stops being endpoint-
    independent (reflections keep the newest 64, so they follow a device
-   that moved with nothing telling it). A promoted node doesn't relay
-   others' connections unless `PromoteRelay` is set, and `Promote` refuses
-   `RelayOnly`. `Endpoint.Role` reports it. IPv4 only for now.
+   that moved with nothing telling it). Like every router it also relays
+   (peers pick relays among their routing contacts, with no way to tell a
+   non-relaying one), bounded by `MaxRelayPairs`; whether a device promotes
+   is the cost knob. `Promote` refuses `RelayOnly`. `Endpoint.Role`
+   reports it. IPv4 only for now.
 4. **Opt-in per device** (`group/app`, `mobile/groups`, `cmd/groupdemo`,
    built): `cmd/groupdemo` promotes by default (`-promote`, a desktop
    tool) and its `status` shows the role; `mobile/groups` takes

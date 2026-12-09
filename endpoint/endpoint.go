@@ -84,12 +84,13 @@ type Config struct {
 	// steady for PromoteAfter (10 minutes if zero) behind endpoint-
 	// independent mapping, and keeps routing if queries from peers it never
 	// contacted arrive within PromoteTrial (15 minutes if zero). It looks
-	// every PromoteCheck (a minute if zero). Routing costs traffic and
-	// battery: a phone should promote only on unmetered networks. A
-	// promoted node doesn't relay others' connections, which costs far
-	// more, unless PromoteRelay is set. Promote can't go with RelayOnly,
+	// every PromoteCheck (a minute if zero). A router also relays others'
+	// connections, as every overlay router does (peers choose relays among
+	// their routing contacts), up to the DHT's MaxRelayPairs at RelayRate:
+	// routing costs traffic and battery, so a phone should promote only on
+	// unmetered networks and charging. Promote can't go with RelayOnly,
 	// whose addresses a router would reveal.
-	Promote, PromoteRelay                    bool
+	Promote                                  bool
 	PromoteAfter, PromoteTrial, PromoteCheck time.Duration
 	// RelayOnly never reveals this endpoint's addresses to peers: every
 	// connection goes through a relay router.
@@ -483,9 +484,6 @@ func New(cfg Config) (*Endpoint, error) {
 	if cfg.Promote {
 		if cfg.RelayOnly {
 			return nil, errors.New("endpoint: Promote reveals this endpoint's address, which RelayOnly mustn't")
-		}
-		if !cfg.PromoteRelay {
-			cfg.DHT.DisableRelay = true // routing yes; carrying strangers' traffic only if asked
 		}
 	}
 	var node *driver.Node

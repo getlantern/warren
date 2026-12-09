@@ -185,6 +185,8 @@ type Node struct {
 	// destOrder numbers destinations in first-contact order, for NAT
 	// analysis; bounded like reflections.
 	destOrder   map[netip.AddrPort]int
+	destQueue   []netip.AddrPort // destOrder's keys, oldest first
+	destNext    int
 	rotated     time.Time
 	nextMaint   time.Time
 	health      health
@@ -1274,9 +1276,18 @@ func (n *Node) noteDestination(to netip.AddrPort) {
 	if n.destOrder == nil {
 		n.destOrder = map[netip.AddrPort]int{}
 	}
-	if _, ok := n.destOrder[to]; !ok && len(n.destOrder) < 4*maxReflections {
-		n.destOrder[to] = len(n.destOrder)
+	if _, ok := n.destOrder[to]; ok {
+		return
 	}
+	// Numbered on, the oldest forgotten past the bound: the order is the
+	// NAT's allocation sequence, which goes on as reflections roll.
+	if len(n.destQueue) >= 4*maxReflections {
+		delete(n.destOrder, n.destQueue[0])
+		n.destQueue = n.destQueue[1:]
+	}
+	n.destOrder[to] = n.destNext
+	n.destNext++
+	n.destQueue = append(n.destQueue, to)
 }
 
 // reflect records one observation per destination, ordered by mapping

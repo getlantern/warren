@@ -15,7 +15,9 @@ var ErrNotMember = errors.New("dht: the ID doesn't carry the community's tag")
 // reachable node promoted to route and hold records for the overlay, or one
 // demoted back (Reachability). Its routing contacts are refiled under the
 // new ID, its listeners kept, re-signed and republished, as after a network
-// change. Queries in flight go on: the socket and address are the same, so
+// change, and its unsolicited evidence (Reachability) starts over, a trial
+// counting only what comes after. Queries in flight go on: the socket and
+// address are the same, so
 // their replies and tokens still hold. Demoted, it drops the records it
 // held, which a read-only node doesn't; their owners republish them
 // elsewhere.
@@ -28,6 +30,7 @@ func (n *Node) SetRole(now time.Time, id krpc.NodeID, readOnly bool) error {
 		return ErrNotMember
 	}
 	n.cfg.ID, n.cfg.ReadOnly = id, readOnly
+	n.resetUnsolicited() // evidence for this role, from here
 	n.main = refile(n.main, id)
 	n.primary = n.main
 	if n.comm != nil {

@@ -83,21 +83,10 @@ func TestPromoteLapses(t *testing.T) {
 	}
 }
 
-// Promote refuses RelayOnly, whose addresses a router would reveal, and a
-// promoting endpoint doesn't relay unless PromoteRelay asks it to.
+// Promote refuses RelayOnly, whose addresses a router would reveal.
 func TestPromoteConfig(t *testing.T) {
 	if _, err := New(Config{DHT: member(true), DHTAddr: "127.0.0.1:0", Promote: true, RelayOnly: true}); err == nil {
 		t.Fatal("Promote with RelayOnly was accepted")
-	}
-	for _, relay := range []bool{false, true} {
-		e, err := New(Config{DHT: member(true), DHTAddr: "127.0.0.1:0", Promote: true, PromoteRelay: relay})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := e.cfg.DHT.DisableRelay; got == relay {
-			t.Errorf("PromoteRelay %v: DisableRelay %v", relay, got)
-		}
-		e.Close()
 	}
 }
 

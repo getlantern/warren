@@ -3,6 +3,7 @@ package dht
 import (
 	"crypto/ed25519"
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -132,5 +133,22 @@ func TestSetRoleRepublishesListeners(t *testing.T) {
 		if old, ok := before[tg]; ok && seq <= old {
 			t.Fatalf("record %x still at seq %d after the role change (was %d)", tg[:4], seq, old)
 		}
+	}
+}
+
+// A role change starts the unsolicited evidence over: a trial counts only
+// what comes after it.
+func TestSetRoleResetsUnsolicited(t *testing.T) {
+	r := rng(100)
+	n := New(Config{ID: outsiderID(r), Rand: rng(101), ReadOnly: true})
+	n.HandlePacket(t0, netip.MustParseAddrPort("198.51.100.1:1"), pingFrom(t, 1))
+	if n.Reachability().UnsolicitedSources != 1 {
+		t.Fatal("setup: no unsolicited source counted")
+	}
+	if err := n.SetRole(t0, outsiderID(r), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.Reachability(); got.Unsolicited != 0 || got.UnsolicitedSources != 0 {
+		t.Fatalf("after a role change: %d from %d sources, want none", got.Unsolicited, got.UnsolicitedSources)
 	}
 }

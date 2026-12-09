@@ -73,7 +73,6 @@ type promoter struct {
 	ext        netip.Addr // the address it's steady at, or promoted for
 	extSince   time.Time
 	trialStart time.Time
-	baseline   int // distinct unsolicited sources when the trial began
 	backoff    time.Duration
 	nextTry    time.Time
 }
@@ -131,13 +130,13 @@ func (p *promoter) step(now time.Time) {
 		if p.e.node.SetRole(ctx, "udp4", p.routerID(p.ext), false) != nil {
 			return
 		}
-		p.trialStart, p.baseline = now, r.UnsolicitedSources
+		p.trialStart = now // SetRole started the unsolicited evidence over
 		p.role.Store(int32(RoleTrying))
 	case RoleTrying:
 		switch {
 		case r.External != p.ext || !eim: // moved, or a NAT that maps per destination now
 			p.demote(ctx, now, false) // moved: not a failed trial
-		case r.UnsolicitedSources >= p.baseline+minTrialSources:
+		case r.UnsolicitedSources >= minTrialSources:
 			p.backoff = 0
 			p.role.Store(int32(RoleRouter))
 		case now.Sub(p.trialStart) >= cfg.PromoteTrial:
