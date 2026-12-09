@@ -203,10 +203,18 @@ class _ChatScreenState extends State<ChatScreen> {
       var path = picked.path, name = picked.name;
       if (Platform.isMacOS) {
         final shrunk = await api.shrink(path);
-        if (shrunk != path) (path, name) = (shrunk, '${name.replaceFirst(RegExp(r'\.[^.]*$'), '')}.jpg');
+        if (shrunk != path) {
+          path = shrunk;
+          name = name.replaceFirst(RegExp(r'\.[^.]*$'), '') + shrunk.substring(shrunk.lastIndexOf('.'));
+        }
       }
-      claim = await _claimNext();
-      final shared = await api.share(gid, path, name: name, type: mimeOf(name));
+      final ({String id, bool queued}) shared;
+      try {
+        claim = await _claimNext();
+        shared = await api.share(gid, path, name: name, type: mimeOf(name));
+      } finally {
+        if (path != picked.path) File(path).delete().ignore(); // the shrunk copy: the binding stored its own
+      }
       claim = null;
       if (shared.queued) _note('Held: it goes out once the group may post again.');
       await refresh();

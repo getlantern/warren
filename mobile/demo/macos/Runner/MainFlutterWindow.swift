@@ -30,6 +30,7 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
   // client, and an open after close must wait for Dir to be let go.
   private let lifecycle = NSLock()
   private var client: GroupsClient?
+  private var quitting = false // guarded by lock: closeForQuit ran
   private var sink: FlutterEventSink?
 
   func attach(_ messenger: FlutterBinaryMessenger) {
@@ -67,15 +68,25 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     DispatchQueue.main.async { [weak self] in self?.sink?(event) }
   }
 
-  // closeForQuit closes the client, if open, before the app exits.
+  // closeForQuit closes the client, if open, before the app exits, waiting
+  // at most a few seconds (an open under way holds lifecycle until it's
+  // done) so quitting never hangs; no open starts after it.
   func closeForQuit() {
-    lifecycle.lock()
-    defer { lifecycle.unlock() }
     lock.lock()
-    let c = client
-    client = nil
+    quitting = true
     lock.unlock()
-    try? c?.close()
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+      self.lifecycle.lock()
+      defer { self.lifecycle.unlock() }
+      self.lock.lock()
+      let c = self.client
+      self.client = nil
+      self.lock.unlock()
+      try? c?.close()
+      done.signal()
+    }
+    _ = done.wait(timeout: .now() + 5)
   }
 
   private func current() -> GroupsClient? {
@@ -92,6 +103,10 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       lifecycle.lock()
       defer { lifecycle.unlock() }
       if current() != nil { return nil }
+      lock.lock()
+      let quit = quitting
+      lock.unlock()
+      if quit { throw bridgeError("closed: quitting") }
       excludeFromBackup(s("dir"))
       guard let opts = GroupsNewOptions(s("dir")) else { throw bridgeError("invalid: no options") }
       opts.seeds = s("seeds")
@@ -150,28 +165,31 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
   }
 
   // shrinkImage is the macOS picker's missing maxWidth and imageQuality: a
-  // photo over 2400px a side becomes a JPEG at that size, written beside
-  // the temporary files; anything else (or unreadable) comes back as is.
+  // still image over 2400px on its longer side is scaled to that, decoded
+  // straight to the size (ImageIO's thumbnail), turned upright by its EXIF
+  // orientation and keeping its colour profile; a JPEG, or a PNG if it has
+  // transparency. Anything else (animated, smaller, unreadable) comes back
+  // as is.
   private func shrinkImage(_ path: String) -> String {
-    let maxSide = 2400.0
-    guard let img = NSImage(contentsOfFile: path),
-          let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return path }
-    let w = Double(cg.width), h = Double(cg.height)
-    if max(w, h) <= maxSide { return path }
-    let scale = maxSide / max(w, h)
-    let size = NSSize(width: (w * scale).rounded(), height: (h * scale).rounded())
-    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
-                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return path }
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    NSGraphicsContext.current?.imageInterpolation = .high
-    NSImage(cgImage: cg, size: size).draw(in: NSRect(origin: .zero, size: size))
-    NSGraphicsContext.restoreGraphicsState()
-    guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) else { return path }
-    let out = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString + ".jpg")
-    do { try jpeg.write(to: URL(fileURLWithPath: out)) } catch { return path }
-    return out
+    let maxSide = 2400
+    let url = URL(fileURLWithPath: path)
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) == 1,
+          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+          let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
+          max(w, h) > maxSide else { return path }
+    let opts: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: maxSide,
+    ]
+    guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return path }
+    let alpha = (props[kCGImagePropertyHasAlpha] as? Bool) ?? false
+    let type = alpha ? "public.png" : "public.jpeg"
+    let out = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString + (alpha ? ".png" : ".jpg"))
+    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out) as CFURL, type as CFString, 1, nil)
+    else { return path }
+    CGImageDestinationAddImage(dest, thumb, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
+    return CGImageDestinationFinalize(dest) ? out : path
   }
 
   // excludeFromBackup keeps the groups directory out of iCloud and device
