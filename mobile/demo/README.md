@@ -9,7 +9,7 @@ channel (`MainActivity.kt`, `AppDelegate.swift`, `lib/groups.dart`).
 Devices find each other through a community overlay's routers, so the app
 needs a bootstrap node to start from. It defaults to a local router on port
 7000, for trying the app on one machine (`127.0.0.1:7000` from macOS or the
-iOS simulator):
+iOS simulator). From the repository root:
 
 ```sh
 go run ./cmd/groupdemo -router 127.0.0.1 -addr 127.0.0.1:7000
@@ -27,7 +27,17 @@ For devices on different networks, run one on a host with a public address
 (`-router <public IP> -addr :6881`) and build the app with
 `--dart-define=BOOTSTRAP=<host>:6881`, or enter it under Advanced at first run.
 
+A bootstrap entered under Advanced is saved, and it outlasts a rebuild: an
+app that saved one keeps using it whatever `BOOTSTRAP` the new build has.
+While it answers, the app opens straight to its home screen, which has no
+bootstrap setting. If it stops answering, setup opens with it under
+Advanced, to change. To return to the build's default sooner, clear the
+app's data (on Android, its storage in Settings; on iOS, delete the app),
+which also deletes the device's groups and signing keys.
+
 ## Building
+
+From `mobile/demo`:
 
 ```sh
 tool/bind.sh            # the Go binding: android/app/libs/groups.aar, ios/Groups/Groups.xcframework
