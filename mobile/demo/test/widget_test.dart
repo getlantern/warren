@@ -64,6 +64,16 @@ void main() {
     expect((await Groups().messages('g')).single.file!.name, '2024');
   });
 
+  test('role passes through, read-only if none', () async {
+    final roles = ['router', null];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'role');
+      return roles.removeAt(0);
+    });
+    expect(await Groups().role(), 'router');
+    expect(await Groups().role(), 'read-only');
+  });
+
   test('loadErrors decode', () async {
     answer((_) => '["unfinished: app: group ab: never finished"]');
     expect(await Groups().loadErrors(), ['unfinished: app: group ab: never finished']);

@@ -6,6 +6,7 @@
 # post, fetches the photo whole, and answers.
 #
 #	tool/bind.sh ios && tool/e2e.sh [simulator name or UDID]
+#	tool/bind.sh macos && tool/e2e.sh macos      (the desktop app)
 set -u
 demo=$(cd "$(dirname "$0")/.." && pwd)
 repo=$(cd "$demo/../.." && pwd)
@@ -42,7 +43,7 @@ waitfor "$work/cli.out" "warren-invite:" 60 || fail "invite"
 link=$(grep -o 'warren-invite:[^ ]*' "$work/cli.out" | tail -1)
 echo "invited"
 
-xcrun simctl boot "$sim" 2>/dev/null
+[ "$sim" = macos ] || xcrun simctl boot "$sim" 2>/dev/null
 (cd "$demo" && flutter test integration_test/two_devices_test.dart -d "$sim" \
 	--dart-define=SEEDS="$seeds" --dart-define=LINK="$link" >"$work/app.out" 2>&1; echo "APP EXIT $?" >>"$work/app.out") &
 pids+=($!)
