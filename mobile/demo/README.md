@@ -52,7 +52,9 @@ flutter run             # on a device or simulator
 flutter run -d macos    # or on the Mac itself
 ```
 
-`tool/bind.sh` needs `gomobile` (`go install golang.org/x/mobile/cmd/gomobile@latest`),
+`tool/bind.sh` needs `gomobile` and `gobind` at the version `go.mod` pins
+(`go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind`
+from the repository root; older ones lack `-macosversion`),
 the Android NDK, and Xcode. Its outputs are build products, kept out of git;
 run it again after a change to the Go code.
 

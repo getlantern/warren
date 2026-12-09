@@ -67,6 +67,17 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     DispatchQueue.main.async { [weak self] in self?.sink?(event) }
   }
 
+  // closeForQuit closes the client, if open, before the app exits.
+  func closeForQuit() {
+    lifecycle.lock()
+    defer { lifecycle.unlock() }
+    lock.lock()
+    let c = client
+    client = nil
+    lock.unlock()
+    try? c?.close()
+  }
+
   private func current() -> GroupsClient? {
     lock.lock()
     defer { lock.unlock() }
@@ -94,6 +105,7 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       lock.unlock()
       return nil
     }
+    if call.method == "shrink" { return shrinkImage(s("path")) }
     guard let c = current() else { throw bridgeError("closed: not open") }
     switch call.method {
     case "close":
@@ -135,6 +147,31 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     default:
       throw bridgeError("invalid: no method \(call.method)")
     }
+  }
+
+  // shrinkImage is the macOS picker's missing maxWidth and imageQuality: a
+  // photo over 2400px a side becomes a JPEG at that size, written beside
+  // the temporary files; anything else (or unreadable) comes back as is.
+  private func shrinkImage(_ path: String) -> String {
+    let maxSide = 2400.0
+    guard let img = NSImage(contentsOfFile: path),
+          let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return path }
+    let w = Double(cg.width), h = Double(cg.height)
+    if max(w, h) <= maxSide { return path }
+    let scale = maxSide / max(w, h)
+    let size = NSSize(width: (w * scale).rounded(), height: (h * scale).rounded())
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
+                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return path }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSGraphicsContext.current?.imageInterpolation = .high
+    NSImage(cgImage: cg, size: size).draw(in: NSRect(origin: .zero, size: size))
+    NSGraphicsContext.restoreGraphicsState()
+    guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) else { return path }
+    let out = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString + ".jpg")
+    do { try jpeg.write(to: URL(fileURLWithPath: out)) } catch { return path }
+    return out
   }
 
   // excludeFromBackup keeps the groups directory out of iCloud and device

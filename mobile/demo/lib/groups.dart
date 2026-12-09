@@ -151,6 +151,10 @@ class Groups {
   /// until strangers show it's reachable) or "router". Only macOS promotes.
   Future<String> role() async => (await _call<String>('role')) ?? 'read-only';
 
+  /// On macOS, a picked photo scaled to 2400px a side as a JPEG, the size
+  /// the picker gives on phones; the path unchanged if it's smaller.
+  Future<String> shrink(String path) async => (await _call<String>('shrink', {'path': path})) ?? path;
+
   Future<String> create(String name) async => (await _call<String>('create', {'name': name}))!;
 
   Future<String> join(String link, String name) async =>

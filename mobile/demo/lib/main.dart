@@ -284,7 +284,8 @@ class _HomeScreenState extends State<HomeScreen> {
       if (e.kind == 'members') refresh();
     });
     if (Platform.isAndroid) _recoverPick();
-    roleTimer = Timer.periodic(const Duration(seconds: 30), (_) => _readRole());
+    // Only macOS promotes (Options.Promote); a phone's role never changes.
+    if (Platform.isMacOS) roleTimer = Timer.periodic(const Duration(seconds: 30), (_) => _readRole());
   }
 
   /// Promotion moves on its own clock (minutes), so it's polled, not

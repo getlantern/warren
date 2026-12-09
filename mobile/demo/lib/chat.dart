@@ -199,8 +199,14 @@ class _ChatScreenState extends State<ChatScreen> {
       final picked = await ImagePicker().pickImage(source: ImageSource.gallery, maxWidth: 2400, imageQuality: 88);
       await prefs.remove(pickingKey);
       if (picked == null || !mounted) return;
+      // The macOS picker ignores maxWidth and imageQuality.
+      var path = picked.path, name = picked.name;
+      if (Platform.isMacOS) {
+        final shrunk = await api.shrink(path);
+        if (shrunk != path) (path, name) = (shrunk, '${name.replaceFirst(RegExp(r'\.[^.]*$'), '')}.jpg');
+      }
       claim = await _claimNext();
-      final shared = await api.share(gid, picked.path, name: picked.name, type: mimeOf(picked.name));
+      final shared = await api.share(gid, path, name: name, type: mimeOf(name));
       claim = null;
       if (shared.queued) _note('Held: it goes out once the group may post again.');
       await refresh();

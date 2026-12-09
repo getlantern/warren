@@ -6,7 +6,7 @@ Pod::Spec.new do |s|
   s.license             = { :type => 'GPL' }
   s.author              = 'Lantern'
   s.source              = { :path => '.' }
-  s.platform            = :osx, '10.15'
+  s.platform            = :osx, '12.0'
   s.vendored_frameworks = 'Groups.xcframework'
   s.libraries           = 'resolv'
 end

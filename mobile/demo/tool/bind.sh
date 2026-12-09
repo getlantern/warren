@@ -39,6 +39,7 @@ fi
 if [ "$platform" = all ] || [ "$platform" = macos ]; then
 	mkdir -p "$demo/macos/Groups"
 	rm -rf "$demo/macos/Groups/Groups.xcframework"
-	gomobile bind -target=macos -o "$demo/macos/Groups/Groups.xcframework" ./mobile/groups
+	# The Go runtime's floor (Go 1.26: macOS 12); unset, it's the SDK's.
+	gomobile bind -target=macos -macosversion 12.0 -o "$demo/macos/Groups/Groups.xcframework" ./mobile/groups
 	echo "built macos/Groups/Groups.xcframework"
 fi
