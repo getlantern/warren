@@ -70,10 +70,12 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
 
   // closeForQuit closes the client, if open, then calls done on the main
   // queue; no open starts after it. Close may take group/app's whole bound
-  // (drain, then each group's leave: about 85s at the defaults) before it
-  // saves, so done waits for it, but no longer than 90s: a stuck close
-  // mustn't keep the app from quitting.
-  func closeForQuit(done: @escaping () -> Void) {
+  // before it has saved (a 5s drain, each group's leave up to 80s at the
+  // defaults, then a stranded group's save up to 10s), so done waits up to
+  // `within` seconds from when the close starts (after an open under way
+  // has finished), and no longer: a stuck close mustn't keep the app from
+  // quitting.
+  func closeForQuit(within seconds: Double, done: @escaping () -> Void) {
     lock.lock()
     quitting = true
     lock.unlock()
@@ -86,16 +88,20 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
     DispatchQueue.global().async {
       self.lifecycle.lock()
       defer { self.lifecycle.unlock() }
+      DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+        if !answered { NSLog("warren: quitting before the groups finished closing") }
+        answer()
+      }
       self.lock.lock()
       let c = self.client
       self.client = nil
       self.lock.unlock()
-      try? c?.close()
+      do {
+        try c?.close()
+      } catch {
+        NSLog("warren: closing at quit: \(error.localizedDescription)")
+      }
       DispatchQueue.main.async(execute: answer)
-    }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 90) {
-      if !answered { NSLog("warren: quitting before the groups finished closing") }
-      answer()
     }
   }
 
@@ -130,7 +136,10 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       lock.unlock()
       return nil
     }
-    if call.method == "shrink" { return shrinkImage(s("path")) }
+    if call.method == "shrink" {
+      guard let out = shrinkImage(s("path")) else { throw bridgeError("invalid: couldn't re-encode the image") }
+      return out
+    }
     guard let c = current() else { throw bridgeError("closed: not open") }
     switch call.method {
     case "close":
@@ -180,43 +189,43 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
   // upright by its EXIF orientation, in sRGB (receivers that don't manage
   // colour show it as meant) and without metadata (no location, whatever
   // its size); a JPEG, or a PNG if a pixel is actually transparent. An
-  // animation (GIF, PNG or HEIC sequence) or an unreadable file comes back
-  // as is.
-  private func shrinkImage(_ path: String) -> String {
+  // animation, or a file ImageIO can't read, comes back as is; a still it
+  // can't re-encode is nil, not sent with its metadata.
+  private func shrinkImage(_ path: String) -> String? {
     let maxSide = 2400
     guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-          let type = CGImageSourceGetType(src) as String? else { return path }
-    // Several images in a GIF, PNG or HEICS file are frames; in a JPEG or
-    // HEIC they're previews and gain maps, the first the photo.
-    if CGImageSourceGetCount(src) > 1, ["com.compuserve.gif", "public.png", "public.heics"].contains(type) {
-      return path
-    }
+          let type = CGImageSourceGetType(src) as String?, CGImageSourceGetCount(src) > 0 else { return path }
+    // Several images in a JPEG or HEIC are previews and gain maps around
+    // the photo (its primary image); in anything else, frames.
+    if CGImageSourceGetCount(src) > 1, !["public.jpeg", "public.heic"].contains(type) { return path }
     let opts: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
       kCGImageSourceCreateThumbnailWithTransform: true,
       kCGImageSourceThumbnailMaxPixelSize: maxSide,
     ]
-    guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary),
-          let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return path }
+    guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, CGImageSourceGetPrimaryImageIndex(src), opts as CFDictionary),
+          let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
     let w = thumb.width, h = thumb.height
     guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: srgb,
                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-          let px = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return path }
+          let px = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
     ctx.draw(thumb, in: CGRect(x: 0, y: 0, width: w, height: h))
     var clear = false // an alpha channel says nothing: a screenshot has one, all opaque
     for i in stride(from: 3, to: w * h * 4, by: 4) where px[i] < 255 {
       clear = true
       break
     }
-    guard let flat = ctx.makeImage() else { return path }
+    // Transparent, the thumbnail itself in sRGB: the drawn copy is
+    // premultiplied at 8 bits, which bands soft edges.
+    guard let image = clear ? (thumb.copy(colorSpace: srgb) ?? ctx.makeImage()) : ctx.makeImage() else { return nil }
     let out = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString + (clear ? ".png" : ".jpg"))
     guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out) as CFURL,
                                                      (clear ? "public.png" : "public.jpeg") as CFString, 1, nil)
-    else { return path }
-    CGImageDestinationAddImage(dest, flat, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
+    else { return nil }
+    CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.88] as CFDictionary)
     if CGImageDestinationFinalize(dest) { return out }
     try? FileManager.default.removeItem(atPath: out) // a partial file
-    return path
+    return nil
   }
 
   // excludeFromBackup keeps the groups directory out of iCloud and device

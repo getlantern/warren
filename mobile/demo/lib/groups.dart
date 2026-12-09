@@ -154,7 +154,8 @@ class Groups {
   /// On macOS (whose picker ignores maxWidth and imageQuality), a still
   /// image re-encoded in a temporary file: at most 2400px on its longer
   /// side, upright, sRGB, without metadata, a JPEG (a PNG if a pixel is
-  /// transparent). An animation or unreadable file's path comes back as is.
+  /// transparent). An animation or unreadable file's path comes back as is;
+  /// a still that can't be re-encoded throws, rather than go out whole.
   Future<String> shrink(String path) async => (await _call<String>('shrink', {'path': path})) ?? path;
 
   Future<String> create(String name) async => (await _call<String>('create', {'name': name}))!;

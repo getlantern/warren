@@ -7,11 +7,20 @@ class AppDelegate: FlutterAppDelegate {
     return true
   }
 
-  // Quitting is how a desktop app ends (a phone's is killed): the groups
-  // leave and save first, the app answering meanwhile (terminateLater),
-  // and it quits once they have.
+  // Quitting is how a desktop app ends (a phone's is killed): the window
+  // goes, and the groups leave and save before the app does
+  // (terminateLater). A logout, restart or shutdown (a quit with a reason)
+  // waits only briefly, never holding up the session: what's unsaved then
+  // is synced again from peers. This replaces FlutterAppDelegate's own
+  // answer, so Dart's exit requests (AppLifecycleListener.onExitRequested)
+  // aren't asked on macOS; the app makes none.
   override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    GroupsBridge.shared.closeForQuit { sender.reply(toApplicationShouldTerminate: true) }
+    let event = NSAppleEventManager.shared().currentAppleEvent
+    let sessionEnding = event?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
+    sender.windows.forEach { $0.orderOut(nil) }
+    GroupsBridge.shared.closeForQuit(within: sessionEnding ? 5 : 100) {
+      sender.reply(toApplicationShouldTerminate: true)
+    }
     return .terminateLater
   }
 
