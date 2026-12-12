@@ -82,7 +82,10 @@ func (g *fakeGateway) Map(_ context.Context, internal, external uint16, _ time.D
 	return external, g.life, nil
 }
 
-func (g *fakeGateway) Unmap(_ context.Context, internal, _ uint16) error {
+func (g *fakeGateway) Unmap(ctx context.Context, internal, _ uint16) error {
+	if err := ctx.Err(); err != nil { // as a real request would
+		return err
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.unmapFail > 0 {
@@ -560,4 +563,60 @@ func TestStuckCleanupStopsAsking(t *testing.T) {
 		t.Fatalf("a third router was asked (%d) with two forwards not yet deleted", n)
 	}
 	m.Close()
+}
+
+// At Close, an orphan on an unreachable router doesn't use up the time
+// for deleting the live forward: that one goes first, each on its own
+// bound.
+func TestCloseLiveBeforeOrphan(t *testing.T) {
+	stuck, live := &slowUnmap{fakeGateway: newFake()}, newFake()
+	stuck.timeout, stuck.unmapFail = true, 1 // reply lost; first delete fails: orphaned
+	live.ext = netip.MustParseAddr("203.0.113.9")
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) {
+		return []Gateway{stuck, live}, nil
+	}})
+	waitFor(t, "the live mapping", func() bool { c, ok := m.Current(); return ok && c.External.Addr() == live.ext })
+	stuck.mu.Lock()
+	stuck.hang = true // its router unreachable now: deletes wait out their bound
+	stuck.mu.Unlock()
+	m.Close()
+	if _, held, _, _ := live.snapshot(); len(held) != 0 {
+		t.Fatalf("the live forward outlived Close behind an unreachable orphan: %v", held)
+	}
+}
+
+// slowUnmap is a router whose deletes, once hang is set, wait for the
+// request's context to end.
+type slowUnmap struct {
+	*fakeGateway
+	hang bool
+}
+
+func (g *slowUnmap) Unmap(ctx context.Context, internal, external uint16) error {
+	g.mu.Lock()
+	hang := g.hang
+	g.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return g.fakeGateway.Unmap(ctx, internal, external)
+}
+
+// Renewal checks the bound address too: a socket now bound to an address
+// the router doesn't forward to isn't renewed.
+func TestRenewalChecksBoundAddress(t *testing.T) {
+	var addr atomic.Value
+	addr.Store(netip.AddrPortFrom(netip.IPv4Unspecified(), 6881))
+	g := newFake() // forwards to 192.168.1.20
+	g.life = 100 * time.Millisecond
+	disc, _ := discoverer(g)
+	m := Start(Config{Addr: func() netip.AddrPort { return addr.Load().(netip.AddrPort) }, Discover: disc, Retry: time.Hour})
+	defer m.Close()
+	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
+	addr.Store(netip.MustParseAddrPort("192.168.1.99:6881"))
+	waitFor(t, "the mapping dropped", func() bool { _, ok := m.Current(); return !ok })
+	if _, held, _, _ := g.snapshot(); len(held) != 0 {
+		t.Fatalf("a forward to 192.168.1.20 kept for a socket on 192.168.1.99: %v", held)
+	}
 }

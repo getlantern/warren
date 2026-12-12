@@ -997,3 +997,15 @@ func TestLiveAddrs(t *testing.T) {
 		t.Fatal("Addrs dropped the address too")
 	}
 }
+
+// A closed node has no live sockets.
+func TestLiveAddrsClosed(t *testing.T) {
+	n, err := Listen("127.0.0.1:0", dht.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Close()
+	if got := n.LiveAddrs(); len(got) != 0 {
+		t.Fatalf("LiveAddrs %v after Close, want none", got)
+	}
+}

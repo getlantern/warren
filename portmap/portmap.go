@@ -150,16 +150,14 @@ func (m *Mapper) Refresh() {
 	}
 }
 
-// Close stops, removing the forwards it made (bounded: a router gone
-// doesn't hold it up; leases end them anyway). It may be called more than
+// Close stops, removing the forwards it made (each delete bounded: a
+// router gone doesn't hold it up for long; leases end them anyway). It may be called more than
 // once, concurrently.
 func (m *Mapper) Close() {
 	m.close.Do(func() {
 		close(m.done)
 		m.wg.Wait()
-		ctx, cancel := context.WithTimeout(context.Background(), unmapBound)
-		defer cancel()
-		m.release(ctx)
+		m.release(context.Background()) // each delete bounded by unmapBound
 		m.mu.Lock()
 		m.ok = false
 		m.mu.Unlock()
@@ -217,7 +215,9 @@ func (m *Mapper) step() (time.Duration, error) {
 		return 0, errNoAddr
 	}
 	port := addr.Port()
-	if ok && !stale && gw != nil && cur.Internal == port && !gw.Moved() {
+	bound := addr.Addr().Unmap()
+	forwardsHere := func(gw Gateway) bool { return bound.IsUnspecified() || gw.Local() == bound }
+	if ok && !stale && gw != nil && cur.Internal == port && !gw.Moved() && forwardsHere(gw) {
 		got, next, err := m.ask(ctx, gw, port, cur.External.Port()) // renewing
 		if err == nil {
 			m.set(got, true, gw)
@@ -243,7 +243,7 @@ func (m *Mapper) step() (time.Duration, error) {
 		if m.changed(addr) { // the socket or network changed while discovering: start over
 			return 0, nil
 		}
-		if bound := addr.Addr().Unmap(); !bound.IsUnspecified() && gw.Local() != bound {
+		if !forwardsHere(gw) {
 			errs = append(errs, fmt.Errorf("%s forwards to %v, not the socket's %v", gw.Protocol(), gw.Local(), bound))
 			continue
 		}
@@ -289,8 +289,8 @@ func (m *Mapper) ask(ctx context.Context, gw Gateway, port, external uint16) (Ma
 	m.mu.Lock()
 	m.last = &g
 	m.mu.Unlock()
+	grantedAt := time.Now() // the lease runs from the request (the router starts it on acting), not from before discovery
 	granted, life, err := gw.Map(ctx, port, external, m.cfg.Lifetime)
-	grantedAt := time.Now() // the lease runs from the grant, not from before discovery
 	if err != nil {
 		if errors.Is(err, ErrRefused) && !renewing {
 			// Nothing was made, and the port may be another host's (UPnP's
@@ -325,23 +325,30 @@ func (m *Mapper) ask(ctx context.Context, gw Gateway, port, external uint16) (Ma
 	return Mapping{Protocol: gw.Protocol(), External: netip.AddrPortFrom(ext.Unmap(), granted), Internal: port, Expires: expires}, next, nil
 }
 
-// release deletes the forward last asked for, and an orphan, forgetting
-// each once the router confirms (or says there was none).
+// release deletes the forward last asked for, then an orphan, forgetting
+// each once the router confirms (or says there was none). Each delete has
+// its own unmapBound, the current one first: an unreachable orphan's
+// router can't starve it.
 func (m *Mapper) release(ctx context.Context) {
 	m.mu.Lock()
 	last, orphan := m.last, m.orphan
 	m.mu.Unlock()
-	if orphan != nil && orphan.gw.Unmap(ctx, orphan.internal, orphan.external) == nil {
-		m.mu.Lock()
-		if m.orphan == orphan {
-			m.orphan = nil
-		}
-		m.mu.Unlock()
+	unmap := func(g *grant) bool {
+		dctx, cancel := context.WithTimeout(ctx, unmapBound)
+		defer cancel()
+		return g.gw.Unmap(dctx, g.internal, g.external) == nil
 	}
-	if last != nil && last.gw.Unmap(ctx, last.internal, last.external) == nil {
+	if last != nil && unmap(last) {
 		m.mu.Lock()
 		if m.last == last {
 			m.last = nil
+		}
+		m.mu.Unlock()
+	}
+	if orphan != nil && unmap(orphan) {
+		m.mu.Lock()
+		if m.orphan == orphan {
+			m.orphan = nil
 		}
 		m.mu.Unlock()
 	}

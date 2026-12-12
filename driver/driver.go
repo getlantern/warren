@@ -213,6 +213,9 @@ func (n *Node) Addrs() []netip.AddrPort {
 func (n *Node) LiveAddrs() []netip.AddrPort {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.closed { // Close closes the sockets without clearing them
+		return nil
+	}
 	var out []netip.AddrPort
 	for _, f := range n.fams {
 		if f.conn != nil {
