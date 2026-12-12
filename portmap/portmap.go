@@ -58,7 +58,8 @@ type Config struct {
 	// address is never mapped, and one bound to a specific address is
 	// mapped only by a router that forwards to that address.
 	Addr func() netip.AddrPort
-	// Discover finds the routers to ask, in order; Discover if nil.
+	// Discover finds the routers to ask, in order; Discover if nil. It's
+	// given discoverBound: past it, the attempt fails and is retried.
 	Discover func(ctx context.Context) ([]Gateway, error)
 	// Lifetime is the lease asked for (two hours if zero, a second at
 	// least); a mapping is renewed at half what's granted.
@@ -77,6 +78,7 @@ const (
 	// for again: routers forget them across reboots.
 	renewPermanent = 20 * time.Minute
 	callBound      = 10 * time.Second // the requests to a router, after discovery
+	discoverBound  = 30 * time.Second // Discover in all (each phase has its own bound)
 	unmapBound     = 2 * time.Second
 )
 
@@ -101,6 +103,9 @@ type Mapper struct {
 	gw    Gateway // the one cur came from
 	stale bool    // Refresh: find the router again before renewing
 	last  *grant  // the forward last asked for, until a delete confirms it gone
+	// orphan is one whose delete failed when another was asked for (a
+	// router unreachable just then), retried at each release.
+	orphan *grant
 }
 
 // Start maps cfg.Addr's port until Close.
@@ -225,7 +230,9 @@ func (m *Mapper) step(now time.Time) (time.Duration, error) {
 	// budget; then the requests get theirs.
 	m.set(Mapping{}, false, nil)
 	m.release(ctx)
-	gws, err := m.cfg.Discover(parent)
+	dctx, dcancel := context.WithTimeout(parent, discoverBound)
+	gws, err := m.cfg.Discover(dctx)
+	dcancel()
 	if err != nil {
 		return 0, err
 	}
@@ -259,14 +266,31 @@ func (m *Mapper) ask(ctx context.Context, now time.Time, gw Gateway, port, exter
 	m.mu.Lock()
 	prev := m.last
 	m.mu.Unlock()
-	if prev != nil && *prev != g {
+	renewing := prev != nil && *prev == g
+	if prev != nil && !renewing {
 		m.release(ctx)
+		m.mu.Lock()
+		if m.last != nil { // its delete failed: kept for the next try, not overwritten
+			m.orphan = m.last
+		}
+		m.mu.Unlock()
 	}
 	m.mu.Lock()
 	m.last = &g
 	m.mu.Unlock()
 	granted, life, err := gw.Map(ctx, port, external, m.cfg.Lifetime)
 	if err != nil {
+		if errors.Is(err, ErrRefused) && !renewing {
+			// Nothing was made, and the port may be another host's (UPnP's
+			// 718, ConflictInMappingEntry): deleting it by port would take
+			// their forward. A refused renewal keeps the record: ours is
+			// still there.
+			m.mu.Lock()
+			if m.last != nil && *m.last == g {
+				m.last = nil
+			}
+			m.mu.Unlock()
+		}
 		return Mapping{}, 0, err
 	}
 	if granted == 0 {
@@ -287,16 +311,20 @@ func (m *Mapper) ask(ctx context.Context, now time.Time, gw Gateway, port, exter
 	return Mapping{Protocol: gw.Protocol(), External: netip.AddrPortFrom(ext.Unmap(), granted), Internal: port, Expires: expires}, next, nil
 }
 
-// release deletes the forward last asked for, forgetting it once the
-// router confirms (or says there was none).
+// release deletes the forward last asked for, and an orphan, forgetting
+// each once the router confirms (or says there was none).
 func (m *Mapper) release(ctx context.Context) {
 	m.mu.Lock()
-	last := m.last
+	last, orphan := m.last, m.orphan
 	m.mu.Unlock()
-	if last == nil {
-		return
+	if orphan != nil && orphan.gw.Unmap(ctx, orphan.internal, orphan.external) == nil {
+		m.mu.Lock()
+		if m.orphan == orphan {
+			m.orphan = nil
+		}
+		m.mu.Unlock()
 	}
-	if last.gw.Unmap(ctx, last.internal, last.external) == nil {
+	if last != nil && last.gw.Unmap(ctx, last.internal, last.external) == nil {
 		m.mu.Lock()
 		if m.last == last {
 			m.last = nil

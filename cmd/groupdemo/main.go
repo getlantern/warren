@@ -152,7 +152,7 @@ func runRouter(ctx context.Context, community, ip, addr string, seeds []netip.Ad
 				case <-t.C:
 				}
 				if cur, ok := m.Current(); ok {
-					fmt.Printf("port mapping: %s forwards %v; devices use -seeds %s:%d\n", cur.Protocol, cur.External, pub, cur.External.Port())
+					fmt.Printf("port mapping: %s forwards %v; devices behind other NATs use -seeds %v\n", cur.Protocol, cur.External, cur.External)
 					return
 				}
 			}

@@ -14,21 +14,22 @@ import (
 // fakeGateway grants what it's asked, unless told otherwise, and records
 // the mappings it holds.
 type fakeGateway struct {
-	mu       sync.Mutex
-	local    netip.Addr
-	extFail  bool // External fails
-	moved    bool // this host renumbered
-	timeout  bool // Map makes the mapping, then reports a timeout
-	flaky    int  // the first flaky requests time out without making anything
-	times    []time.Time
-	ext      netip.Addr
-	life     time.Duration     // granted; 0 until removed
-	grant    uint16            // granted instead of what's asked, if set
-	fail     bool              // Map fails
-	held     map[uint16]uint16 // internal → external
-	maps     int
-	unmapped []uint16 // internal ports, in order
-	asked    []uint16 // external ports asked for, in order
+	mu        sync.Mutex
+	local     netip.Addr
+	extFail   bool // External fails
+	moved     bool // this host renumbered
+	timeout   bool // Map makes the mapping, then reports a timeout
+	flaky     int  // the first flaky requests time out without making anything
+	unmapFail int  // the first unmapFail deletes fail
+	times     []time.Time
+	ext       netip.Addr
+	life      time.Duration     // granted; 0 until removed
+	grant     uint16            // granted instead of what's asked, if set
+	fail      bool              // Map fails
+	held      map[uint16]uint16 // internal → external
+	maps      int
+	unmapped  []uint16 // internal ports, in order
+	asked     []uint16 // external ports asked for, in order
 }
 
 func newFake() *fakeGateway {
@@ -84,6 +85,10 @@ func (g *fakeGateway) Map(_ context.Context, internal, external uint16, _ time.D
 func (g *fakeGateway) Unmap(_ context.Context, internal, _ uint16) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.unmapFail > 0 {
+		g.unmapFail--
+		return errors.New("unreachable")
+	}
 	delete(g.held, internal)
 	g.unmapped = append(g.unmapped, internal)
 	return nil
@@ -462,5 +467,36 @@ func TestLostReplyOnFirstRouterRemoved(t *testing.T) {
 	waitFor(t, "the second router's mapping", func() bool { c, ok := m.Current(); return ok && c.External.Addr() == grants.ext })
 	if _, held, _, _ := lost.snapshot(); len(held) != 0 {
 		t.Fatalf("the first router still forwards %v while the second's mapping is used", held)
+	}
+}
+
+// A request the router refuses (UPnP's 718: the port is another host's)
+// leaves that forward alone: deleting by port would take theirs.
+func TestRefusedLeavesOthersForward(t *testing.T) {
+	g := newFake()
+	g.held[6881] = 6881 // another host's
+	g.fail = true
+	disc, _ := discoverer(g)
+	m := Start(Config{Addr: at(6881), Discover: disc, Retry: 10 * time.Millisecond, MaxRetry: 10 * time.Millisecond})
+	waitFor(t, "a few refusals", func() bool { n, _, _, _ := g.snapshot(); return n >= 3 })
+	m.Close()
+	if _, held, _, unmapped := g.snapshot(); held[6881] != 6881 || len(unmapped) != 0 {
+		t.Fatalf("another host's forward deleted: held %v, unmapped %v", held, unmapped)
+	}
+}
+
+// A forward whose delete failed when another router was asked is deleted
+// later (here at Close), not forgotten.
+func TestOrphanRetried(t *testing.T) {
+	lost, grants := newFake(), newFake()
+	lost.timeout, lost.unmapFail = true, 1 // its reply lost, then unreachable once
+	grants.ext = netip.MustParseAddr("203.0.113.9")
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) {
+		return []Gateway{lost, grants}, nil
+	}})
+	waitFor(t, "the second router's mapping", func() bool { c, ok := m.Current(); return ok && c.External.Addr() == grants.ext })
+	m.Close()
+	if _, held, _, _ := lost.snapshot(); len(held) != 0 {
+		t.Fatalf("the first router's forward, whose delete failed once, outlived Close: %v", held)
 	}
 }

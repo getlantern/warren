@@ -260,7 +260,7 @@ func TestNATPMPAdapter(t *testing.T) {
 	if _, _, err := g.Map(context.Background(), 6882, 1, time.Hour); !errors.Is(err, ErrRefused) {
 		t.Fatalf("a refused request: %v, want ErrRefused", err)
 	}
-	if got := requests()[:2]; len(got) != 2 || got[0] != [3]uint32{6881, 6881, 1} || got[1] != [3]uint32{6881, 0, 0} {
+	if got := requests(); len(got) < 2 || got[0] != [3]uint32{6881, 6881, 1} || got[1] != [3]uint32{6881, 0, 0} {
 		t.Fatalf("requests %v, want a 1s lease for 6881, then 6881 with port and lifetime 0", got)
 	}
 }

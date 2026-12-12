@@ -198,7 +198,9 @@ func (n *natPMP) Map(ctx context.Context, internal, external uint16, lifetime ti
 
 // Unmap asks for a zero lifetime, which deletes whatever maps internal
 // (RFC 6886 §3.4): it needs no external port, so it also removes a mapping
-// a request canceled before its answer may have made.
+// a request canceled before its answer may have made. The router deletes
+// for the address the request comes from: after a renumber (Moved), the
+// old address's mapping is left to its lease.
 func (n *natPMP) Unmap(ctx context.Context, internal, _ uint16) error {
 	_, err := withContext(ctx, func() (*natpmp.AddPortMappingResult, error) {
 		return n.c.AddPortMapping("udp", int(internal), 0, 0)
@@ -270,16 +272,29 @@ func discoverUPnP(ctx context.Context, gw, local netip.Addr) ([]Gateway, error) 
 	var locs []*url.URL
 	seen := map[string]bool{}
 	var errs []error
-collect:
+	expired := false
 	for _, r := range results { // in preference order
 		var f found
-		select {
-		case f = <-r:
-		case <-sctx.Done():
-			if ctx.Err() != nil {
-				return nil, ctx.Err() // Close
+		if expired { // out of time: take what's already in, wait for nothing
+			select {
+			case f = <-r:
+			default:
+				continue
 			}
-			break collect // out of time: what answered is enough
+		} else {
+			select {
+			case f = <-r:
+			case <-sctx.Done():
+				if ctx.Err() != nil {
+					return nil, ctx.Err() // Close
+				}
+				expired = true
+				select {
+				case f = <-r:
+				default:
+					continue
+				}
+			}
 		}
 		if f.err != nil {
 			errs = append(errs, f.err)
