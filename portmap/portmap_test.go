@@ -19,6 +19,7 @@ type fakeGateway struct {
 	extFail  bool // External fails
 	moved    bool // this host renumbered
 	timeout  bool // Map makes the mapping, then reports a timeout
+	flaky    int  // the first flaky requests time out without making anything
 	times    []time.Time
 	ext      netip.Addr
 	life     time.Duration     // granted; 0 until removed
@@ -65,6 +66,10 @@ func (g *fakeGateway) Map(_ context.Context, internal, external uint16, _ time.D
 	g.asked = append(g.asked, external)
 	if g.fail {
 		return 0, 0, fmt.Errorf("%w: no", ErrRefused)
+	}
+	if g.flaky > 0 {
+		g.flaky--
+		return 0, 0, errors.New("connection reset")
 	}
 	if g.grant != 0 {
 		external = g.grant
@@ -412,4 +417,50 @@ func TestRenumberedRediscovers(t *testing.T) {
 	g.moved = true
 	g.mu.Unlock()
 	waitFor(t, "a rediscovery at renewal", func() bool { return n.Load() >= 2 })
+}
+
+// A router that fails many requests before granting one leaves nothing
+// behind: the live forward is still the one removed at Close.
+func TestFlakyRouterCleanup(t *testing.T) {
+	g := newFake()
+	g.flaky = 12
+	disc, _ := discoverer(g)
+	m := Start(Config{Addr: at(6881), Discover: disc, Retry: time.Millisecond, MaxRetry: time.Millisecond})
+	waitFor(t, "a mapping after the failures", func() bool { _, ok := m.Current(); return ok })
+	m.Close()
+	if _, held, _, _ := g.snapshot(); len(held) != 0 {
+		t.Fatalf("still held after Close: %v", held)
+	}
+}
+
+// A live forward whose renewal the router refuses is still removed: the
+// router keeps it until its lease ends, or forever if permanent.
+func TestRefusedRenewalRemoved(t *testing.T) {
+	g := newFake()
+	g.life = 100 * time.Millisecond
+	disc, _ := discoverer(g)
+	m := Start(Config{Addr: at(6881), Discover: disc, Retry: time.Hour})
+	defer m.Close()
+	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
+	g.mu.Lock()
+	g.fail = true
+	g.mu.Unlock()
+	waitFor(t, "the refused forward removed", func() bool { _, held, _, _ := g.snapshot(); return len(held) == 0 })
+}
+
+// A first router whose reply was lost (it may have made the forward) has
+// it deleted before the next router is asked: not left forwarding while
+// the second's mapping is used.
+func TestLostReplyOnFirstRouterRemoved(t *testing.T) {
+	lost, grants := newFake(), newFake()
+	lost.timeout = true
+	grants.ext = netip.MustParseAddr("203.0.113.9")
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) {
+		return []Gateway{lost, grants}, nil
+	}})
+	defer m.Close()
+	waitFor(t, "the second router's mapping", func() bool { c, ok := m.Current(); return ok && c.External.Addr() == grants.ext })
+	if _, held, _, _ := lost.snapshot(); len(held) != 0 {
+		t.Fatalf("the first router still forwards %v while the second's mapping is used", held)
+	}
 }

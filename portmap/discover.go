@@ -22,11 +22,12 @@ import (
 )
 
 const (
-	// discoverBound bounds Discover: a UPnP search waits out its replies
-	// (searchWait), then the gateway's description is fetched.
-	discoverBound = 8 * time.Second
-	// searchWait is how long an SSDP search listens for answers (MX).
-	searchWait = 2
+	// searchWait is how long an SSDP search listens for answers (MX), and
+	// searchBound how long it may take in all.
+	searchWait  = 2
+	searchBound = (searchWait + 1) * time.Second
+	// fetchBound bounds fetching one device description.
+	fetchBound = 3 * time.Second
 )
 
 // ErrRefused marks a router's definite refusal to map, as opposed to a
@@ -47,8 +48,6 @@ var ErrRefused = errors.New("router refused")
 // dropped, so a neighbour can't steer requests to other hosts (or to this
 // one's loopback services).
 func Discover(ctx context.Context) ([]Gateway, error) {
-	ctx, cancel := context.WithTimeout(ctx, discoverBound)
-	defer cancel()
 	gw, local, err := defaultGateway()
 	if err != nil {
 		return nil, err
@@ -57,9 +56,9 @@ func Discover(ctx context.Context) ([]Gateway, error) {
 		gws []Gateway
 		err error
 	}
-	pmp, igd := make(chan found, 1), make(chan found, 1) // buffered: left to finish after ctx ends
+	pmp, igd := make(chan found, 1), make(chan found, 1) // buffered: left to finish if ctx ends
 	go func() {
-		g, err := discoverNATPMP(ctx, gw, local)
+		g, err := discoverNATPMP(ctx, gw, local) // bounded by its client's timeout
 		if err != nil {
 			pmp <- found{nil, err}
 			return
@@ -67,7 +66,7 @@ func Discover(ctx context.Context) ([]Gateway, error) {
 		pmp <- found{[]Gateway{g}, nil}
 	}()
 	go func() {
-		gws, err := discoverUPnP(ctx, gw, local)
+		gws, err := discoverUPnP(ctx, gw, local) // bounded by searchBound and fetchBound
 		igd <- found{gws, err}
 	}()
 	var p, u found
@@ -86,19 +85,20 @@ func Discover(ctx context.Context) ([]Gateway, error) {
 	return all, nil
 }
 
-// defaultGateway is the next hop toward the internet, and this host's
-// address toward it (what a router forwards to). It routes a public
-// address, as real traffic is: with a VPN's link-scoped default route up,
-// 0.0.0.0's route is the tunnel's, with no gateway, while traffic to the
-// internet still leaves by the LAN router. Nothing is sent.
+// defaultGateway is the default route's next hop, and this host's address
+// toward it (what a router forwards to). With a VPN's link-scoped default
+// route up, 0.0.0.0's route is the tunnel's, with no gateway, while traffic
+// to the internet still leaves by the LAN router: then a public address is
+// routed instead, as real traffic is (nothing is sent). That one comes
+// second because a VPN may route a well-known address like it itself.
 func defaultGateway() (gw, local netip.Addr, err error) {
 	r, err := netroute.New()
 	if err != nil {
 		return gw, local, err
 	}
-	_, ip, _, err := r.Route(net.IPv4(8, 8, 8, 8))
-	if err != nil || ip == nil {
-		_, ip, _, err = r.Route(net.IPv4zero)
+	_, ip, _, err := r.Route(net.IPv4zero)
+	if err != nil || ip == nil || ip.IsUnspecified() {
+		_, ip, _, err = r.Route(net.IPv4(8, 8, 8, 8))
 	}
 	if err != nil {
 		return gw, local, err
@@ -238,9 +238,12 @@ var igdServices = []struct {
 }
 
 // discoverUPnP searches for IGD services and returns the gateway's. The
-// searches run at once, each listening searchWait seconds (goupnp's search
-// takes no context: closing its socket when ctx ends cuts it short).
+// searches run at once, within searchBound (goupnp's takes no context:
+// closing its socket cuts it short), keeping what answered by then; each
+// description gets fetchBound.
 func discoverUPnP(ctx context.Context, gw, local netip.Addr) ([]Gateway, error) {
+	sctx, cancel := context.WithTimeout(ctx, searchBound)
+	defer cancel()
 	type found struct {
 		resps []*http.Response
 		err   error
@@ -254,25 +257,29 @@ func discoverUPnP(ctx context.Context, gw, local netip.Addr) ([]Gateway, error) 
 				results[i] <- found{nil, err}
 				return
 			}
-			stop := context.AfterFunc(ctx, func() { _ = hc.Close() })
+			stop := context.AfterFunc(sctx, func() { _ = hc.Close() })
 			defer func() {
 				if stop() {
 					_ = hc.Close()
 				}
 			}()
-			resps, err := ssdp.SSDPRawSearchCtx(ctx, hc, svc.urn, searchWait, 2)
+			resps, err := ssdp.SSDPRawSearchCtx(sctx, hc, svc.urn, searchWait, 2)
 			results[i] <- found{resps, err}
 		}()
 	}
 	var locs []*url.URL
 	seen := map[string]bool{}
 	var errs []error
+collect:
 	for _, r := range results { // in preference order
 		var f found
 		select {
 		case f = <-r:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-sctx.Done():
+			if ctx.Err() != nil {
+				return nil, ctx.Err() // Close
+			}
+			break collect // out of time: what answered is enough
 		}
 		if f.err != nil {
 			errs = append(errs, f.err)
@@ -288,7 +295,9 @@ func discoverUPnP(ctx context.Context, gw, local netip.Addr) ([]Gateway, error) 
 	}
 	var gws []Gateway
 	for _, loc := range locs {
-		g, err := upnpAt(ctx, loc, gw, local)
+		fctx, fcancel := context.WithTimeout(ctx, fetchBound)
+		g, err := upnpAt(fctx, loc, gw, local)
+		fcancel()
 		gws = append(gws, g...)
 		if err != nil {
 			errs = append(errs, err)
@@ -430,6 +439,14 @@ func isOnlyPermanent(err error) bool {
 	return errors.As(err, &f) && f.Detail.UPnPError.Errorcode == 725
 }
 
+// Unmap deletes the mapping; one that isn't there (UPnP error 714,
+// NoSuchEntryInArray: a request whose reply was lost never made it) is
+// already gone.
 func (u *upnp) Unmap(ctx context.Context, _, external uint16) error {
-	return u.c.DeletePortMappingCtx(ctx, "", external, "UDP")
+	err := u.c.DeletePortMappingCtx(ctx, "", external, "UDP")
+	var fault *soap.SOAPFaultError
+	if errors.As(err, &fault) && fault.Detail.UPnPError.Errorcode == 714 {
+		return nil
+	}
+	return err
 }

@@ -178,8 +178,8 @@ func TestPortMapLostDemotes(t *testing.T) {
 		}
 	}
 	time.Sleep(150 * time.Millisecond) // within the grace: still promoted
-	if got := e.Role(); got != RoleTrying {
-		t.Fatalf("role %v within the grace, want still trying", got)
+	if got := e.Role(); got == RoleReadOnly {
+		t.Fatalf("role %v within the grace, want still promoted (trying or router)", got)
 	}
 	waitRole(t, e, RoleReadOnly, 10*time.Second)
 }

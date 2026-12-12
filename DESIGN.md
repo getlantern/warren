@@ -1608,8 +1608,14 @@ fixed. In stages, each its own PR:
    endpoint-independent mapping and the trial still decide; a mapping on
    another port, or behind a second NAT, changes nothing. It's what makes
    a desktop on a home connection (a cone NAT that filters strangers)
-   reachable enough to route. `cmd/groupdemo` maps by default
-   (`-portmap`) and `status` shows the mapping; `mobile/groups` takes
+   reachable enough to route. Only the default gateway is asked: any LAN
+   device can answer a UPnP search naming a URL to fetch, so answers from
+   elsewhere are ignored unfetched, descriptions are fetched without
+   following redirects, and control URLs off the gateway are dropped. A
+   forward is deleted at `Close` or on a change whether or not its
+   request's reply arrived (a lost reply may follow the router acting).
+   `cmd/groupdemo` maps by default (`-portmap`; with `-router` only if
+   given) and `status` shows the mapping; `mobile/groups` takes
    `Options.PortMap` and reports `Client.PortMapping`. Not yet: PCP (most
    routers that speak it answer NAT-PMP too), and mapping punch sockets.
    Next: a field run on a real network.

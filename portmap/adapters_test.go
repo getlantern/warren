@@ -3,6 +3,7 @@ package portmap
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -79,6 +80,11 @@ func (f *fakeIGD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, soapEnvelope, `<u:AddPortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/>`)
 		case strings.Contains(action, "#DeletePortMapping"):
 			if m := externalRE.FindSubmatch(body); m != nil {
+				if string(m[1]) == "1" { // no such mapping
+					w.WriteHeader(http.StatusInternalServerError)
+					fmt.Fprintf(w, soapEnvelope, `<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>714</errorCode><errorDescription>NoSuchEntryInArray</errorDescription></UPnPError></detail></s:Fault>`)
+					return
+				}
 				f.deleted = append(f.deleted, string(m[1]))
 			}
 			fmt.Fprintf(w, soapEnvelope, `<u:DeletePortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/>`)
@@ -112,8 +118,13 @@ func TestUPnPAdapter(t *testing.T) {
 		t.Fatalf("upnpAt: %v (%d services)", err, len(gws))
 	}
 	g := gws[0]
-	if g.Protocol() != "UPnP" || g.Local() != local || !g.Moved() {
+	if g.Protocol() != "UPnP" || g.Local() != local {
 		t.Fatalf("protocol %q, local %v", g.Protocol(), g.Local())
+	}
+	// 192.168.1.20 isn't this host's address toward the "gateway" here
+	// (loopback), as after a renumber.
+	if !g.Moved() {
+		t.Fatal("Moved: false, though the host's address toward the gateway isn't 192.168.1.20")
 	}
 	granted, life, err := g.Map(context.Background(), 6881, 6881, time.Hour)
 	if err != nil || granted != 6881 || life != 0 {
@@ -128,6 +139,10 @@ func TestUPnPAdapter(t *testing.T) {
 	}
 	if err := g.Unmap(context.Background(), 6881, 6881); err != nil || len(f.deleted) != 1 || f.deleted[0] != "6881" {
 		t.Fatalf("Unmap: %v, deleted %v", err, f.deleted)
+	}
+	// One that was never made (a lost request) is already gone.
+	if err := g.Unmap(context.Background(), 1, 1); err != nil {
+		t.Fatalf("Unmap of a mapping that isn't there: %v, want nil (error 714 is gone)", err)
 	}
 }
 
@@ -170,7 +185,8 @@ func TestOnGateway(t *testing.T) {
 }
 
 // natPMPServer answers NAT-PMP on 127.0.0.1:5351, returning the map
-// requests so far as (internal, external, lifetime).
+// requests so far as (internal, external, lifetime). It refuses (result
+// code 2, not authorized) a request for external port 1.
 func natPMPServer(t *testing.T) func() [][3]uint32 {
 	t.Helper()
 	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5351})
@@ -206,6 +222,9 @@ func natPMPServer(t *testing.T) func() [][3]uint32 {
 				binary.BigEndian.PutUint16(resp[8:], internal)
 				binary.BigEndian.PutUint16(resp[10:], external)
 				binary.BigEndian.PutUint32(resp[12:], life)
+				if external == 1 {
+					resp[3] = 2
+				}
 				_, _ = c.WriteToUDPAddrPort(resp, from)
 			}
 		}
@@ -236,7 +255,12 @@ func TestNATPMPAdapter(t *testing.T) {
 	if err := g.Unmap(context.Background(), 6881, 6881); err != nil {
 		t.Fatal(err)
 	}
-	if got := requests(); len(got) != 2 || got[0] != [3]uint32{6881, 6881, 1} || got[1] != [3]uint32{6881, 0, 0} {
+	// A refusal is ErrRefused (go-nat-pmp says so only in its error's
+	// text, which this pins).
+	if _, _, err := g.Map(context.Background(), 6882, 1, time.Hour); !errors.Is(err, ErrRefused) {
+		t.Fatalf("a refused request: %v, want ErrRefused", err)
+	}
+	if got := requests()[:2]; len(got) != 2 || got[0] != [3]uint32{6881, 6881, 1} || got[1] != [3]uint32{6881, 0, 0} {
 		t.Fatalf("requests %v, want a 1s lease for 6881, then 6881 with port and lifetime 0", got)
 	}
 }

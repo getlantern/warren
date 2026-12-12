@@ -55,7 +55,7 @@ func main() {
 	community := flag.String("community", "groupdemo", "the community overlay (overlay.NewKey label) devices and routers share")
 	seeds := flag.String("seeds", "", "comma-separated host:port overlay routers to bootstrap from")
 	promote := flag.Bool("promote", true, "route for the overlay once this device shows it's reachable (a desktop on an open network, say); the status command shows its role")
-	portMap := flag.Bool("portmap", true, "ask the router (NAT-PMP or UPnP) to forward the DHT port, so strangers reach this device; the status command shows the mapping")
+	portMap := flag.Bool("portmap", true, "ask the router (NAT-PMP or UPnP) to forward the DHT port, so strangers reach this device; the status command shows the mapping (with -router, only if given: a router usually has a public address)")
 	router := flag.String("router", "", "run as an overlay router at this public IPv4 address instead of a device; it must be the address devices see, or they won't count it a member")
 	flag.Parse()
 
@@ -69,7 +69,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *router != "" {
-		if err := runRouter(ctx, *community, *router, *addr, seedAddrs, *portMap); err != nil {
+		routerMap := false // a router maps only if asked: most have public addresses
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "portmap" {
+				routerMap = *portMap
+			}
+		})
+		if err := runRouter(ctx, *community, *router, *addr, seedAddrs, routerMap); err != nil {
 			log.Fatalf("groupdemo: %v", err)
 		}
 		return
@@ -136,6 +142,21 @@ func runRouter(ctx context.Context, community, ip, addr string, seeds []netip.Ad
 			return netip.AddrPort{}
 		}})
 		defer m.Close()
+		go func() { // the address devices reach it at is the mapping's, once there is one
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+				if cur, ok := m.Current(); ok {
+					fmt.Printf("port mapping: %s forwards %v; devices use -seeds %s:%d\n", cur.Protocol, cur.External, pub, cur.External.Port())
+					return
+				}
+			}
+		}()
 	}
 	if len(seeds) > 0 {
 		bctx, cancel := context.WithTimeout(ctx, time.Minute)

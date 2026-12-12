@@ -36,9 +36,10 @@ type Gateway interface {
 	// Map forwards UDP external to this host's internal port for about
 	// lifetime, returning the port granted and for how long (0: until
 	// removed). A definite refusal wraps ErrRefused; any other error may
-	// have come after the router made the mapping.
+	// have come after the router made the mapping, which Unmap removes.
 	Map(ctx context.Context, internal, external uint16, lifetime time.Duration) (granted uint16, life time.Duration, err error)
-	// Unmap removes a mapping Map made.
+	// Unmap removes a mapping Map made, succeeding if there was none (a
+	// request whose reply was lost may or may not have made it).
 	Unmap(ctx context.Context, internal, external uint16) error
 }
 
@@ -75,16 +76,12 @@ const (
 	// renewPermanent is how often a mapping granted until removed is asked
 	// for again: routers forget them across reboots.
 	renewPermanent = 20 * time.Minute
-	callBound      = 10 * time.Second
+	callBound      = 10 * time.Second // the requests to a router, after discovery
 	unmapBound     = 2 * time.Second
-	// maxOwned bounds the forwards remembered for removal when deleting
-	// them keeps failing (a router no longer reachable): their leases end
-	// them.
-	maxOwned = 8
 )
 
-// grant is a forward the mapper may have made: asked for, and not yet
-// removed.
+// grant is a forward the mapper may have made: asked for (answered or
+// not: a reply can be lost after the router acted), and not yet removed.
 type grant struct {
 	gw                 Gateway
 	internal, external uint16
@@ -103,7 +100,7 @@ type Mapper struct {
 	ok    bool
 	gw    Gateway // the one cur came from
 	stale bool    // Refresh: find the router again before renewing
-	owned []grant
+	last  *grant  // the forward last asked for, until a delete confirms it gone
 }
 
 // Start maps cfg.Addr's port until Close.
@@ -193,15 +190,17 @@ var errNoAddr = errors.New("portmap: no socket to map")
 
 // step asks for the mapping once, returning when to ask again.
 func (m *Mapper) step(now time.Time) (time.Duration, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), callBound)
-	defer cancel()
+	parent, stop := context.WithCancel(context.Background())
+	defer stop()
 	go func() { // Close doesn't wait out a router that won't answer
 		select {
 		case <-m.done:
-			cancel()
-		case <-ctx.Done():
+			stop()
+		case <-parent.Done():
 		}
 	}()
+	ctx, cancel := context.WithTimeout(parent, callBound)
+	defer cancel()
 	addr := m.cfg.Addr()
 	m.mu.Lock()
 	cur, ok, gw, stale := m.cur, m.ok, m.gw, m.stale
@@ -222,13 +221,16 @@ func (m *Mapper) step(now time.Time) (time.Duration, error) {
 		// The router known didn't answer: maybe the network changed.
 	}
 	// Afresh: whatever was mapped goes (another port, or another router's
-	// view of us), and the routers are found again.
+	// view of us), and the routers are found again, on discovery's own
+	// budget; then the requests get theirs.
 	m.set(Mapping{}, false, nil)
 	m.release(ctx)
-	gws, err := m.cfg.Discover(ctx)
+	gws, err := m.cfg.Discover(parent)
 	if err != nil {
 		return 0, err
 	}
+	ctx, cancel = context.WithTimeout(parent, callBound)
+	defer cancel()
 	var errs []error
 	for _, gw := range gws {
 		if bound := addr.Addr().Unmap(); !bound.IsUnspecified() && gw.Local() != bound {
@@ -248,32 +250,34 @@ func (m *Mapper) step(now time.Time) (time.Duration, error) {
 	return 0, errors.Join(errs...)
 }
 
-// ask asks gw to forward external to port, recording the forward as ours
-// before asking (a request canceled before its answer may still take
-// effect) until it's removed.
+// ask asks gw to forward external to port. The forward is recorded as
+// last before asking, answered or not: a request whose reply is lost may
+// still have taken effect, and deleting one that wasn't made is harmless.
+// A different forward recorded before is deleted first.
 func (m *Mapper) ask(ctx context.Context, now time.Time, gw Gateway, port, external uint16) (Mapping, time.Duration, error) {
-	m.own(grant{gw, port, external})
+	g := grant{gw, port, external}
+	m.mu.Lock()
+	prev := m.last
+	m.mu.Unlock()
+	if prev != nil && *prev != g {
+		m.release(ctx)
+	}
+	m.mu.Lock()
+	m.last = &g
+	m.mu.Unlock()
 	granted, life, err := gw.Map(ctx, port, external, m.cfg.Lifetime)
 	if err != nil {
-		if errors.Is(err, ErrRefused) {
-			m.disown(grant{gw, port, external}) // refused: nothing was made
-		}
-		return Mapping{}, 0, err // a timeout may have come after the router made it: still owned
+		return Mapping{}, 0, err
 	}
 	if granted == 0 {
 		return Mapping{}, 0, errors.New("router granted no port")
 	}
-	if granted != external {
-		m.disown(grant{gw, port, external})
-		m.own(grant{gw, port, granted})
-	}
+	m.mu.Lock()
+	m.last = &grant{gw, port, granted}
+	m.mu.Unlock()
 	ext, err := gw.External(ctx)
 	if err != nil {
-		// Unusable without its address: removed now, not left forwarding
-		// while another router's mapping is in use (owned until it is).
-		if gw.Unmap(ctx, port, granted) == nil {
-			m.disown(grant{gw, port, granted})
-		}
+		m.release(ctx) // unusable without its address: not left forwarding
 		return Mapping{}, 0, err
 	}
 	next, expires := renewPermanent, time.Time{}
@@ -283,41 +287,21 @@ func (m *Mapper) ask(ctx context.Context, now time.Time, gw Gateway, port, exter
 	return Mapping{Protocol: gw.Protocol(), External: netip.AddrPortFrom(ext.Unmap(), granted), Internal: port, Expires: expires}, next, nil
 }
 
-func (m *Mapper) own(g grant) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, o := range m.owned {
-		if o == g {
-			return
-		}
-	}
-	if len(m.owned) >= maxOwned {
-		m.owned = m.owned[1:]
-	}
-	m.owned = append(m.owned, g)
-}
-
-func (m *Mapper) disown(g grant) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i, o := range m.owned {
-		if o == g {
-			m.owned = append(m.owned[:i], m.owned[i+1:]...)
-			return
-		}
-	}
-}
-
-// release removes the forwards owned, keeping those a router didn't
-// confirm removing for a later try.
+// release deletes the forward last asked for, forgetting it once the
+// router confirms (or says there was none).
 func (m *Mapper) release(ctx context.Context) {
 	m.mu.Lock()
-	owned := append([]grant(nil), m.owned...)
+	last := m.last
 	m.mu.Unlock()
-	for _, g := range owned {
-		if g.gw.Unmap(ctx, g.internal, g.external) == nil {
-			m.disown(g)
+	if last == nil {
+		return
+	}
+	if last.gw.Unmap(ctx, last.internal, last.external) == nil {
+		m.mu.Lock()
+		if m.last == last {
+			m.last = nil
 		}
+		m.mu.Unlock()
 	}
 }
 
