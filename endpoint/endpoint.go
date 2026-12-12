@@ -103,8 +103,11 @@ type Config struct {
 	// runs, follows a rebind, and is removed at Close (PortMapping reports
 	// it). Like Promote, it can't go with RelayOnly.
 	PortMap bool
-	// portmapDiscover finds the router; tests replace it.
-	portmapDiscover func(context.Context) (portmap.Gateway, error)
+	// portmapDiscover finds the routers; tests replace it, and set
+	// portmapAnyAddr so the mapper sees their loopback socket as on every
+	// address (it never maps a loopback one).
+	portmapDiscover func(context.Context) ([]portmap.Gateway, error)
+	portmapAnyAddr  bool
 	// RelayOnly never reveals this endpoint's addresses to peers: every
 	// connection goes through a relay router.
 	RelayOnly bool
@@ -530,7 +533,11 @@ func New(cfg Config) (*Endpoint, error) {
 	e.sockets.free = cfg.MaxPunchSockets
 	e.wg.Go(e.events)
 	if cfg.PortMap {
-		e.mapper = portmap.Start(portmap.Config{Port: e.port4, Discover: cfg.portmapDiscover})
+		addr := e.addr4
+		if cfg.portmapAnyAddr {
+			addr = func() netip.AddrPort { return netip.AddrPortFrom(netip.IPv4Unspecified(), e.addr4().Port()) }
+		}
+		e.mapper = portmap.Start(portmap.Config{Addr: addr, Discover: cfg.portmapDiscover})
 	}
 	if cfg.Promote && cfg.DHT.ReadOnly {
 		e.promoter = &promoter{e: e}
@@ -551,14 +558,23 @@ func (e *Endpoint) PortMapping() (portmap.Mapping, bool) {
 	return e.mapper.Current()
 }
 
-// port4 is the IPv4 DHT socket's port, 0 if there's none.
-func (e *Endpoint) port4() uint16 {
-	for _, a := range e.node.Addrs() {
+// addr4 is the open IPv4 DHT socket's address, invalid if there's none (a
+// failed rebind left it socketless).
+func (e *Endpoint) addr4() netip.AddrPort {
+	for _, a := range e.node.LiveAddrs() {
 		if a.Addr().Unmap().Is4() {
-			return a.Port()
+			return a
 		}
 	}
-	return 0
+	return netip.AddrPort{}
+}
+
+// refreshMapper tells the port mapper the DHT socket or network may have
+// changed.
+func (e *Endpoint) refreshMapper() {
+	if e.mapper != nil {
+		e.mapper.Refresh()
+	}
 }
 
 // Close stops the DHT node, and with it listening, and closes inbound
@@ -607,9 +623,7 @@ func (e *Endpoint) Rebind(ctx context.Context) error {
 	// Migrate even if a family failed to rebind: the others may carry the
 	// new paths. Whatever fails is retried by WatchNetwork.
 	dhtErr := rebind(ctx)
-	if e.mapper != nil {
-		e.mapper.Refresh() // a new socket's port, or a new network's router
-	}
+	e.refreshMapper() // a new socket's port, or a new network's router
 	migErr := e.migrateAll(ctx, false)
 	e.migratePending.Store(dhtErr != nil || migErr != nil)
 	if !errors.Is(dhtErr, context.Canceled) && !errors.Is(dhtErr, context.DeadlineExceeded) {
@@ -720,6 +734,7 @@ func (e *Endpoint) WatchNetwork(ctx context.Context, interval time.Duration) {
 				dhtErr = err // a failed check (canceled, say) keeps the retry pending
 				if err == nil && stale {
 					dhtErr = e.node.RebindStale(ctx)
+					e.refreshMapper()
 				}
 			}
 			migErr := e.migrateAll(ctx, true)

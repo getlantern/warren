@@ -207,6 +207,21 @@ func (n *Node) Addrs() []netip.AddrPort {
 	return out
 }
 
+// LiveAddrs lists the address of each node with an open socket, the
+// primary first. Addrs keeps a node's last address while a failed rebind
+// leaves it socketless; this doesn't.
+func (n *Node) LiveAddrs() []netip.AddrPort {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []netip.AddrPort
+	for _, f := range n.fams {
+		if f.conn != nil {
+			out = append(out, f.addr)
+		}
+	}
+	return out
+}
+
 // Events delivers events not tied to a caller's operation, such as
 // PartitionChanged, IsolationChanged and Incoming, from every node. Events
 // are dropped if not consumed. The channel is closed when the node shuts

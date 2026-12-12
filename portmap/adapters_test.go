@@ -1,0 +1,242 @@
+package portmap
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeIGD is a UPnP router: a device description with one
+// WANIPConnection:1 service, and its SOAP control endpoint.
+type fakeIGD struct {
+	mu            sync.Mutex
+	control       string // the description's controlURL
+	permanentOnly bool   // refuse a finite lease with UPnP error 725
+	leases        []string
+	deleted       []string // external ports
+}
+
+const igdDescription = `<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+ <specVersion><major>1</major><minor>0</minor></specVersion>
+ <device>
+  <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+  <friendlyName>fake</friendlyName><UDN>uuid:1</UDN>
+  <deviceList><device>
+   <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType><UDN>uuid:2</UDN>
+   <deviceList><device>
+    <deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType><UDN>uuid:3</UDN>
+    <serviceList><service>
+     <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+     <serviceId>urn:upnp-org:serviceId:WANIPConn1</serviceId>
+     <controlURL>%s</controlURL><eventSubURL>/evt</eventSubURL><SCPDURL>/scpd.xml</SCPDURL>
+    </service></serviceList>
+   </device></deviceList>
+  </device></deviceList>
+ </device>
+</root>`
+
+const soapEnvelope = `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>%s</s:Body></s:Envelope>`
+
+var leaseRE = regexp.MustCompile(`<NewLeaseDuration>(\d+)</NewLeaseDuration>`)
+var externalRE = regexp.MustCompile(`<NewExternalPort>(\d+)</NewExternalPort>`)
+
+func (f *fakeIGD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/desc.xml":
+		f.mu.Lock()
+		fmt.Fprintf(w, igdDescription, f.control)
+		f.mu.Unlock()
+	case "/moved.xml":
+		http.Redirect(w, r, "/desc.xml", http.StatusFound)
+	case "/ctl":
+		body, _ := io.ReadAll(r.Body)
+		action := r.Header.Get("SOAPAction")
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch {
+		case strings.Contains(action, "#AddPortMapping"):
+			lease := leaseRE.FindSubmatch(body)
+			if f.permanentOnly && lease != nil && string(lease[1]) != "0" {
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprintf(w, soapEnvelope, `<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>725</errorCode><errorDescription>OnlyPermanentLeasesSupported</errorDescription></UPnPError></detail></s:Fault>`)
+				return
+			}
+			if lease != nil {
+				f.leases = append(f.leases, string(lease[1]))
+			}
+			fmt.Fprintf(w, soapEnvelope, `<u:AddPortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/>`)
+		case strings.Contains(action, "#DeletePortMapping"):
+			if m := externalRE.FindSubmatch(body); m != nil {
+				f.deleted = append(f.deleted, string(m[1]))
+			}
+			fmt.Fprintf(w, soapEnvelope, `<u:DeletePortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/>`)
+		case strings.Contains(action, "#GetExternalIPAddress"):
+			fmt.Fprintf(w, soapEnvelope, `<u:GetExternalIPAddressResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewExternalIPAddress>203.0.113.5</NewExternalIPAddress></u:GetExternalIPAddressResponse>`)
+		default:
+			http.Error(w, "unknown action "+action, http.StatusBadRequest)
+		}
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// igdServer serves f on loopback, which stands for the gateway.
+func igdServer(t *testing.T, f *fakeIGD) (*httptest.Server, netip.Addr) {
+	t.Helper()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	return srv, netip.MustParseAddr("127.0.0.1")
+}
+
+// A UPnP router that takes only permanent leases is asked again for one,
+// and its outside address and deletes go through.
+func TestUPnPAdapter(t *testing.T) {
+	f := &fakeIGD{control: "/ctl", permanentOnly: true}
+	srv, gw := igdServer(t, f)
+	loc, _ := url.Parse(srv.URL + "/desc.xml")
+	local := netip.MustParseAddr("192.168.1.20")
+	gws, err := upnpAt(context.Background(), loc, gw, local)
+	if err != nil || len(gws) != 1 {
+		t.Fatalf("upnpAt: %v (%d services)", err, len(gws))
+	}
+	g := gws[0]
+	if g.Protocol() != "UPnP" || g.Local() != local {
+		t.Fatalf("protocol %q, local %v", g.Protocol(), g.Local())
+	}
+	granted, life, err := g.Map(context.Background(), 6881, 6881, time.Hour)
+	if err != nil || granted != 6881 || life != 0 {
+		t.Fatalf("Map: port %d, life %v, %v; want 6881 until removed (the router takes only permanent leases)", granted, life, err)
+	}
+	if f.leases[len(f.leases)-1] != "0" {
+		t.Fatalf("leases asked: %v, want the retry to ask 0", f.leases)
+	}
+	ext, err := g.External(context.Background())
+	if err != nil || ext != netip.MustParseAddr("203.0.113.5") {
+		t.Fatalf("External: %v, %v", ext, err)
+	}
+	if err := g.Unmap(context.Background(), 6881, 6881); err != nil || len(f.deleted) != 1 || f.deleted[0] != "6881" {
+		t.Fatalf("Unmap: %v, deleted %v", err, f.deleted)
+	}
+}
+
+// A service whose control URL is on another host is dropped: a neighbour's
+// description mustn't steer requests elsewhere.
+func TestUPnPControlElsewhere(t *testing.T) {
+	f := &fakeIGD{control: "http://192.0.2.1/ctl"}
+	srv, gw := igdServer(t, f)
+	loc, _ := url.Parse(srv.URL + "/desc.xml")
+	if gws, err := upnpAt(context.Background(), loc, gw, netip.MustParseAddr("192.168.1.20")); err == nil {
+		t.Fatalf("a service controlled at another host was kept: %d", len(gws))
+	}
+}
+
+// A description that redirects isn't followed.
+func TestUPnPNoRedirect(t *testing.T) {
+	f := &fakeIGD{control: "/ctl"}
+	srv, gw := igdServer(t, f)
+	loc, _ := url.Parse(srv.URL + "/moved.xml")
+	if _, err := upnpAt(context.Background(), loc, gw, netip.MustParseAddr("192.168.1.20")); err == nil {
+		t.Fatal("a redirected description was followed")
+	}
+}
+
+// Only http URLs on the gateway's address are fetched.
+func TestOnGateway(t *testing.T) {
+	gw := netip.MustParseAddr("192.168.1.1")
+	for raw, want := range map[string]bool{
+		"http://192.168.1.1:5000/desc.xml": true,
+		"http://192.168.1.2:5000/desc.xml": false,
+		"http://127.0.0.1:8080/admin":      false,
+		"https://192.168.1.1/desc.xml":     false,
+		"http://router.lan/desc.xml":       false,
+	} {
+		u, _ := url.Parse(raw)
+		if got := onGateway(u, gw); got != want {
+			t.Errorf("onGateway(%s) = %v, want %v", raw, got, want)
+		}
+	}
+}
+
+// natPMPServer answers NAT-PMP on 127.0.0.1:5351, returning the map
+// requests so far as (internal, external, lifetime).
+func natPMPServer(t *testing.T) func() [][3]uint32 {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5351})
+	if err != nil {
+		t.Skip("NAT-PMP's port 5351 is taken here:", err)
+	}
+	t.Cleanup(func() { c.Close() })
+	var mu sync.Mutex
+	var got [][3]uint32
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, from, err := c.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			if n < 2 {
+				continue
+			}
+			switch buf[1] {
+			case 0: // external address
+				resp := make([]byte, 12)
+				resp[1] = 128
+				copy(resp[8:], []byte{203, 0, 113, 6})
+				_, _ = c.WriteToUDPAddrPort(resp, from)
+			case 1: // map UDP
+				internal, external, life := binary.BigEndian.Uint16(buf[4:]), binary.BigEndian.Uint16(buf[6:]), binary.BigEndian.Uint32(buf[8:])
+				mu.Lock()
+				got = append(got, [3]uint32{uint32(internal), uint32(external), life})
+				mu.Unlock()
+				resp := make([]byte, 16)
+				resp[1] = 129
+				binary.BigEndian.PutUint16(resp[8:], internal)
+				binary.BigEndian.PutUint16(resp[10:], external)
+				binary.BigEndian.PutUint32(resp[12:], life)
+				_, _ = c.WriteToUDPAddrPort(resp, from)
+			}
+		}
+	}()
+	return func() [][3]uint32 {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([][3]uint32(nil), got...)
+	}
+}
+
+// NAT-PMP: a sub-second lease is asked as a second (zero would delete),
+// and Unmap asks for a zero lifetime.
+func TestNATPMPAdapter(t *testing.T) {
+	requests := natPMPServer(t)
+	g, err := discoverNATPMP(context.Background(), netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext, err := g.External(context.Background())
+	if err != nil || ext != netip.MustParseAddr("203.0.113.6") {
+		t.Fatalf("External: %v, %v", ext, err)
+	}
+	granted, life, err := g.Map(context.Background(), 6881, 6881, 500*time.Millisecond)
+	if err != nil || granted != 6881 || life != time.Second {
+		t.Fatalf("Map: %d, %v, %v; want 6881 for a second", granted, life, err)
+	}
+	if err := g.Unmap(context.Background(), 6881, 6881); err != nil {
+		t.Fatal(err)
+	}
+	if got := requests(); len(got) != 2 || got[0] != [3]uint32{6881, 6881, 1} || got[1] != [3]uint32{6881, 0, 0} {
+		t.Fatalf("requests %v, want a 1s lease for 6881, then 6881 with port and lifetime 0", got)
+	}
+}

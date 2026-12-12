@@ -2,6 +2,7 @@ package endpoint
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -17,12 +18,14 @@ import (
 // another.
 type loopRouter struct {
 	mu       sync.Mutex
+	fail     bool   // Map fails
 	grant    uint16 // granted instead of what's asked, if set
 	held     map[uint16]uint16
 	unmapped int
 }
 
-func (r *loopRouter) Protocol() string { return "loop" }
+func (r *loopRouter) Protocol() string  { return "loop" }
+func (r *loopRouter) Local() netip.Addr { return netip.MustParseAddr("127.0.0.1") }
 
 func (r *loopRouter) External(context.Context) (netip.Addr, error) {
 	return netip.MustParseAddr("127.0.0.1"), nil
@@ -31,6 +34,9 @@ func (r *loopRouter) External(context.Context) (netip.Addr, error) {
 func (r *loopRouter) Map(_ context.Context, internal, external uint16, _ time.Duration) (uint16, time.Duration, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.fail {
+		return 0, 0, errors.New("refused")
+	}
 	if r.grant != 0 {
 		external = r.grant
 	}
@@ -46,6 +52,10 @@ func (r *loopRouter) Unmap(_ context.Context, internal, _ uint16) error {
 	return nil
 }
 
+func (r *loopRouter) discover(context.Context) ([]portmap.Gateway, error) {
+	return []portmap.Gateway{r}, nil
+}
+
 // mapping is a read-only endpoint behind router that would wait an hour
 // for its address to hold, but for a mapping.
 func mapping(t *testing.T, seed netip.AddrPort, router *loopRouter) *Endpoint {
@@ -53,7 +63,7 @@ func mapping(t *testing.T, seed netip.AddrPort, router *loopRouter) *Endpoint {
 	e, err := New(Config{
 		DHT: member(true), DHTAddr: "127.0.0.1:0", DataIP: net.IPv4(127, 0, 0, 1),
 		Promote: true, PromoteAfter: time.Hour, PromoteTrial: time.Minute, PromoteCheck: 50 * time.Millisecond,
-		PortMap: true, portmapDiscover: func(context.Context) (portmap.Gateway, error) { return router, nil },
+		PortMap: true, portmapDiscover: router.discover, portmapAnyAddr: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -119,8 +129,7 @@ func quorum(t *testing.T, e *Endpoint) netip.Addr {
 // Close removes the mapping.
 func TestPortMapClose(t *testing.T) {
 	router := &loopRouter{held: map[uint16]uint16{}}
-	e, err := New(Config{DHT: member(true), DHTAddr: "127.0.0.1:0", PortMap: true,
-		portmapDiscover: func(context.Context) (portmap.Gateway, error) { return router, nil }})
+	e, err := New(Config{DHT: member(true), DHTAddr: "127.0.0.1:0", PortMap: true, portmapDiscover: router.discover, portmapAnyAddr: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,5 +153,57 @@ func TestPortMapClose(t *testing.T) {
 func TestPortMapRelayOnly(t *testing.T) {
 	if _, err := New(Config{DHT: member(true), DHTAddr: "127.0.0.1:0", PortMap: true, RelayOnly: true}); err == nil {
 		t.Fatal("PortMap with RelayOnly was accepted")
+	}
+}
+
+// A node promoted on a mapping goes back to read-only when the mapping goes:
+// strangers may have come in only through it.
+func TestPortMapLostDemotes(t *testing.T) {
+	seed := network(t, 8)
+	router := &loopRouter{held: map[uint16]uint16{}}
+	e := mapping(t, seed, router)
+	waitRole(t, e, RoleTrying, 10*time.Second)
+	router.mu.Lock()
+	router.fail = true
+	router.mu.Unlock()
+	e.refreshMapper()
+	waitRole(t, e, RoleReadOnly, 10*time.Second)
+}
+
+// One reflector answering from several ports is one vote on the port, as
+// on the address: it can't outvote two others.
+func TestConfirmsOneVotePerReflector(t *testing.T) {
+	ext := netip.MustParseAddr("198.51.100.7")
+	m := portmap.Mapping{External: netip.AddrPortFrom(ext, 4000)}
+	var seen []dht.Reflection
+	for port := uint16(1); port <= 3; port++ { // one host, three ports, all saying 4000
+		seen = append(seen, dht.Reflection{From: netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), port), Mapped: netip.AddrPortFrom(ext, 4000)})
+	}
+	for _, from := range []string{"192.0.2.2:1", "192.0.2.3:1"} { // two hosts saying 5000
+		seen = append(seen, dht.Reflection{From: netip.MustParseAddrPort(from), Mapped: netip.AddrPortFrom(ext, 5000)})
+	}
+	if confirms(m, ext, seen, false) {
+		t.Fatal("one host on three ports outvoted two hosts on the port")
+	}
+	if !confirms(m, ext, seen, true) {
+		t.Fatal("Unrestricted (peers told apart by address): three votes should beat two")
+	}
+}
+
+// A loopback socket isn't mapped (the router would forward to the LAN
+// address, where nothing listens).
+func TestPortMapLoopbackNotMapped(t *testing.T) {
+	router := &loopRouter{held: map[uint16]uint16{}}
+	e, err := New(Config{DHT: member(true), DHTAddr: "127.0.0.1:0", PortMap: true, portmapDiscover: router.discover})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	_, ok := e.PortMapping()
+	e.Close()
+	router.mu.Lock()
+	defer router.mu.Unlock()
+	if ok || len(router.held) != 0 || router.unmapped != 0 {
+		t.Fatalf("a loopback socket was mapped: held %v", router.held)
 	}
 }

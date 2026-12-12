@@ -14,6 +14,9 @@ import (
 // the mappings it holds.
 type fakeGateway struct {
 	mu       sync.Mutex
+	local    netip.Addr
+	extFail  bool // External fails
+	times    []time.Time
 	ext      netip.Addr
 	life     time.Duration     // granted; 0 until removed
 	grant    uint16            // granted instead of what's asked, if set
@@ -25,14 +28,23 @@ type fakeGateway struct {
 }
 
 func newFake() *fakeGateway {
-	return &fakeGateway{ext: netip.MustParseAddr("198.51.100.7"), life: time.Hour, held: map[uint16]uint16{}}
+	return &fakeGateway{local: netip.MustParseAddr("192.168.1.20"), ext: netip.MustParseAddr("198.51.100.7"), life: time.Hour, held: map[uint16]uint16{}}
 }
 
 func (g *fakeGateway) Protocol() string { return "fake" }
 
+func (g *fakeGateway) Local() netip.Addr {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.local
+}
+
 func (g *fakeGateway) External(context.Context) (netip.Addr, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.extFail {
+		return netip.Addr{}, errors.New("no address")
+	}
 	return g.ext, nil
 }
 
@@ -40,6 +52,7 @@ func (g *fakeGateway) Map(_ context.Context, internal, external uint16, _ time.D
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.maps++
+	g.times = append(g.times, time.Now())
 	g.asked = append(g.asked, external)
 	if g.fail {
 		return 0, 0, errors.New("no answer")
@@ -80,9 +93,11 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-func discoverer(gws ...*fakeGateway) (func(context.Context) (Gateway, error), *atomic.Int32) {
+// discoverer finds gws[i] on the ith discovery (the last thereafter), nil
+// for none.
+func discoverer(gws ...*fakeGateway) (func(context.Context) ([]Gateway, error), *atomic.Int32) {
 	var n atomic.Int32
-	return func(context.Context) (Gateway, error) {
+	return func(context.Context) ([]Gateway, error) {
 		i := int(n.Add(1)) - 1
 		if i >= len(gws) {
 			i = len(gws) - 1
@@ -90,8 +105,13 @@ func discoverer(gws ...*fakeGateway) (func(context.Context) (Gateway, error), *a
 		if gws[i] == nil {
 			return nil, errors.New("no router")
 		}
-		return gws[i], nil
+		return []Gateway{gws[i]}, nil
 	}, &n
+}
+
+// at is a socket on every address, at port.
+func at(port uint16) func() netip.AddrPort {
+	return func() netip.AddrPort { return netip.AddrPortFrom(netip.IPv4Unspecified(), port) }
 }
 
 // It asks for the same external port as the internal one, and reports
@@ -99,7 +119,7 @@ func discoverer(gws ...*fakeGateway) (func(context.Context) (Gateway, error), *a
 func TestMapsSamePort(t *testing.T) {
 	g := newFake()
 	disc, _ := discoverer(g)
-	m := Start(Config{Port: func() uint16 { return 6881 }, Discover: disc})
+	m := Start(Config{Addr: at(6881), Discover: disc})
 	defer m.Close()
 	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
 	cur, _ := m.Current()
@@ -114,13 +134,10 @@ func TestMapsSamePort(t *testing.T) {
 // A lease is renewed at half its length, asking for the port granted
 // before (a NAT-PMP router may grant another than asked).
 func TestRenewsGrantedPort(t *testing.T) {
-	old := minRenew
-	minRenew = 10 * time.Millisecond
-	defer func() { minRenew = old }()
 	g := newFake()
 	g.life, g.grant = 100*time.Millisecond, 40000
 	disc, _ := discoverer(g)
-	m := Start(Config{Port: func() uint16 { return 6881 }, Discover: disc})
+	m := Start(Config{Addr: at(6881), Discover: disc})
 	defer m.Close()
 	waitFor(t, "renewals", func() bool { n, _, _, _ := g.snapshot(); return n >= 3 })
 	_, _, asked, _ := g.snapshot()
@@ -132,6 +149,15 @@ func TestRenewsGrantedPort(t *testing.T) {
 			t.Fatalf("renewal asked for %d, want the granted 40000 (all asked: %v)", a, asked)
 		}
 	}
+	// Each renewal comes well before the lease lapses: at half of it.
+	g.mu.Lock()
+	times := append([]time.Time(nil), g.times...)
+	g.mu.Unlock()
+	for i := 1; i < len(times); i++ {
+		if gap := times[i].Sub(times[i-1]); gap >= 90*time.Millisecond {
+			t.Fatalf("renewal %d came %v after the last, past most of the 100ms lease", i, gap)
+		}
+	}
 }
 
 // A new local port (the socket replaced) is mapped, the old one removed.
@@ -140,7 +166,7 @@ func TestPortChange(t *testing.T) {
 	port.Store(6881)
 	g := newFake()
 	disc, _ := discoverer(g)
-	m := Start(Config{Port: func() uint16 { return uint16(port.Load()) }, Discover: disc})
+	m := Start(Config{Addr: func() netip.AddrPort { return at(uint16(port.Load()))() }, Discover: disc})
 	defer m.Close()
 	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
 	port.Store(7000)
@@ -158,7 +184,7 @@ func TestRediscoversInStep(t *testing.T) {
 	first, second := newFake(), newFake()
 	second.ext = netip.MustParseAddr("203.0.113.9")
 	disc, n := discoverer(first, second)
-	m := Start(Config{Port: func() uint16 { return 6881 }, Discover: disc, Retry: time.Hour})
+	m := Start(Config{Addr: at(6881), Discover: disc, Retry: time.Hour})
 	defer m.Close()
 	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
 	first.mu.Lock()
@@ -177,7 +203,7 @@ func TestRediscoversInStep(t *testing.T) {
 // With no router, it reports none and backs off.
 func TestNoRouter(t *testing.T) {
 	disc, n := discoverer(nil)
-	m := Start(Config{Port: func() uint16 { return 6881 }, Discover: disc, Retry: 50 * time.Millisecond, MaxRetry: 100 * time.Millisecond})
+	m := Start(Config{Addr: at(6881), Discover: disc, Retry: 50 * time.Millisecond, MaxRetry: 100 * time.Millisecond})
 	defer m.Close()
 	waitFor(t, "a few tries", func() bool { return n.Load() >= 3 })
 	if _, ok := m.Current(); ok {
@@ -193,7 +219,7 @@ func TestNoRouter(t *testing.T) {
 func TestNoPort(t *testing.T) {
 	g := newFake()
 	disc, n := discoverer(g)
-	m := Start(Config{Port: func() uint16 { return 0 }, Discover: disc, Retry: 20 * time.Millisecond})
+	m := Start(Config{Addr: func() netip.AddrPort { return netip.AddrPort{} }, Discover: disc, Retry: 20 * time.Millisecond})
 	time.Sleep(100 * time.Millisecond)
 	m.Close()
 	if n.Load() != 0 {
@@ -205,7 +231,7 @@ func TestNoPort(t *testing.T) {
 func TestCloseUnmaps(t *testing.T) {
 	g := newFake()
 	disc, _ := discoverer(g)
-	m := Start(Config{Port: func() uint16 { return 6881 }, Discover: disc})
+	m := Start(Config{Addr: at(6881), Discover: disc})
 	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
 	m.Close()
 	m.Close() // twice is fine
@@ -222,10 +248,126 @@ func TestPermanent(t *testing.T) {
 	g := newFake()
 	g.life = 0
 	disc, _ := discoverer(g)
-	m := Start(Config{Port: func() uint16 { return 6881 }, Discover: disc})
+	m := Start(Config{Addr: at(6881), Discover: disc})
 	defer m.Close()
 	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
 	if c, _ := m.Current(); !c.Expires.IsZero() {
 		t.Fatalf("a permanent mapping expires %v", c.Expires)
+	}
+}
+
+// Close may be called from several goroutines at once.
+func TestCloseConcurrent(t *testing.T) {
+	g := newFake()
+	disc, _ := discoverer(g)
+	m := Start(Config{Addr: at(6881), Discover: disc})
+	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(m.Close)
+	}
+	wg.Wait()
+	if _, held, _, _ := g.snapshot(); len(held) != 0 {
+		t.Fatalf("still held after Close: %v", held)
+	}
+}
+
+// A forward the router made is removed at Close even if what followed
+// failed (its outside address, here), so no mapping was reported.
+func TestCloseUnmapsUnreported(t *testing.T) {
+	g := newFake()
+	g.extFail = true
+	disc, _ := discoverer(g)
+	m := Start(Config{Addr: at(6881), Discover: disc, Retry: time.Hour})
+	waitFor(t, "a request", func() bool { n, _, _, _ := g.snapshot(); return n >= 1 })
+	if _, ok := m.Current(); ok {
+		t.Fatal("a mapping reported though the router's address failed")
+	}
+	m.Close()
+	if _, held, _, _ := g.snapshot(); len(held) != 0 {
+		t.Fatalf("a forward the router made outlived Close: %v", held)
+	}
+}
+
+// When the first router refuses, the next is asked.
+func TestFallsBackToNextRouter(t *testing.T) {
+	refuses, grants := newFake(), newFake()
+	refuses.fail = true
+	grants.ext = netip.MustParseAddr("203.0.113.9")
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) {
+		return []Gateway{refuses, grants}, nil
+	}})
+	defer m.Close()
+	waitFor(t, "a mapping", func() bool { c, ok := m.Current(); return ok && c.External.Addr() == grants.ext })
+}
+
+// A socket bound to one address is mapped only by a router forwarding to
+// it: another would forward to where nothing (or something else) listens.
+func TestBoundAddress(t *testing.T) {
+	g := newFake() // forwards to 192.168.1.20
+	disc, n := discoverer(g)
+	m := Start(Config{Addr: func() netip.AddrPort { return netip.MustParseAddrPort("192.168.1.99:6881") }, Discover: disc,
+		Retry: 20 * time.Millisecond})
+	waitFor(t, "a discovery", func() bool { return n.Load() >= 1 })
+	time.Sleep(50 * time.Millisecond)
+	m.Close()
+	if maps, _, _, _ := g.snapshot(); maps != 0 {
+		t.Fatalf("asked a router forwarding to 192.168.1.20 to map a socket on 192.168.1.99 (%d requests)", maps)
+	}
+	same := newFake()
+	disc2, _ := discoverer(same)
+	m2 := Start(Config{Addr: func() netip.AddrPort { return netip.MustParseAddrPort("192.168.1.20:6881") }, Discover: disc2})
+	defer m2.Close()
+	waitFor(t, "a mapping for the router's address", func() bool { _, ok := m2.Current(); return ok })
+}
+
+// A loopback socket is never mapped.
+func TestLoopbackNotMapped(t *testing.T) {
+	disc, n := discoverer(newFake())
+	m := Start(Config{Addr: func() netip.AddrPort { return netip.MustParseAddrPort("127.0.0.1:6881") }, Discover: disc,
+		Retry: 20 * time.Millisecond})
+	time.Sleep(100 * time.Millisecond)
+	m.Close()
+	if n.Load() != 0 {
+		t.Fatal("asked a router to map a loopback socket")
+	}
+}
+
+// Refresh finds the router again even when the one known still answers:
+// this host's address on it may have changed, and an old mapping would
+// forward to the old one.
+func TestRefreshNewLocalAddress(t *testing.T) {
+	before, after := newFake(), newFake()
+	after.local = netip.MustParseAddr("192.168.1.77")
+	disc, n := discoverer(before, after)
+	m := Start(Config{Addr: at(6881), Discover: disc, Retry: time.Hour})
+	defer m.Close()
+	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
+	m.Refresh()
+	waitFor(t, "a second discovery", func() bool { return n.Load() == 2 })
+	waitFor(t, "the new mapping", func() bool {
+		_, held, _, _ := after.snapshot()
+		return len(held) == 1
+	})
+	if _, held, _, _ := before.snapshot(); len(held) != 0 {
+		t.Fatalf("the old mapping (to the old address) wasn't removed: %v", held)
+	}
+}
+
+// An expired mapping isn't reported.
+func TestCurrentExpired(t *testing.T) {
+	m := &Mapper{cur: Mapping{Internal: 6881, Expires: time.Now().Add(-time.Second)}, ok: true}
+	if _, ok := m.Current(); ok {
+		t.Fatal("an expired mapping reported as held")
+	}
+}
+
+// A positive lifetime under a second is a second, not zero: zero deletes
+// to NAT-PMP and is forever to UPnP.
+func TestLeaseSeconds(t *testing.T) {
+	for d, want := range map[time.Duration]uint32{0: 0, time.Millisecond: 1, time.Second: 1, 1500 * time.Millisecond: 2, time.Hour: 3600} {
+		if got := leaseSeconds(d); got != want {
+			t.Errorf("leaseSeconds(%v) = %d, want %d", d, got, want)
+		}
 	}
 }

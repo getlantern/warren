@@ -977,3 +977,23 @@ func TestSetRole(t *testing.T) {
 		t.Fatal("SetRole on a family it doesn't run succeeded")
 	}
 }
+
+// A node a failed rebind left socketless keeps its address in Addrs but
+// not in LiveAddrs.
+func TestLiveAddrs(t *testing.T) {
+	n, err := Listen("127.0.0.1:0", dht.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if got := n.LiveAddrs(); len(got) != 1 || got[0] != n.Addr() {
+		t.Fatalf("LiveAddrs %v, want [%v]", got, n.Addr())
+	}
+	n.swap(n.fams[0], nil) // as a rebind that couldn't bind
+	if got := n.LiveAddrs(); len(got) != 0 {
+		t.Fatalf("LiveAddrs %v after losing its socket, want none", got)
+	}
+	if len(n.Addrs()) != 1 {
+		t.Fatal("Addrs dropped the address too")
+	}
+}

@@ -2,15 +2,21 @@ package portmap
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/huin/goupnp"
 	"github.com/huin/goupnp/dcps/internetgateway2"
+	"github.com/huin/goupnp/httpu"
+	"github.com/huin/goupnp/soap"
+	"github.com/huin/goupnp/ssdp"
 	natpmp "github.com/jackpal/go-nat-pmp"
 	"github.com/libp2p/go-netroute"
 )
@@ -18,58 +24,92 @@ import (
 // discoverBound bounds Discover: a UPnP search waits out its replies.
 const discoverBound = 5 * time.Second
 
-// Discover finds the router, asking NAT-PMP at the default gateway and
-// searching for UPnP IGD services at once. NAT-PMP is preferred: it maps
-// outbound traffic too (see the package doc). Among UPnP services, one on
-// the default gateway is preferred, as some relays claim to be routers.
-func Discover(ctx context.Context) (Gateway, error) {
+// Discover finds the routers that might forward a port, in the order to
+// try them: NAT-PMP at the default gateway first (it maps outbound traffic
+// too: see the package doc), then the default gateway's UPnP IGD services
+// (WANIPConnection 2, then 1, then WANPPPConnection 1). Answering here
+// doesn't mean a router will grant a mapping: the Mapper tries the next
+// when one refuses.
+//
+// Only the default gateway is asked. Any device on the LAN can answer a
+// UPnP search, naming a URL for us to fetch; one that isn't the gateway is
+// ignored before anything is fetched, descriptions are fetched without
+// following redirects, and a service whose control URL is elsewhere is
+// dropped, so a neighbour can't steer requests to other hosts (or to this
+// one's loopback services).
+func Discover(ctx context.Context) ([]Gateway, error) {
 	ctx, cancel := context.WithTimeout(ctx, discoverBound)
 	defer cancel()
+	gw, local, err := defaultGateway()
+	if err != nil {
+		return nil, err
+	}
 	type found struct {
-		gw  Gateway
+		gws []Gateway
 		err error
 	}
-	gw, gwErr := defaultGateway()
-	pmp := make(chan found, 1)
-	if gwErr == nil {
-		go func() {
-			g, err := discoverNATPMP(ctx, gw)
-			pmp <- found{g, err}
-		}()
-	} else {
-		pmp <- found{nil, gwErr}
-	}
-	igd := make(chan found, 1)
+	pmp, igd := make(chan found, 1), make(chan found, 1)
 	go func() {
-		g, err := discoverUPnP(ctx, gw)
-		igd <- found{g, err}
+		g, err := discoverNATPMP(ctx, gw, local)
+		if err != nil {
+			pmp <- found{nil, err}
+			return
+		}
+		pmp <- found{[]Gateway{g}, nil}
 	}()
-	p := <-pmp
-	if p.err == nil {
-		return p.gw, nil
+	go func() {
+		gws, err := discoverUPnP(ctx, gw, local)
+		igd <- found{gws, err}
+	}()
+	p, u := <-pmp, <-igd
+	all := append(p.gws, u.gws...)
+	if len(all) == 0 {
+		return nil, fmt.Errorf("portmap: no router maps ports (NAT-PMP: %v; UPnP: %v)", p.err, u.err)
 	}
-	u := <-igd
-	if u.err == nil {
-		return u.gw, nil
-	}
-	return nil, fmt.Errorf("portmap: no router maps ports (NAT-PMP: %v; UPnP: %v)", p.err, u.err)
+	return all, nil
 }
 
-// defaultGateway is the IPv4 default route's next hop.
-func defaultGateway() (netip.Addr, error) {
+// defaultGateway is the IPv4 default route's next hop, and this host's
+// address toward it (what a router forwards to).
+func defaultGateway() (gw, local netip.Addr, err error) {
 	r, err := netroute.New()
 	if err != nil {
-		return netip.Addr{}, err
+		return gw, local, err
 	}
-	_, gw, _, err := r.Route(net.IPv4zero)
+	_, ip, _, err := r.Route(net.IPv4zero)
+	if err != nil {
+		return gw, local, err
+	}
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok || !a.Unmap().Is4() {
+		return gw, local, errors.New("portmap: no IPv4 default gateway")
+	}
+	gw = a.Unmap()
+	if local, err = localToward(gw); err != nil {
+		return netip.Addr{}, netip.Addr{}, err
+	}
+	return gw, local, nil
+}
+
+// localToward is the address this host sends from to reach gw. Dialing UDP
+// only picks a route: nothing is sent.
+func localToward(gw netip.Addr) (netip.Addr, error) {
+	c, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(gw, 9)))
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	a, ok := netip.AddrFromSlice(gw)
-	if !ok || !a.Unmap().Is4() {
-		return netip.Addr{}, errors.New("portmap: no IPv4 default gateway")
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap(), nil
+}
+
+// leaseSeconds converts a lifetime to the whole seconds both protocols
+// take, rounding a positive one up: zero means delete to NAT-PMP and
+// forever to UPnP.
+func leaseSeconds(d time.Duration) uint32 {
+	if d <= 0 {
+		return 0
 	}
-	return a.Unmap(), nil
+	return uint32((d + time.Second - 1) / time.Second)
 }
 
 // withContext runs f, returning early when ctx ends: go-nat-pmp takes no
@@ -93,18 +133,23 @@ func withContext[T any](ctx context.Context, f func() (T, error)) (T, error) {
 	}
 }
 
-// natPMP is a router answering NAT-PMP (RFC 6886).
-type natPMP struct{ c *natpmp.Client }
+// natPMP is a router answering NAT-PMP (RFC 6886). It forwards to the
+// address our requests come from.
+type natPMP struct {
+	c     *natpmp.Client
+	local netip.Addr
+}
 
-func discoverNATPMP(ctx context.Context, gw netip.Addr) (Gateway, error) {
-	n := &natPMP{natpmp.NewClientWithTimeout(gw.AsSlice(), 2*time.Second)}
+func discoverNATPMP(ctx context.Context, gw, local netip.Addr) (Gateway, error) {
+	n := &natPMP{natpmp.NewClientWithTimeout(gw.AsSlice(), 2*time.Second), local}
 	if _, err := n.External(ctx); err != nil {
 		return nil, err
 	}
 	return n, nil
 }
 
-func (n *natPMP) Protocol() string { return "NAT-PMP" }
+func (n *natPMP) Protocol() string  { return "NAT-PMP" }
+func (n *natPMP) Local() netip.Addr { return n.local }
 
 func (n *natPMP) External(ctx context.Context) (netip.Addr, error) {
 	r, err := withContext(ctx, n.c.GetExternalAddress)
@@ -116,7 +161,7 @@ func (n *natPMP) External(ctx context.Context) (netip.Addr, error) {
 
 func (n *natPMP) Map(ctx context.Context, internal, external uint16, lifetime time.Duration) (uint16, time.Duration, error) {
 	r, err := withContext(ctx, func() (*natpmp.AddPortMappingResult, error) {
-		return n.c.AddPortMapping("udp", int(internal), int(external), int(lifetime/time.Second))
+		return n.c.AddPortMapping("udp", int(internal), int(external), int(leaseSeconds(lifetime)))
 	})
 	if err != nil {
 		return 0, 0, err
@@ -124,7 +169,9 @@ func (n *natPMP) Map(ctx context.Context, internal, external uint16, lifetime ti
 	return r.MappedExternalPort, time.Duration(r.PortMappingLifetimeInSeconds) * time.Second, nil
 }
 
-// Unmap asks for a zero lifetime, which deletes (RFC 6886 §3.4).
+// Unmap asks for a zero lifetime, which deletes whatever maps internal
+// (RFC 6886 §3.4): it needs no external port, so it also removes a mapping
+// a request canceled before its answer may have made.
 func (n *natPMP) Unmap(ctx context.Context, internal, _ uint16) error {
 	_, err := withContext(ctx, func() (*natpmp.AddPortMappingResult, error) {
 		return n.c.AddPortMapping("udp", int(internal), 0, 0)
@@ -138,82 +185,150 @@ type igdClient interface {
 		internalPort uint16, internalClient string, enabled bool, description string, lease uint32) error
 	DeletePortMappingCtx(ctx context.Context, remoteHost string, externalPort uint16, protocol string) error
 	GetExternalIPAddressCtx(ctx context.Context) (string, error)
-	GetServiceClient() *goupnp.ServiceClient
 }
 
-// upnp is a router answering UPnP IGD.
+// upnp is one UPnP IGD service on the gateway.
 type upnp struct {
 	c     igdClient
-	local string // this host's address as the router sees it
+	local netip.Addr // this host's address, the mapping's target
 }
 
-func discoverUPnP(ctx context.Context, gw netip.Addr) (Gateway, error) {
-	type found struct {
-		clients []igdClient
-		err     error
+// igdServices are the connection services that map ports, in preference
+// order, each wrapped in its typed client.
+var igdServices = []struct {
+	urn  string
+	wrap func(goupnp.ServiceClient) igdClient
+}{
+	{internetgateway2.URN_WANIPConnection_2, func(sc goupnp.ServiceClient) igdClient {
+		return &internetgateway2.WANIPConnection2{ServiceClient: sc}
+	}},
+	{internetgateway2.URN_WANIPConnection_1, func(sc goupnp.ServiceClient) igdClient {
+		return &internetgateway2.WANIPConnection1{ServiceClient: sc}
+	}},
+	{internetgateway2.URN_WANPPPConnection_1, func(sc goupnp.ServiceClient) igdClient {
+		return &internetgateway2.WANPPPConnection1{ServiceClient: sc}
+	}},
+}
+
+// discoverUPnP searches for IGD services and returns the gateway's.
+func discoverUPnP(ctx context.Context, gw, local netip.Addr) ([]Gateway, error) {
+	hc, err := httpu.NewHTTPUClient()
+	if err != nil {
+		return nil, err
 	}
-	searches := []func(context.Context) ([]igdClient, error){
-		func(ctx context.Context) ([]igdClient, error) {
-			cs, _, err := internetgateway2.NewWANIPConnection2ClientsCtx(ctx)
-			return asIGD(cs), err
-		},
-		func(ctx context.Context) ([]igdClient, error) {
-			cs, _, err := internetgateway2.NewWANIPConnection1ClientsCtx(ctx)
-			return asIGD(cs), err
-		},
-		func(ctx context.Context) ([]igdClient, error) {
-			cs, _, err := internetgateway2.NewWANPPPConnection1ClientsCtx(ctx)
-			return asIGD(cs), err
-		},
-	}
-	results := make([]chan found, len(searches))
-	for i, search := range searches {
-		results[i] = make(chan found, 1)
-		go func() {
-			cs, err := search(ctx)
-			results[i] <- found{cs, err}
-		}()
-	}
-	var all []igdClient
-	var errs []error
-	for _, r := range results { // in preference order: IPv2, IPv1, PPP
-		f := <-r
-		all = append(all, f.clients...)
-		if f.err != nil {
-			errs = append(errs, f.err)
-		}
-	}
-	var pick igdClient
-	for _, c := range all {
-		if c.GetServiceClient().LocalAddr() == nil {
-			continue // no address to forward to
-		}
-		if pick == nil {
-			pick = c
-		}
-		if loc := c.GetServiceClient().Location; gw.IsValid() && loc != nil && loc.Hostname() == gw.String() {
-			pick = c
+	defer func() { _ = hc.Close() }()
+	var locs []*url.URL
+	seen := map[string]bool{}
+	for _, svc := range igdServices {
+		resps, err := ssdp.SSDPRawSearchCtx(ctx, hc, svc.urn, 2, 2)
+		if err != nil && ctx.Err() != nil {
 			break
 		}
+		for _, r := range resps {
+			loc, err := url.Parse(r.Header.Get("Location"))
+			if err != nil || seen[loc.String()] || !onGateway(loc, gw) {
+				continue // a neighbour's answer, not the gateway's: never fetched
+			}
+			seen[loc.String()] = true
+			locs = append(locs, loc)
+		}
 	}
-	if pick == nil {
+	var gws []Gateway
+	var errs []error
+	for _, loc := range locs {
+		g, err := upnpAt(ctx, loc, gw, local)
+		gws = append(gws, g...)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(gws) == 0 {
 		if err := errors.Join(errs...); err != nil {
 			return nil, err
 		}
-		return nil, errors.New("no IGD service found")
+		return nil, errors.New("no IGD service on the gateway")
 	}
-	return &upnp{c: pick, local: pick.GetServiceClient().LocalAddr().String()}, nil
+	return gws, nil
 }
 
-func asIGD[C igdClient](cs []C) []igdClient {
-	out := make([]igdClient, len(cs))
-	for i, c := range cs {
-		out[i] = c
+// onGateway reports whether u is an http URL on the gateway's address.
+func onGateway(u *url.URL, gw netip.Addr) bool {
+	if u == nil || u.Scheme != "http" {
+		return false
 	}
-	return out
+	a, err := netip.ParseAddr(u.Hostname())
+	return err == nil && a.Unmap() == gw
 }
 
-func (u *upnp) Protocol() string { return "UPnP" }
+// noRedirects is how descriptions and control requests are fetched: a
+// redirect could point anywhere.
+var noRedirects = http.Client{
+	Timeout:       5 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// upnpAt is the IGD services described at loc, a URL on gw, keeping those
+// whose control URL is on gw too.
+func upnpAt(ctx context.Context, loc *url.URL, gw, local netip.Addr) ([]Gateway, error) {
+	root, err := fetchRoot(ctx, loc)
+	if err != nil {
+		return nil, err
+	}
+	var gws []Gateway
+	for _, svc := range igdServices {
+		scs, err := goupnp.NewServiceClientsFromRootDevice(root, loc, svc.urn)
+		if err != nil {
+			continue // the device hasn't this one
+		}
+		for _, sc := range scs {
+			if !onGateway(&sc.SOAPClient.EndpointURL, gw) {
+				continue // a control URL elsewhere
+			}
+			sc.SOAPClient.HTTPClient = noRedirects
+			gws = append(gws, &upnp{c: svc.wrap(sc), local: local})
+		}
+	}
+	if len(gws) == 0 {
+		return nil, fmt.Errorf("no usable IGD service at %v", loc)
+	}
+	return gws, nil
+}
+
+// fetchRoot fetches and parses the device description at loc, as
+// goupnp.DeviceByURLCtx does, but with noRedirects rather than goupnp's
+// shared client.
+func fetchRoot(ctx context.Context, loc *url.URL) (*goupnp.RootDevice, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loc.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := noRedirects.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("device description at %v: %s", loc, resp.Status)
+	}
+	root := new(goupnp.RootDevice)
+	d := xml.NewDecoder(http.MaxBytesReader(nil, resp.Body, 1<<20))
+	d.DefaultSpace = goupnp.DeviceXMLNamespace
+	d.CharsetReader = goupnp.CharsetReaderDefault
+	if err := d.Decode(root); err != nil {
+		return nil, fmt.Errorf("device description at %v: %w", loc, err)
+	}
+	base := loc
+	if root.URLBaseStr != "" {
+		if base, err = url.Parse(root.URLBaseStr); err != nil {
+			return nil, fmt.Errorf("device description at %v: URLBase: %w", loc, err)
+		}
+	}
+	root.SetURLBase(base)
+	return root, nil
+}
+
+func (u *upnp) Protocol() string  { return "UPnP" }
+func (u *upnp) Local() netip.Addr { return u.local }
 
 func (u *upnp) External(ctx context.Context) (netip.Addr, error) {
 	s, err := u.c.GetExternalIPAddressCtx(ctx)
@@ -229,18 +344,25 @@ func (u *upnp) External(ctx context.Context) (netip.Addr, error) {
 
 // Map asks for external exactly: UPnP grants that port or refuses. An IGDv1
 // router that takes only permanent leases (error 725) is asked again for
-// one, removed at Close.
+// one; Close removes it.
 func (u *upnp) Map(ctx context.Context, internal, external uint16, lifetime time.Duration) (uint16, time.Duration, error) {
-	lease := uint32(lifetime / time.Second)
-	err := u.c.AddPortMappingCtx(ctx, "", external, "UDP", internal, u.local, true, "warren", lease)
-	if err != nil && strings.Contains(err.Error(), "725") {
+	lease := leaseSeconds(lifetime)
+	err := u.c.AddPortMappingCtx(ctx, "", external, "UDP", internal, u.local.String(), true, "warren", lease)
+	if err != nil && lease > 0 && isOnlyPermanent(err) {
 		lease = 0
-		err = u.c.AddPortMappingCtx(ctx, "", external, "UDP", internal, u.local, true, "warren", lease)
+		err = u.c.AddPortMappingCtx(ctx, "", external, "UDP", internal, u.local.String(), true, "warren", lease)
 	}
 	if err != nil {
 		return 0, 0, err
 	}
 	return external, time.Duration(lease) * time.Second, nil
+}
+
+// isOnlyPermanent reports a SOAP fault with UPnP error 725,
+// OnlyPermanentLeasesSupported.
+func isOnlyPermanent(err error) bool {
+	var f *soap.SOAPFaultError
+	return errors.As(err, &f) && f.Detail.UPnPError.Errorcode == 725
 }
 
 func (u *upnp) Unmap(ctx context.Context, _, external uint16) error {
