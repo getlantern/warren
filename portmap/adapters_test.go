@@ -25,7 +25,8 @@ type fakeIGD struct {
 	control       string // the description's controlURL
 	permanentOnly bool   // refuse a finite lease with UPnP error 725
 	leases        []string
-	deleted       []string // external ports
+	entries       map[string]string // external port → internal client, as the router holds them
+	deleted       []string          // external ports
 }
 
 const igdDescription = `<?xml version="1.0"?>
@@ -52,6 +53,9 @@ const soapEnvelope = `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.x
 
 var leaseRE = regexp.MustCompile(`<NewLeaseDuration>(\d+)</NewLeaseDuration>`)
 var externalRE = regexp.MustCompile(`<NewExternalPort>(\d+)</NewExternalPort>`)
+var clientRE = regexp.MustCompile(`<NewInternalClient>([^<]+)</NewInternalClient>`)
+
+const noSuchEntry = `<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>714</errorCode><errorDescription>NoSuchEntryInArray</errorDescription></UPnPError></detail></s:Fault>`
 
 func (f *fakeIGD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
@@ -77,14 +81,33 @@ func (f *fakeIGD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if lease != nil {
 				f.leases = append(f.leases, string(lease[1]))
 			}
+			if m, c := externalRE.FindSubmatch(body), clientRE.FindSubmatch(body); m != nil && c != nil {
+				if f.entries == nil {
+					f.entries = map[string]string{}
+				}
+				f.entries[string(m[1])] = string(c[1])
+			}
 			fmt.Fprintf(w, soapEnvelope, `<u:AddPortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/>`)
+		case strings.Contains(action, "#GetSpecificPortMappingEntry"):
+			m := externalRE.FindSubmatch(body)
+			client, ok := "", false
+			if m != nil {
+				client, ok = f.entries[string(m[1])]
+			}
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprintf(w, soapEnvelope, noSuchEntry)
+				return
+			}
+			fmt.Fprintf(w, soapEnvelope, `<u:GetSpecificPortMappingEntryResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewInternalPort>`+string(m[1])+`</NewInternalPort><NewInternalClient>`+client+`</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>x</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration></u:GetSpecificPortMappingEntryResponse>`)
 		case strings.Contains(action, "#DeletePortMapping"):
 			if m := externalRE.FindSubmatch(body); m != nil {
-				if string(m[1]) == "1" { // no such mapping
+				if _, ok := f.entries[string(m[1])]; !ok {
 					w.WriteHeader(http.StatusInternalServerError)
-					fmt.Fprintf(w, soapEnvelope, `<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>714</errorCode><errorDescription>NoSuchEntryInArray</errorDescription></UPnPError></detail></s:Fault>`)
+					fmt.Fprintf(w, soapEnvelope, noSuchEntry)
 					return
 				}
+				delete(f.entries, string(m[1]))
 				f.deleted = append(f.deleted, string(m[1]))
 			}
 			fmt.Fprintf(w, soapEnvelope, `<u:DeletePortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/>`)
@@ -143,6 +166,19 @@ func TestUPnPAdapter(t *testing.T) {
 	// One that was never made (a lost request) is already gone.
 	if err := g.Unmap(context.Background(), 1, 1); err != nil {
 		t.Fatalf("Unmap of a mapping that isn't there: %v, want nil (error 714 is gone)", err)
+	}
+	// One another host holds now (our 718's reply lost, or our lease lapsed
+	// and they took it) is left alone.
+	f.mu.Lock()
+	f.entries["7000"] = "192.168.1.55"
+	f.mu.Unlock()
+	if err := g.Unmap(context.Background(), 7000, 7000); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.entries["7000"] != "192.168.1.55" || len(f.deleted) != 1 {
+		t.Fatalf("another host's forward was deleted: entries %v, deleted %v", f.entries, f.deleted)
 	}
 }
 

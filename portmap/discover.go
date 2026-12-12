@@ -212,6 +212,8 @@ type igdClient interface {
 	AddPortMappingCtx(ctx context.Context, remoteHost string, externalPort uint16, protocol string,
 		internalPort uint16, internalClient string, enabled bool, description string, lease uint32) error
 	DeletePortMappingCtx(ctx context.Context, remoteHost string, externalPort uint16, protocol string) error
+	GetSpecificPortMappingEntryCtx(ctx context.Context, remoteHost string, externalPort uint16, protocol string) (
+		internalPort uint16, internalClient string, enabled bool, description string, lease uint32, err error)
 	GetExternalIPAddressCtx(ctx context.Context) (string, error)
 }
 
@@ -456,14 +458,33 @@ func isOnlyPermanent(err error) bool {
 	return errors.As(err, &f) && f.Detail.UPnPError.Errorcode == 725
 }
 
-// Unmap deletes the mapping; one that isn't there (UPnP error 714,
-// NoSuchEntryInArray: a request whose reply was lost never made it) is
-// already gone.
-func (u *upnp) Unmap(ctx context.Context, _, external uint16) error {
-	err := u.c.DeletePortMappingCtx(ctx, "", external, "UDP")
-	var fault *soap.SOAPFaultError
-	if errors.As(err, &fault) && fault.Detail.UPnPError.Errorcode == 714 {
+// Unmap deletes the mapping on external if it's ours. UPnP deletes by
+// external port alone, and the port may be another host's by now (our
+// request refused with 718, the reply lost; or our lease lapsed while we
+// slept and someone took it), so the entry is looked up first: one that
+// forwards elsewhere is left alone, and one that isn't there (UPnP error
+// 714, NoSuchEntryInArray: a lost request that never made it) is already
+// gone. A lookup that fails otherwise is an error: the record is kept, to
+// try again.
+func (u *upnp) Unmap(ctx context.Context, internal, external uint16) error {
+	port, client, _, _, _, err := u.c.GetSpecificPortMappingEntryCtx(ctx, "", external, "UDP")
+	if isNoSuchEntry(err) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if a, perr := netip.ParseAddr(strings.TrimSpace(client)); perr != nil || a.Unmap() != u.local || port != internal {
+		return nil // another host's (or another socket's) now: not ours to delete
+	}
+	if err := u.c.DeletePortMappingCtx(ctx, "", external, "UDP"); err != nil && !isNoSuchEntry(err) {
+		return err
+	}
+	return nil
+}
+
+// isNoSuchEntry reports UPnP error 714, NoSuchEntryInArray.
+func isNoSuchEntry(err error) bool {
+	var fault *soap.SOAPFaultError
+	return errors.As(err, &fault) && fault.Detail.UPnPError.Errorcode == 714
 }
