@@ -28,11 +28,15 @@ type Gateway interface {
 	// Local is this host's address as the router sees it: where its
 	// mappings forward to.
 	Local() netip.Addr
+	// Moved reports whether this host's address toward the router is no
+	// longer Local (renumbered): its mappings forward to the old one.
+	Moved() bool
 	// External is the router's outside address.
 	External(ctx context.Context) (netip.Addr, error)
 	// Map forwards UDP external to this host's internal port for about
 	// lifetime, returning the port granted and for how long (0: until
-	// removed).
+	// removed). A definite refusal wraps ErrRefused; any other error may
+	// have come after the router made the mapping.
 	Map(ctx context.Context, internal, external uint16, lifetime time.Duration) (granted uint16, life time.Duration, err error)
 	// Unmap removes a mapping Map made.
 	Unmap(ctx context.Context, internal, external uint16) error
@@ -209,7 +213,7 @@ func (m *Mapper) step(now time.Time) (time.Duration, error) {
 		return 0, errNoAddr
 	}
 	port := addr.Port()
-	if ok && !stale && gw != nil && cur.Internal == port {
+	if ok && !stale && gw != nil && cur.Internal == port && !gw.Moved() {
 		got, next, err := m.ask(ctx, now, gw, port, cur.External.Port()) // renewing
 		if err == nil {
 			m.set(got, true, gw)
@@ -251,10 +255,10 @@ func (m *Mapper) ask(ctx context.Context, now time.Time, gw Gateway, port, exter
 	m.own(grant{gw, port, external})
 	granted, life, err := gw.Map(ctx, port, external, m.cfg.Lifetime)
 	if err != nil {
-		if ctx.Err() == nil {
+		if errors.Is(err, ErrRefused) {
 			m.disown(grant{gw, port, external}) // refused: nothing was made
 		}
-		return Mapping{}, 0, err
+		return Mapping{}, 0, err // a timeout may have come after the router made it: still owned
 	}
 	if granted == 0 {
 		return Mapping{}, 0, errors.New("router granted no port")
@@ -265,7 +269,12 @@ func (m *Mapper) ask(ctx context.Context, now time.Time, gw Gateway, port, exter
 	}
 	ext, err := gw.External(ctx)
 	if err != nil {
-		return Mapping{}, 0, err // the forward stays owned: removed later
+		// Unusable without its address: removed now, not left forwarding
+		// while another router's mapping is in use (owned until it is).
+		if gw.Unmap(ctx, port, granted) == nil {
+			m.disown(grant{gw, port, granted})
+		}
+		return Mapping{}, 0, err
 	}
 	next, expires := renewPermanent, time.Time{}
 	if life > 0 {

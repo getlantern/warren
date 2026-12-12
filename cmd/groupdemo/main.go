@@ -46,6 +46,7 @@ import (
 	"github.com/getlantern/warren/group/app"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
+	"github.com/getlantern/warren/portmap"
 )
 
 func main() {
@@ -68,7 +69,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *router != "" {
-		if err := runRouter(ctx, *community, *router, *addr, seedAddrs); err != nil {
+		if err := runRouter(ctx, *community, *router, *addr, seedAddrs, *portMap); err != nil {
 			log.Fatalf("groupdemo: %v", err)
 		}
 		return
@@ -114,7 +115,7 @@ func main() {
 
 // runRouter runs an overlay router at ip, the public address devices reach
 // it at (its ID must be valid for it under BEP 42), until ctx ends.
-func runRouter(ctx context.Context, community, ip, addr string, seeds []netip.AddrPort) error {
+func runRouter(ctx context.Context, community, ip, addr string, seeds []netip.AddrPort, portMap bool) error {
 	k := overlay.NewKey(community)
 	pub, err := netip.ParseAddr(ip)
 	if err != nil || !pub.Is4() {
@@ -125,6 +126,17 @@ func runRouter(ctx context.Context, community, ip, addr string, seeds []netip.Ad
 		return err
 	}
 	defer func() { _ = n.Close() }()
+	if portMap { // a router behind a home NAT, forwarded
+		m := portmap.Start(portmap.Config{Addr: func() netip.AddrPort {
+			for _, a := range n.LiveAddrs() {
+				if a.Addr().Is4() {
+					return a
+				}
+			}
+			return netip.AddrPort{}
+		}})
+		defer m.Close()
+	}
 	if len(seeds) > 0 {
 		bctx, cancel := context.WithTimeout(ctx, time.Minute)
 		_, err := n.Bootstrap(bctx, seeds)

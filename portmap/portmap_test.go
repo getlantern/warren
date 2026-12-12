@@ -3,6 +3,7 @@ package portmap
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,8 @@ type fakeGateway struct {
 	mu       sync.Mutex
 	local    netip.Addr
 	extFail  bool // External fails
+	moved    bool // this host renumbered
+	timeout  bool // Map makes the mapping, then reports a timeout
 	times    []time.Time
 	ext      netip.Addr
 	life     time.Duration     // granted; 0 until removed
@@ -32,6 +35,12 @@ func newFake() *fakeGateway {
 }
 
 func (g *fakeGateway) Protocol() string { return "fake" }
+
+func (g *fakeGateway) Moved() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.moved
+}
 
 func (g *fakeGateway) Local() netip.Addr {
 	g.mu.Lock()
@@ -55,12 +64,15 @@ func (g *fakeGateway) Map(_ context.Context, internal, external uint16, _ time.D
 	g.times = append(g.times, time.Now())
 	g.asked = append(g.asked, external)
 	if g.fail {
-		return 0, 0, errors.New("no answer")
+		return 0, 0, fmt.Errorf("%w: no", ErrRefused)
 	}
 	if g.grant != 0 {
 		external = g.grant
 	}
 	g.held[internal] = external
+	if g.timeout {
+		return 0, 0, errors.New("timed out") // the answer lost, the mapping made
+	}
 	return external, g.life, nil
 }
 
@@ -272,11 +284,11 @@ func TestCloseConcurrent(t *testing.T) {
 	}
 }
 
-// A forward the router made is removed at Close even if what followed
-// failed (its outside address, here), so no mapping was reported.
+// A forward the router made is removed at Close even when its answer was
+// lost (a timeout): it may well have taken effect.
 func TestCloseUnmapsUnreported(t *testing.T) {
 	g := newFake()
-	g.extFail = true
+	g.timeout = true
 	disc, _ := discoverer(g)
 	m := Start(Config{Addr: at(6881), Discover: disc, Retry: time.Hour})
 	waitFor(t, "a request", func() bool { n, _, _, _ := g.snapshot(); return n >= 1 })
@@ -370,4 +382,34 @@ func TestLeaseSeconds(t *testing.T) {
 			t.Errorf("leaseSeconds(%v) = %d, want %d", d, got, want)
 		}
 	}
+}
+
+// A forward made by a router whose address then can't be had is removed at
+// once, not left forwarding while another router's mapping is in use.
+func TestUnusableForwardRemoved(t *testing.T) {
+	noAddr, grants := newFake(), newFake()
+	noAddr.extFail = true
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) {
+		return []Gateway{noAddr, grants}, nil
+	}})
+	defer m.Close()
+	waitFor(t, "the second router's mapping", func() bool { _, ok := m.Current(); return ok })
+	if _, held, _, _ := noAddr.snapshot(); len(held) != 0 {
+		t.Fatalf("the first router still forwards %v while the second's mapping is used", held)
+	}
+}
+
+// A renumbered host doesn't renew through the router it moved away from
+// (its mapping forwards to the old address): it finds the router again.
+func TestRenumberedRediscovers(t *testing.T) {
+	g := newFake()
+	g.life = 100 * time.Millisecond
+	disc, n := discoverer(g)
+	m := Start(Config{Addr: at(6881), Discover: disc})
+	defer m.Close()
+	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
+	g.mu.Lock()
+	g.moved = true
+	g.mu.Unlock()
+	waitFor(t, "a rediscovery at renewal", func() bool { return n.Load() >= 2 })
 }

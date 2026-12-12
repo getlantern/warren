@@ -2,7 +2,7 @@ package endpoint
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -26,6 +26,7 @@ type loopRouter struct {
 
 func (r *loopRouter) Protocol() string  { return "loop" }
 func (r *loopRouter) Local() netip.Addr { return netip.MustParseAddr("127.0.0.1") }
+func (r *loopRouter) Moved() bool       { return false }
 
 func (r *loopRouter) External(context.Context) (netip.Addr, error) {
 	return netip.MustParseAddr("127.0.0.1"), nil
@@ -35,7 +36,7 @@ func (r *loopRouter) Map(_ context.Context, internal, external uint16, _ time.Du
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.fail {
-		return 0, 0, errors.New("refused")
+		return 0, 0, fmt.Errorf("%w: no", portmap.ErrRefused)
 	}
 	if r.grant != 0 {
 		external = r.grant
@@ -57,13 +58,14 @@ func (r *loopRouter) discover(context.Context) ([]portmap.Gateway, error) {
 }
 
 // mapping is a read-only endpoint behind router that would wait an hour
-// for its address to hold, but for a mapping.
-func mapping(t *testing.T, seed netip.AddrPort, router *loopRouter) *Endpoint {
+// for its address to hold, but for a mapping, and routes up to grace
+// without it once promoted on it.
+func mapping(t *testing.T, seed netip.AddrPort, router *loopRouter, grace ...time.Duration) *Endpoint {
 	t.Helper()
 	e, err := New(Config{
 		DHT: member(true), DHTAddr: "127.0.0.1:0", DataIP: net.IPv4(127, 0, 0, 1),
 		Promote: true, PromoteAfter: time.Hour, PromoteTrial: time.Minute, PromoteCheck: 50 * time.Millisecond,
-		PortMap: true, portmapDiscover: router.discover, portmapAnyAddr: true,
+		PortMap: true, portmapDiscover: router.discover, portmapAnyAddr: true, portmapGrace: append(grace, time.Millisecond)[0],
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -156,17 +158,29 @@ func TestPortMapRelayOnly(t *testing.T) {
 	}
 }
 
-// A node promoted on a mapping goes back to read-only when the mapping goes:
-// strangers may have come in only through it.
+// A node promoted on a mapping goes back to read-only when the mapping has
+// been gone its grace: strangers may have come in only through it.
 func TestPortMapLostDemotes(t *testing.T) {
 	seed := network(t, 8)
 	router := &loopRouter{held: map[uint16]uint16{}}
-	e := mapping(t, seed, router)
+	e := mapping(t, seed, router, 300*time.Millisecond)
 	waitRole(t, e, RoleTrying, 10*time.Second)
 	router.mu.Lock()
 	router.fail = true
 	router.mu.Unlock()
 	e.refreshMapper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) { // the mapping gone
+		if _, ok := e.PortMapping(); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the mapping outlived the router's refusal")
+		}
+	}
+	time.Sleep(150 * time.Millisecond) // within the grace: still promoted
+	if got := e.Role(); got != RoleTrying {
+		t.Fatalf("role %v within the grace, want still trying", got)
+	}
 	waitRole(t, e, RoleReadOnly, 10*time.Second)
 }
 

@@ -55,6 +55,11 @@ const (
 	// routing, unasked, for it to stay a router: one, any sender's choice,
 	// doesn't show strangers reach it.
 	minTrialSources = 2
+	// mapGrace is how long a node promoted on a mapping keeps routing
+	// without it: a renewal that fails once, or a rediscovery after a
+	// rebind, leaves none for seconds, and demoting drops every record
+	// held.
+	mapGrace = 5 * time.Minute
 )
 
 // promoter is Config.Promote's policy, as HyperDHT promotes a node it finds
@@ -74,7 +79,8 @@ type promoter struct {
 
 	ext        netip.Addr // the address it's steady at, or promoted for
 	extSince   time.Time
-	viaMap     bool // promoted while a mapping confirmed ext: reachable, maybe, only through it
+	viaMap     bool      // promoted while a mapping confirmed ext: reachable, maybe, only through it
+	mapLost    time.Time // when that mapping stopped confirming ext; zero while it does
 	trialStart time.Time
 	backoff    time.Duration
 	nextTry    time.Time
@@ -136,13 +142,13 @@ func (p *promoter) step(now time.Time) {
 		if p.e.node.SetRole(ctx, "udp4", p.routerID(p.ext), false) != nil {
 			return
 		}
-		p.trialStart, p.viaMap = now, mapped // SetRole started the unsolicited evidence over
+		p.trialStart, p.viaMap, p.mapLost = now, mapped, time.Time{} // SetRole started the unsolicited evidence over
 		p.role.Store(int32(RoleTrying))
 	case RoleTrying:
 		switch {
 		case r.External != p.ext || !eim: // moved, or a NAT that maps per destination now
 			p.demote(ctx, now, false) // moved: not a failed trial
-		case p.viaMap && !p.mapped(r.External, seen):
+		case p.mapGone(now, r.External, seen):
 			p.demote(ctx, now, false) // the mapping it relied on is gone
 		case r.UnsolicitedSources >= minTrialSources:
 			p.backoff = 0
@@ -151,10 +157,26 @@ func (p *promoter) step(now time.Time) {
 			p.demote(ctx, now, true)
 		}
 	case RoleRouter:
-		if r.External != p.ext || !eim || (p.viaMap && !p.mapped(r.External, seen)) {
+		if r.External != p.ext || !eim || p.mapGone(now, r.External, seen) {
 			p.demote(ctx, now, false) // moved, or lost the mapping strangers came in by
 		}
 	}
+}
+
+// mapGone reports whether a node promoted on a mapping has gone mapGrace
+// without one confirming its address.
+func (p *promoter) mapGone(now time.Time, ext netip.Addr, seen []dht.Reflection) bool {
+	if !p.viaMap {
+		return false
+	}
+	if p.mapped(ext, seen) {
+		p.mapLost = time.Time{}
+		return false
+	}
+	if p.mapLost.IsZero() {
+		p.mapLost = now
+	}
+	return now.Sub(p.mapLost) >= p.e.mapGrace()
 }
 
 // mapped reports whether the router forwards the port peers see us at

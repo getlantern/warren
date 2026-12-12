@@ -108,6 +108,7 @@ type Config struct {
 	// address (it never maps a loopback one).
 	portmapDiscover func(context.Context) ([]portmap.Gateway, error)
 	portmapAnyAddr  bool
+	portmapGrace    time.Duration // promoter's mapGrace, if set
 	// RelayOnly never reveals this endpoint's addresses to peers: every
 	// connection goes through a relay router.
 	RelayOnly bool
@@ -567,6 +568,14 @@ func (e *Endpoint) addr4() netip.AddrPort {
 		}
 	}
 	return netip.AddrPort{}
+}
+
+// mapGrace is how long a node promoted on a mapping routes without it.
+func (e *Endpoint) mapGrace() time.Duration {
+	if e.cfg.portmapGrace > 0 {
+		return e.cfg.portmapGrace
+	}
+	return mapGrace
 }
 
 // refreshMapper tells the port mapper the DHT socket or network may have

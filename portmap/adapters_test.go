@@ -112,7 +112,7 @@ func TestUPnPAdapter(t *testing.T) {
 		t.Fatalf("upnpAt: %v (%d services)", err, len(gws))
 	}
 	g := gws[0]
-	if g.Protocol() != "UPnP" || g.Local() != local {
+	if g.Protocol() != "UPnP" || g.Local() != local || !g.Moved() {
 		t.Fatalf("protocol %q, local %v", g.Protocol(), g.Local())
 	}
 	granted, life, err := g.Map(context.Background(), 6881, 6881, time.Hour)
