@@ -1613,7 +1613,12 @@ fixed. In stages, each its own PR:
    elsewhere are ignored unfetched, descriptions are fetched without
    following redirects, and control URLs off the gateway are dropped. A
    forward is deleted at `Close` or on a change whether or not its
-   request's reply arrived (a lost reply may follow the router acting).
+   request's reply arrived (a lost reply may follow the router acting),
+   and a UPnP delete first checks the entry is still ours (the port may be
+   another host's by then). Once per run it sweeps what an earlier one left
+   on a UPnP router (one killed before `Close`, on a router that takes only
+   permanent leases): entries labelled warren for this host whose port
+   nothing here holds any more, so another warren running here keeps its.
    `cmd/groupdemo` maps by default (`-portmap`; with `-router` only if
    given) and `status` shows the mapping; `mobile/groups` takes
    `Options.PortMap` and reports `Client.PortMapping`. Not yet: PCP (most

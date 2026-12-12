@@ -620,3 +620,32 @@ func TestRenewalChecksBoundAddress(t *testing.T) {
 		t.Fatalf("a forward to 192.168.1.20 kept for a socket on 192.168.1.99: %v", held)
 	}
 }
+
+// sweepingGateway is a router that can list its table: sweep counts its
+// calls.
+type sweepingGateway struct {
+	*fakeGateway
+	sweeps atomic.Int32
+	keep   atomic.Uint32
+}
+
+func (g *sweepingGateway) sweep(_ context.Context, keep uint16) (int, error) {
+	g.sweeps.Add(1)
+	g.keep.Store(uint32(keep))
+	return 0, nil
+}
+
+// An earlier run's leftovers are swept once per Mapper, on the router that
+// granted, keeping the port it maps: not on every renewal.
+func TestSweepOnce(t *testing.T) {
+	g := &sweepingGateway{fakeGateway: newFake()}
+	g.life = 100 * time.Millisecond
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) { return []Gateway{g}, nil }})
+	defer m.Close()
+	waitFor(t, "renewals", func() bool { n, _, _, _ := g.snapshot(); return n >= 3 })
+	m.Refresh()
+	waitFor(t, "a rediscovery's mapping", func() bool { n, _, _, _ := g.snapshot(); return n >= 4 })
+	if n := g.sweeps.Load(); n != 1 || g.keep.Load() != 6881 {
+		t.Fatalf("swept %d times (keeping %d), want once, keeping 6881", n, g.keep.Load())
+	}
+}

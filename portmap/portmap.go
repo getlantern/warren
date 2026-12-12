@@ -102,6 +102,7 @@ type Mapper struct {
 	ok    bool
 	gw    Gateway // the one cur came from
 	stale bool    // Refresh: find the router again before renewing
+	swept bool    // an earlier run's leftovers swept from a router once
 	last  *grant  // the forward last asked for, until a delete confirms it gone
 	// orphan is one whose delete failed when another was asked for (a
 	// router unreachable just then), retried at each release.
@@ -254,6 +255,7 @@ func (m *Mapper) step() (time.Duration, error) {
 				return 0, nil
 			}
 			m.set(got, true, gw)
+			m.sweepOnce(ctx, gw, port)
 			return next, nil
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", gw.Protocol(), err))
@@ -352,6 +354,19 @@ func (m *Mapper) release(ctx context.Context) {
 		}
 		m.mu.Unlock()
 	}
+}
+
+// sweepOnce removes, once per Mapper, what an earlier run left on gw (a
+// UPnP router: NAT-PMP's leases always end, and it can't list its table).
+func (m *Mapper) sweepOnce(ctx context.Context, gw Gateway, keep uint16) {
+	s, ok := gw.(interface {
+		sweep(context.Context, uint16) (int, error)
+	})
+	if !ok || m.swept {
+		return
+	}
+	m.swept = true
+	_, _ = s.sweep(ctx, keep)
 }
 
 // changed reports whether the socket or network moved on since addr was

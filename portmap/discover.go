@@ -214,6 +214,8 @@ type igdClient interface {
 	DeletePortMappingCtx(ctx context.Context, remoteHost string, externalPort uint16, protocol string) error
 	GetSpecificPortMappingEntryCtx(ctx context.Context, remoteHost string, externalPort uint16, protocol string) (
 		internalPort uint16, internalClient string, enabled bool, description string, lease uint32, err error)
+	GetGenericPortMappingEntryCtx(ctx context.Context, index uint16) (remoteHost string, externalPort uint16, protocol string,
+		internalPort uint16, internalClient string, enabled bool, description string, lease uint32, err error)
 	GetExternalIPAddressCtx(ctx context.Context) (string, error)
 }
 
@@ -436,10 +438,10 @@ func (u *upnp) External(ctx context.Context) (netip.Addr, error) {
 // one; Close removes it.
 func (u *upnp) Map(ctx context.Context, internal, external uint16, lifetime time.Duration) (uint16, time.Duration, error) {
 	lease := leaseSeconds(lifetime)
-	err := u.c.AddPortMappingCtx(ctx, "", external, "UDP", internal, u.local.String(), true, "warren", lease)
+	err := u.c.AddPortMappingCtx(ctx, "", external, "UDP", internal, u.local.String(), true, description, lease)
 	if err != nil && lease > 0 && isOnlyPermanent(err) {
 		lease = 0
-		err = u.c.AddPortMappingCtx(ctx, "", external, "UDP", internal, u.local.String(), true, "warren", lease)
+		err = u.c.AddPortMappingCtx(ctx, "", external, "UDP", internal, u.local.String(), true, description, lease)
 	}
 	var fault *soap.SOAPFaultError
 	if errors.As(err, &fault) {
@@ -481,6 +483,57 @@ func (u *upnp) Unmap(ctx context.Context, internal, external uint16) error {
 		return err
 	}
 	return nil
+}
+
+// description labels the forwards warren makes, for sweep to find.
+const description = "warren"
+
+// maxSweep bounds the entries sweep reads: a router's table is small.
+const maxSweep = 128
+
+// sweep deletes forwards an earlier run of warren on this host left behind:
+// a run killed before Close, on a router that takes only permanent leases,
+// leaves its forward for good, and a later run (on another port, an
+// ephemeral one say) has no record of it. An entry is stale if it's UDP,
+// labelled warren, forwards to this host on a port other than keep, and
+// nothing here holds that port any more: a live run's socket does (another
+// warren on this host, a groupdemo router beside a device), so its forward
+// is left alone. It returns how many it deleted.
+func (u *upnp) sweep(ctx context.Context, keep uint16) (int, error) {
+	type entry struct{ external, internal uint16 }
+	var stale []entry
+	for i := uint16(0); i < maxSweep; i++ {
+		_, ext, proto, port, client, _, desc, _, err := u.c.GetGenericPortMappingEntryCtx(ctx, i)
+		if err != nil {
+			break // past the last (713, SpecifiedArrayIndexInvalid), or the router won't say
+		}
+		a, perr := netip.ParseAddr(strings.TrimSpace(client))
+		if !strings.EqualFold(proto, "UDP") || desc != description || perr != nil || a.Unmap() != u.local || port == keep {
+			continue
+		}
+		if !portFree(u.local, port) {
+			continue // a live socket holds it
+		}
+		stale = append(stale, entry{ext, port})
+	}
+	n := 0
+	for _, e := range stale { // after reading: deleting shifts the indexes
+		if u.Unmap(ctx, e.internal, e.external) == nil {
+			n++
+		}
+	}
+	return n, ctx.Err()
+}
+
+// portFree reports whether nothing on this host holds UDP port on local
+// (binding it succeeds), as after the run that held it died.
+func portFree(local netip.Addr, port uint16) bool {
+	c, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, port)))
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
 }
 
 // isNoSuchEntry reports UPnP error 714, NoSuchEntryInArray.

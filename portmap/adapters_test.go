@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,8 @@ type fakeIGD struct {
 	permanentOnly bool   // refuse a finite lease with UPnP error 725
 	leases        []string
 	entries       map[string]string // external port → internal client, as the router holds them
+	ports         map[string]string // external port → internal port, if not the same
+	descs         map[string]string // external port → description, if not "warren"
 	deleted       []string          // external ports
 }
 
@@ -88,6 +91,31 @@ func (f *fakeIGD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				f.entries[string(m[1])] = string(c[1])
 			}
 			fmt.Fprintf(w, soapEnvelope, `<u:AddPortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/>`)
+		case strings.Contains(action, "#GetGenericPortMappingEntry"):
+			idx := regexp.MustCompile(`<NewPortMappingIndex>(\d+)</NewPortMappingIndex>`).FindSubmatch(body)
+			keys := make([]string, 0, len(f.entries))
+			for k := range f.entries {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			i := -1
+			if idx != nil {
+				fmt.Sscan(string(idx[1]), &i)
+			}
+			if i < 0 || i >= len(keys) {
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprintf(w, soapEnvelope, `<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>713</errorCode><errorDescription>SpecifiedArrayIndexInvalid</errorDescription></UPnPError></detail></s:Fault>`)
+				return
+			}
+			k := keys[i]
+			port, desc := k, "warren"
+			if p, ok := f.ports[k]; ok {
+				port = p
+			}
+			if d, ok := f.descs[k]; ok {
+				desc = d
+			}
+			fmt.Fprintf(w, soapEnvelope, `<u:GetGenericPortMappingEntryResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewRemoteHost></NewRemoteHost><NewExternalPort>`+k+`</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>`+port+`</NewInternalPort><NewInternalClient>`+f.entries[k]+`</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>`+desc+`</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration></u:GetGenericPortMappingEntryResponse>`)
 		case strings.Contains(action, "#GetSpecificPortMappingEntry"):
 			m := externalRE.FindSubmatch(body)
 			client, ok := "", false
@@ -99,7 +127,11 @@ func (f *fakeIGD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprintf(w, soapEnvelope, noSuchEntry)
 				return
 			}
-			fmt.Fprintf(w, soapEnvelope, `<u:GetSpecificPortMappingEntryResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewInternalPort>`+string(m[1])+`</NewInternalPort><NewInternalClient>`+client+`</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>x</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration></u:GetSpecificPortMappingEntryResponse>`)
+			internal := string(m[1])
+			if p, ok := f.ports[internal]; ok {
+				internal = p
+			}
+			fmt.Fprintf(w, soapEnvelope, `<u:GetSpecificPortMappingEntryResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewInternalPort>`+internal+`</NewInternalPort><NewInternalClient>`+client+`</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>x</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration></u:GetSpecificPortMappingEntryResponse>`)
 		case strings.Contains(action, "#DeletePortMapping"):
 			if m := externalRE.FindSubmatch(body); m != nil {
 				if _, ok := f.entries[string(m[1])]; !ok {
@@ -306,5 +338,49 @@ func TestNoProxy(t *testing.T) {
 	tr, ok := noRedirects.Transport.(*http.Transport)
 	if !ok || tr.Proxy != nil {
 		t.Fatal("the gateway client may use a proxy from the environment")
+	}
+}
+
+// sweep removes what an earlier run on this host left behind: warren's
+// own entries for this host whose port nothing holds any more. Another
+// host's, another label's, the port in use now, and one a live socket
+// holds (another warren here) stay.
+func TestUPnPSweep(t *testing.T) {
+	f := &fakeIGD{control: "/ctl"}
+	srv, gw := igdServer(t, f)
+	loc, _ := url.Parse(srv.URL + "/desc.xml")
+	local := netip.MustParseAddr("127.0.0.1") // so the port checks bind for real
+	gws, err := upnpAt(context.Background(), loc, gw, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) // another warren, running
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	livePort := fmt.Sprint(live.LocalAddr().(*net.UDPAddr).Port)
+	free, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) // a dead run's port
+	freePort := fmt.Sprint(free.LocalAddr().(*net.UDPAddr).Port)
+	free.Close()
+	f.mu.Lock()
+	f.entries = map[string]string{
+		"40001": "127.0.0.1",    // a dead run's: removed
+		"40002": "127.0.0.1",    // a live one's: kept
+		"40003": "192.168.1.55", // another host's: kept
+		"40004": "127.0.0.1",    // not warren's: kept
+		"40005": "127.0.0.1",    // the port kept now: kept
+	}
+	f.ports = map[string]string{"40001": freePort, "40002": livePort, "40003": freePort, "40004": freePort, "40005": "6881"}
+	f.descs = map[string]string{"40004": "someone else"}
+	f.mu.Unlock()
+	n, err := gws[0].(*upnp).sweep(context.Background(), 6881)
+	if err != nil || n != 1 {
+		t.Fatalf("sweep removed %d (%v), want 1", n, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.entries["40001"]; ok || len(f.entries) != 4 {
+		t.Fatalf("after sweep: %v, want all but 40001", f.entries)
 	}
 }
