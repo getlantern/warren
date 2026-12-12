@@ -264,3 +264,11 @@ func TestNATPMPAdapter(t *testing.T) {
 		t.Fatalf("requests %v, want a 1s lease for 6881, then 6881 with port and lifetime 0", got)
 	}
 }
+
+// Requests to the gateway never go through an environment proxy.
+func TestNoProxy(t *testing.T) {
+	tr, ok := noRedirects.Transport.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Fatal("the gateway client may use a proxy from the environment")
+	}
+}

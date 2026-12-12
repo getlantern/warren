@@ -181,7 +181,7 @@ func (m *Mapper) run() {
 		case <-t.C:
 		}
 		var err error
-		wait, err = m.step(time.Now())
+		wait, err = m.step()
 		if err != nil {
 			retry = min(max(2*retry, m.cfg.Retry), m.cfg.MaxRetry)
 			wait = retry
@@ -194,7 +194,7 @@ func (m *Mapper) run() {
 var errNoAddr = errors.New("portmap: no socket to map")
 
 // step asks for the mapping once, returning when to ask again.
-func (m *Mapper) step(now time.Time) (time.Duration, error) {
+func (m *Mapper) step() (time.Duration, error) {
 	parent, stop := context.WithCancel(context.Background())
 	defer stop()
 	go func() { // Close doesn't wait out a router that won't answer
@@ -218,7 +218,7 @@ func (m *Mapper) step(now time.Time) (time.Duration, error) {
 	}
 	port := addr.Port()
 	if ok && !stale && gw != nil && cur.Internal == port && !gw.Moved() {
-		got, next, err := m.ask(ctx, now, gw, port, cur.External.Port()) // renewing
+		got, next, err := m.ask(ctx, gw, port, cur.External.Port()) // renewing
 		if err == nil {
 			m.set(got, true, gw)
 			return next, nil
@@ -240,12 +240,19 @@ func (m *Mapper) step(now time.Time) (time.Duration, error) {
 	defer cancel()
 	var errs []error
 	for _, gw := range gws {
+		if m.changed(addr) { // the socket or network changed while discovering: start over
+			return 0, nil
+		}
 		if bound := addr.Addr().Unmap(); !bound.IsUnspecified() && gw.Local() != bound {
 			errs = append(errs, fmt.Errorf("%s forwards to %v, not the socket's %v", gw.Protocol(), gw.Local(), bound))
 			continue
 		}
-		got, next, err := m.ask(ctx, now, gw, port, port) // the same port: see the package doc
+		got, next, err := m.ask(ctx, gw, port, port) // the same port: see the package doc
 		if err == nil {
+			if m.changed(addr) { // overtaken while asking: not current
+				m.release(ctx)
+				return 0, nil
+			}
 			m.set(got, true, gw)
 			return next, nil
 		}
@@ -261,7 +268,7 @@ func (m *Mapper) step(now time.Time) (time.Duration, error) {
 // last before asking, answered or not: a request whose reply is lost may
 // still have taken effect, and deleting one that wasn't made is harmless.
 // A different forward recorded before is deleted first.
-func (m *Mapper) ask(ctx context.Context, now time.Time, gw Gateway, port, external uint16) (Mapping, time.Duration, error) {
+func (m *Mapper) ask(ctx context.Context, gw Gateway, port, external uint16) (Mapping, time.Duration, error) {
 	g := grant{gw, port, external}
 	m.mu.Lock()
 	prev := m.last
@@ -270,15 +277,20 @@ func (m *Mapper) ask(ctx context.Context, now time.Time, gw Gateway, port, exter
 	if prev != nil && !renewing {
 		m.release(ctx)
 		m.mu.Lock()
-		if m.last != nil { // its delete failed: kept for the next try, not overwritten
-			m.orphan = m.last
+		stuck := m.last != nil && m.orphan != nil
+		if m.last != nil && m.orphan == nil { // its delete failed: kept for the next try, not overwritten
+			m.orphan, m.last = m.last, nil
 		}
 		m.mu.Unlock()
+		if stuck { // both slots hold forwards not yet deleted: make no more until they go
+			return Mapping{}, 0, errors.New("portmap: earlier forwards not yet deleted")
+		}
 	}
 	m.mu.Lock()
 	m.last = &g
 	m.mu.Unlock()
 	granted, life, err := gw.Map(ctx, port, external, m.cfg.Lifetime)
+	grantedAt := time.Now() // the lease runs from the grant, not from before discovery
 	if err != nil {
 		if errors.Is(err, ErrRefused) && !renewing {
 			// Nothing was made, and the port may be another host's (UPnP's
@@ -306,7 +318,9 @@ func (m *Mapper) ask(ctx context.Context, now time.Time, gw Gateway, port, exter
 	}
 	next, expires := renewPermanent, time.Time{}
 	if life > 0 {
-		next, expires = life/2, now.Add(life) // well before it lapses, however short
+		// Half the lease from the grant, less the address lookup's time:
+		// well before it lapses, however short.
+		next, expires = max(life/2-time.Since(grantedAt), 0), grantedAt.Add(life)
 	}
 	return Mapping{Protocol: gw.Protocol(), External: netip.AddrPortFrom(ext.Unmap(), granted), Internal: port, Expires: expires}, next, nil
 }
@@ -331,6 +345,15 @@ func (m *Mapper) release(ctx context.Context) {
 		}
 		m.mu.Unlock()
 	}
+}
+
+// changed reports whether the socket or network moved on since addr was
+// read: another socket's address, or a Refresh.
+func (m *Mapper) changed(addr netip.AddrPort) bool {
+	m.mu.Lock()
+	stale := m.stale
+	m.mu.Unlock()
+	return stale || m.cfg.Addr() != addr
 }
 
 func (m *Mapper) set(cur Mapping, ok bool, gw Gateway) {

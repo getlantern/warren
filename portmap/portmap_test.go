@@ -500,3 +500,64 @@ func TestOrphanRetried(t *testing.T) {
 		t.Fatalf("the first router's forward, whose delete failed once, outlived Close: %v", held)
 	}
 }
+
+// A lease runs from the grant, not from before a slow discovery: a short
+// one isn't reported expired the moment it's granted.
+func TestLeaseFromGrant(t *testing.T) {
+	g := newFake()
+	g.life = time.Second
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) {
+		time.Sleep(700 * time.Millisecond) // a slow search
+		return []Gateway{g}, nil
+	}})
+	defer m.Close()
+	waitFor(t, "a mapping reported held", func() bool { _, ok := m.Current(); return ok })
+	// 400ms on, before its renewal at half the lease: timed from before the
+	// 700ms search, it would have lapsed already.
+	time.Sleep(400 * time.Millisecond)
+	if _, ok := m.Current(); !ok {
+		t.Fatal("a one-second lease reported expired 400ms after its grant")
+	}
+	// Nor renewed at once, as if half of it had already passed.
+	if n, _, _, _ := g.snapshot(); n != 1 {
+		t.Fatalf("%d requests within 400ms of a one-second grant, want 1 (renewal at half the lease)", n)
+	}
+}
+
+// A socket replaced while discovery runs isn't mapped at its old port.
+func TestChangedDuringDiscovery(t *testing.T) {
+	var port atomic.Uint32
+	port.Store(6881)
+	g := newFake()
+	release := make(chan struct{})
+	var once sync.Once
+	m := Start(Config{Addr: func() netip.AddrPort { return at(uint16(port.Load()))() }, Discover: func(context.Context) ([]Gateway, error) {
+		once.Do(func() { <-release }) // the first discovery waits for the change
+		return []Gateway{g}, nil
+	}})
+	defer m.Close()
+	time.Sleep(50 * time.Millisecond)
+	port.Store(7000)
+	close(release)
+	waitFor(t, "the new port mapped", func() bool { c, ok := m.Current(); return ok && c.Internal == 7000 })
+	if _, held, asked, _ := g.snapshot(); held[6881] != 0 || asked[0] != 7000 {
+		t.Fatalf("held %v, asked %v: the replaced socket's port was asked for", held, asked)
+	}
+}
+
+// With a forward already orphaned and the next one's delete failing too,
+// no more are asked for until they go: none is forgotten.
+func TestStuckCleanupStopsAsking(t *testing.T) {
+	a, b, c := newFake(), newFake(), newFake()
+	a.timeout, a.unmapFail = true, 100
+	b.timeout, b.unmapFail = true, 100
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) {
+		return []Gateway{a, b, c}, nil
+	}, Retry: time.Hour})
+	waitFor(t, "the second router asked", func() bool { n, _, _, _ := b.snapshot(); return n >= 1 })
+	time.Sleep(50 * time.Millisecond)
+	if n, _, _, _ := c.snapshot(); n != 0 {
+		t.Fatalf("a third router was asked (%d) with two forwards not yet deleted", n)
+	}
+	m.Close()
+}

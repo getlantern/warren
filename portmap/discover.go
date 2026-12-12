@@ -136,7 +136,9 @@ func leaseSeconds(d time.Duration) uint32 {
 }
 
 // withContext runs f, returning early when ctx ends: go-nat-pmp takes no
-// context (its own timeout bounds f).
+// context (its own timeout bounds f). Only for reads: a request that
+// changes the router mustn't be abandoned, since go-nat-pmp keeps retrying
+// it and could recreate a forward after Close deleted it.
 func withContext[T any](ctx context.Context, f func() (T, error)) (T, error) {
 	type result struct {
 		v   T
@@ -183,10 +185,9 @@ func (n *natPMP) External(ctx context.Context) (netip.Addr, error) {
 	return netip.AddrFrom4(r.ExternalIPAddress), nil
 }
 
-func (n *natPMP) Map(ctx context.Context, internal, external uint16, lifetime time.Duration) (uint16, time.Duration, error) {
-	r, err := withContext(ctx, func() (*natpmp.AddPortMappingResult, error) {
-		return n.c.AddPortMapping("udp", int(internal), int(external), int(leaseSeconds(lifetime)))
-	})
+func (n *natPMP) Map(_ context.Context, internal, external uint16, lifetime time.Duration) (uint16, time.Duration, error) {
+	// Not abandoned on ctx (see withContext): the client's timeout bounds it.
+	r, err := n.c.AddPortMapping("udp", int(internal), int(external), int(leaseSeconds(lifetime)))
 	if err != nil && strings.HasPrefix(err.Error(), "Non-zero result code") { // go-nat-pmp's only word for a refusal
 		return 0, 0, fmt.Errorf("%w: %w", ErrRefused, err)
 	}
@@ -201,10 +202,8 @@ func (n *natPMP) Map(ctx context.Context, internal, external uint16, lifetime ti
 // a request canceled before its answer may have made. The router deletes
 // for the address the request comes from: after a renumber (Moved), the
 // old address's mapping is left to its lease.
-func (n *natPMP) Unmap(ctx context.Context, internal, _ uint16) error {
-	_, err := withContext(ctx, func() (*natpmp.AddPortMappingResult, error) {
-		return n.c.AddPortMapping("udp", int(internal), 0, 0)
-	})
+func (n *natPMP) Unmap(_ context.Context, internal, _ uint16) error {
+	_, err := n.c.AddPortMapping("udp", int(internal), 0, 0) // bounded by the client's timeout, as Map
 	return err
 }
 
@@ -341,6 +340,9 @@ func onGateway(u *url.URL, gw netip.Addr) bool {
 var noRedirects = http.Client{
 	Timeout:       5 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	// Direct, never through a proxy from the environment (HTTP_PROXY): these
+	// are requests to the LAN's gateway.
+	Transport: &http.Transport{Proxy: nil, MaxIdleConns: 2, IdleConnTimeout: 10 * time.Second},
 }
 
 // upnpAt is the IGD services described at loc, a URL on gw, keeping those
