@@ -159,6 +159,11 @@ func (s *session) do(ctx context.Context, line string) (bool, error) {
 		return true, nil
 	case "status":
 		s.out.printf("role: %v\n", a.Role())
+		if m, ok := a.PortMapping(); ok {
+			s.out.printf("port mapping: %s %v -> %d\n", m.Protocol, m.External, m.Internal)
+		} else {
+			s.out.printf("port mapping: none\n")
+		}
 	case "groups":
 		s.list()
 	case "create":

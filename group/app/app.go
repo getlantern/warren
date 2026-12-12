@@ -25,6 +25,7 @@ import (
 	"github.com/getlantern/warren/group/memberlog"
 	"github.com/getlantern/warren/group/node"
 	"github.com/getlantern/warren/group/roster"
+	"github.com/getlantern/warren/portmap"
 )
 
 // Config sets up an App.
@@ -182,6 +183,10 @@ func Open(ctx context.Context, cfg Config) (*App, error) {
 // Role is what this device's DHT node does for its overlay: read-only,
 // trying routing, or routing (endpoint.Config.Promote).
 func (a *App) Role() endpoint.Role { return a.host.Endpoint().Role() }
+
+// PortMapping is the port the router forwards to this device's DHT socket
+// (endpoint.Config.PortMap), if one is held.
+func (a *App) PortMapping() (portmap.Mapping, bool) { return a.host.Endpoint().PortMapping() }
 
 // LoadErrors lists the groups Open couldn't start, and why: their state is
 // kept, for a later Open to try again.

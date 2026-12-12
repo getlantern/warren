@@ -58,8 +58,9 @@ const (
 
 // promoter is Config.Promote's policy, as HyperDHT promotes a node it finds
 // reachable to persistent: a read-only node whose external address a quorum
-// of peers agree on, steady for PromoteAfter behind endpoint-independent
-// mapping, tries routing under an ID valid for that address (on the wire, a
+// of peers agree on, steady for PromoteAfter (or at once, if the router
+// forwards that address: mapped) behind endpoint-independent mapping, tries
+// routing under an ID valid for that address (on the wire, a
 // node joining from a new network); it stays a router if queries from at
 // least minTrialSources IPs it hasn't contacted arrive within PromoteTrial,
 // and goes back to read-only
@@ -99,6 +100,7 @@ func (p *promoter) step(now time.Time) {
 		r     dht.Reachability
 		eim   bool
 		found bool
+		seen  []netip.AddrPort // what peers reflect
 	)
 	if err := p.e.node.InspectEach(ctx, func(addr netip.AddrPort, d *dht.Node) {
 		if found || !addr.Addr().Is4() {
@@ -109,6 +111,7 @@ func (p *promoter) step(now time.Time) {
 		var obs []natprobe.Observation
 		for _, ref := range d.Reflections() {
 			obs = append(obs, natprobe.Observation{Order: ref.Order, Local: addr, Dest: ref.From, Mapped: ref.Mapped})
+			seen = append(seen, ref.Mapped)
 		}
 		eim = natprobe.Analyze(addr, obs).Mapping == natprobe.MappingEndpointIndependent
 	}); err != nil || !found {
@@ -124,7 +127,7 @@ func (p *promoter) step(now time.Time) {
 		if r.External != p.ext {
 			p.ext, p.extSince = r.External, now
 		}
-		if now.Sub(p.extSince) < cfg.PromoteAfter || now.Before(p.nextTry) {
+		if (now.Sub(p.extSince) < cfg.PromoteAfter && !p.mapped(r.External, seen)) || now.Before(p.nextTry) {
 			return
 		}
 		if p.e.node.SetRole(ctx, "udp4", p.routerID(p.ext), false) != nil {
@@ -147,6 +150,28 @@ func (p *promoter) step(now time.Time) {
 			p.demote(ctx, now, false)
 		}
 	}
+}
+
+// mapped reports whether the router forwards the port peers see us at
+// (Config.PortMap): the mapping's address is the quorum's, and its port the
+// one most of those reflections name. Then no waiting is needed to trust
+// the address: the router said it forwards it, and peers see it. A mapping
+// on another port (an outbound mapping that isn't it) or behind a second
+// NAT (a private outside address) doesn't count.
+func (p *promoter) mapped(ext netip.Addr, seen []netip.AddrPort) bool {
+	m, ok := p.e.PortMapping()
+	if !ok || m.External.Addr() != ext {
+		return false
+	}
+	ports := map[uint16]int{}
+	n := 0
+	for _, a := range seen {
+		if a.Addr().Unmap() == ext {
+			ports[a.Port()]++
+			n++
+		}
+	}
+	return 2*ports[m.External.Port()] > n
 }
 
 // demote goes back to read-only under the configured ID; after a trial no

@@ -27,6 +27,7 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/driver"
 	"github.com/getlantern/warren/natprobe"
+	"github.com/getlantern/warren/portmap"
 	"github.com/getlantern/warren/punch"
 )
 
@@ -81,8 +82,9 @@ type Config struct {
 	// Promote lets a read-only endpoint route and hold records for its
 	// overlay once it shows it's reachable (Role, promoter): its IPv4 node
 	// tries routing when a quorum of peers agree on its external address,
-	// steady for PromoteAfter (10 minutes if zero) behind endpoint-
-	// independent mapping, and keeps routing if queries from peers it never
+	// steady for PromoteAfter (10 minutes if zero; no wait with a PortMap
+	// mapping the reflections confirm) behind endpoint-independent
+	// mapping, and keeps routing if queries from peers it never
 	// contacted arrive within PromoteTrial (15 minutes if zero). It looks
 	// every PromoteCheck (a minute if zero). A router also relays others'
 	// connections, as every overlay router does (peers choose relays among
@@ -92,6 +94,17 @@ type Config struct {
 	// whose addresses a router would reveal.
 	Promote                                  bool
 	PromoteAfter, PromoteTrial, PromoteCheck time.Duration
+	// PortMap asks the router, by NAT-PMP or UPnP, to forward the IPv4 DHT
+	// socket's port (package portmap), so strangers reach it: on a home
+	// connection, what makes a device reachable enough to promote. With
+	// Promote, a mapping its peers' reflections agree with (the same
+	// address and port) lets it try routing without waiting PromoteAfter;
+	// the trial still decides. The mapping is renewed while the endpoint
+	// runs, follows a rebind, and is removed at Close (PortMapping reports
+	// it). Like Promote, it can't go with RelayOnly.
+	PortMap bool
+	// portmapDiscover finds the router; tests replace it.
+	portmapDiscover func(context.Context) (portmap.Gateway, error)
 	// RelayOnly never reveals this endpoint's addresses to peers: every
 	// connection goes through a relay router.
 	RelayOnly bool
@@ -239,7 +252,8 @@ func parseResume(b []byte) (id [16]byte, seq uint64, ok bool) {
 type Endpoint struct {
 	cfg      Config
 	node     *driver.Node
-	promoter *promoter // nil unless Config.Promote
+	promoter *promoter       // nil unless Config.Promote
+	mapper   *portmap.Mapper // nil unless Config.PortMap
 	limiter  inboundLimiter
 	accept   chan *Conn
 	slots    chan struct{}
@@ -481,6 +495,9 @@ func New(cfg Config) (*Endpoint, error) {
 	if cfg.PromoteAfter < 0 || cfg.PromoteTrial < 0 || cfg.PromoteCheck < 0 {
 		return nil, errors.New("endpoint: PromoteAfter, PromoteTrial and PromoteCheck can't be negative")
 	}
+	if cfg.PortMap && cfg.RelayOnly {
+		return nil, errors.New("endpoint: PortMap opens this endpoint to strangers, which RelayOnly mustn't")
+	}
 	if cfg.Promote {
 		if cfg.RelayOnly {
 			return nil, errors.New("endpoint: Promote reveals this endpoint's address, which RelayOnly mustn't")
@@ -512,6 +529,9 @@ func New(cfg Config) (*Endpoint, error) {
 	e.stallTimeout.Store(int64(cfg.StallTimeout))
 	e.sockets.free = cfg.MaxPunchSockets
 	e.wg.Go(e.events)
+	if cfg.PortMap {
+		e.mapper = portmap.Start(portmap.Config{Port: e.port4, Discover: cfg.portmapDiscover})
+	}
 	if cfg.Promote && cfg.DHT.ReadOnly {
 		e.promoter = &promoter{e: e}
 		e.wg.Go(e.promoter.run)
@@ -522,6 +542,25 @@ func New(cfg Config) (*Endpoint, error) {
 // DHT exposes the underlying node, e.g. for Bootstrap.
 func (e *Endpoint) DHT() *driver.Node { return e.node }
 
+// PortMapping is the port the router forwards to the IPv4 DHT socket
+// (Config.PortMap), if one is held.
+func (e *Endpoint) PortMapping() (portmap.Mapping, bool) {
+	if e.mapper == nil {
+		return portmap.Mapping{}, false
+	}
+	return e.mapper.Current()
+}
+
+// port4 is the IPv4 DHT socket's port, 0 if there's none.
+func (e *Endpoint) port4() uint16 {
+	for _, a := range e.node.Addrs() {
+		if a.Addr().Unmap().Is4() {
+			return a.Port()
+		}
+	}
+	return 0
+}
+
 // Close stops the DHT node, and with it listening, and closes inbound
 // connections not yet accepted.
 func (e *Endpoint) Close() error {
@@ -529,6 +568,9 @@ func (e *Endpoint) Close() error {
 	e.closed = true
 	e.mu.Unlock()
 	e.once.Do(func() { close(e.done) })
+	if e.mapper != nil {
+		e.mapper.Close() // the forward removed while the router's reachable
+	}
 	err := e.node.Close()
 	e.wg.Wait()
 	// Connections punched but never accepted are still ours to close.
@@ -565,6 +607,9 @@ func (e *Endpoint) Rebind(ctx context.Context) error {
 	// Migrate even if a family failed to rebind: the others may carry the
 	// new paths. Whatever fails is retried by WatchNetwork.
 	dhtErr := rebind(ctx)
+	if e.mapper != nil {
+		e.mapper.Refresh() // a new socket's port, or a new network's router
+	}
 	migErr := e.migrateAll(ctx, false)
 	e.migratePending.Store(dhtErr != nil || migErr != nil)
 	if !errors.Is(dhtErr, context.Canceled) && !errors.Is(dhtErr, context.DeadlineExceeded) {

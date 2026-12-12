@@ -939,9 +939,11 @@ that matters more than speed.
   on incompatible terms.
 - No bundled seed lists, country address ranges, or shippable snapshots.
 - No per-socket hook for VPN protection or interface binding.
-- No gomobile or C bindings.
-- No automatic choice of router or read-only mode.
-- No UPnP or NAT-PMP port mapping.
+- No C bindings (`mobile/groups` is a gomobile binding for private groups).
+- Promotion from read-only to router (`endpoint.Config.Promote`) covers the
+  IPv4 node only.
+- Port mapping (`endpoint.Config.PortMap`: NAT-PMP or UPnP, no PCP) covers
+  the IPv4 DHT socket only, not punch sockets.
 - Relays run over IPv4 only. A dual-stack node's snapshot covers only its
   IPv4 node.
 - No store-and-forward: both peers must be online to connect.

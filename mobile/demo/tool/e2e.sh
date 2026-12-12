@@ -24,7 +24,7 @@ waitfor() { # file pattern seconds
 }
 
 (cd "$repo" && go build -o "$work/groupdemo" ./cmd/groupdemo) || exit 1
-"$work/groupdemo" -router 127.0.0.1 -addr 127.0.0.1:0 >"$work/router.out" 2>&1 &
+"$work/groupdemo" -portmap=false -router 127.0.0.1 -addr 127.0.0.1:0 >"$work/router.out" 2>&1 &
 pids+=($!)
 waitfor "$work/router.out" "-seeds" 20 || fail "router never came up"
 seeds=$(grep -o -- '-seeds [^ ]*' "$work/router.out" | awk '{print $2}')
@@ -32,7 +32,7 @@ echo "router at $seeds"
 
 mkfifo "$work/cli.in"
 exec 3<>"$work/cli.in"
-"$work/groupdemo" -seeds "$seeds" -dir "$work/cli" <"$work/cli.in" >"$work/cli.out" 2>&1 &
+"$work/groupdemo" -portmap=false -seeds "$seeds" -dir "$work/cli" <"$work/cli.in" >"$work/cli.out" 2>&1 &
 pids+=($!)
 waitfor "$work/cli.out" "type help" 60 || fail "cli never came up"
 echo "create family" >&3
