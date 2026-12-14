@@ -131,10 +131,18 @@ class AppState extends ChangeNotifier {
       try {
         await api.open(dir: _dir, seeds: seeds.isEmpty ? defaultBootstrap : seeds, portMap: on);
         portMap = on; // what the groups now run with
+        // Unsaved, this run has it but the next launch starts as before:
+        // said, since that could reopen a port switched off.
+        var saved = false;
         try {
           final prefs = await SharedPreferences.getInstance();
-          await prefs.setBool(_portMapKey, on);
-        } catch (_) {} // unsaved: this run has it, the next starts as before
+          saved = await prefs.setBool(_portMapKey, on);
+        } catch (_) {}
+        if (!saved) {
+          final note = 'Couldn\'t save this choice: the next launch starts with the port ${on ? 'closed' : 'open'}, '
+              'as before, until you switch it again.';
+          reopenWarning = reopenWarning == null ? note : '$reopenWarning $note';
+        }
       } on GroupsError catch (e) {
         open = false;
         error = e.message;
