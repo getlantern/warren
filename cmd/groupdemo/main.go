@@ -55,7 +55,7 @@ func main() {
 	community := flag.String("community", "groupdemo", "the community overlay (overlay.NewKey label) devices and routers share")
 	seeds := flag.String("seeds", "", "comma-separated host:port overlay routers to bootstrap from")
 	promote := flag.Bool("promote", true, "route for the overlay once this device shows it's reachable (a desktop on an open network, say); the status command shows its role")
-	portMap := flag.Bool("portmap", true, "ask the router (NAT-PMP or UPnP) to forward the DHT port, so strangers reach this device; the status command shows the mapping (with -router, only if given: a router usually has a public address)")
+	portMap := flag.Bool("portmap", false, "ask the router (NAT-PMP or UPnP) to forward the DHT port to the internet, so strangers reach this device (or router); the status command shows the mapping")
 	router := flag.String("router", "", "run as an overlay router at this public IPv4 address instead of a device; it must be the address devices see, or they won't count it a member")
 	flag.Parse()
 
@@ -69,13 +69,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *router != "" {
-		routerMap := false // a router maps only if asked: most have public addresses
-		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "portmap" {
-				routerMap = *portMap
-			}
-		})
-		if err := runRouter(ctx, *community, *router, *addr, seedAddrs, routerMap); err != nil {
+		if err := runRouter(ctx, *community, *router, *addr, seedAddrs, *portMap); err != nil {
 			log.Fatalf("groupdemo: %v", err)
 		}
 		return

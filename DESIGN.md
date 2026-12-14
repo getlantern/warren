@@ -1619,8 +1619,8 @@ fixed. In stages, each its own PR:
    on a UPnP router (one killed before `Close`, on a router that takes only
    permanent leases): entries labelled warren for this host whose port
    nothing here holds any more, so another warren running here keeps its.
-   `cmd/groupdemo` maps by default (`-portmap`; with `-router` only if
-   given) and `status` shows the mapping; `mobile/groups` takes
+   `cmd/groupdemo` maps only when asked (`-portmap`: opening a port to
+   the internet is the user's choice) and `status` shows the mapping; `mobile/groups` takes
    `Options.PortMap` and reports `Client.PortMapping`. Not yet: PCP (most
    routers that speak it answer NAT-PMP too), and mapping punch sockets.
    Next: a field run on a real network.
