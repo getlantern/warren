@@ -84,7 +84,14 @@ class AppState extends ChangeNotifier {
       opened = true;
       portMap = pm;
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_portMapKey, pm); // as opened, from setup's switch too
+      // As opened, from setup's switch too. Unsaved, the next launch would
+      // start otherwise (it could open a port switched off): said on the
+      // home screen, under the switch.
+      reopenWarning = null;
+      if (!await prefs.setBool(_portMapKey, pm)) {
+        reopenWarning = 'Couldn\'t save this choice: the next launch may start with the port '
+            '${pm ? 'closed' : 'open'}, until you switch it again.';
+      }
       if (seeds == defaultBootstrap) {
         await prefs.remove(_seedsKey);
         seeds = '';
