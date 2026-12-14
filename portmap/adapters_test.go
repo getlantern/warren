@@ -29,7 +29,9 @@ type fakeIGD struct {
 	entries       map[string]string // external port → internal client, as the router holds them
 	ports         map[string]string // external port → internal port, if not the same
 	descs         map[string]string // external port → description, if not "warren"
-	deleted       []string          // external ports
+	grab          []int             // ports a live run binds once the table's been listed
+	grabbed       []*net.UDPConn
+	deleted       []string // external ports
 }
 
 const igdDescription = `<?xml version="1.0"?>
@@ -103,6 +105,12 @@ func (f *fakeIGD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fmt.Sscan(string(idx[1]), &i)
 			}
 			if i < 0 || i >= len(keys) {
+				for _, port := range f.grab { // listed: a live run takes its port now
+					if c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}); err == nil {
+						f.grabbed = append(f.grabbed, c)
+					}
+				}
+				f.grab = nil
 				w.WriteHeader(http.StatusInternalServerError)
 				fmt.Fprintf(w, soapEnvelope, `<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>713</errorCode><errorDescription>SpecifiedArrayIndexInvalid</errorDescription></UPnPError></detail></s:Fault>`)
 				return
@@ -382,5 +390,34 @@ func TestUPnPSweep(t *testing.T) {
 	defer f.mu.Unlock()
 	if _, ok := f.entries["40001"]; ok || len(f.entries) != 4 {
 		t.Fatalf("after sweep: %v, want all but 40001", f.entries)
+	}
+}
+
+// A port a live run takes after the sweep listed the table, before its
+// delete, keeps its forward: the port is checked while held, at the delete.
+func TestUPnPSweepPortTakenLate(t *testing.T) {
+	f := &fakeIGD{control: "/ctl"}
+	srv, gw := igdServer(t, f)
+	loc, _ := url.Parse(srv.URL + "/desc.xml")
+	gws, err := upnpAt(context.Background(), loc, gw, netip.MustParseAddr("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	port := c.LocalAddr().(*net.UDPAddr).Port
+	c.Close() // free while the table is listed
+	f.mu.Lock()
+	f.entries = map[string]string{"40001": "127.0.0.1"}
+	f.ports = map[string]string{"40001": fmt.Sprint(port)}
+	f.grab = []int{port}
+	f.mu.Unlock()
+	defer func() {
+		for _, c := range f.grabbed {
+			c.Close()
+		}
+	}()
+	n, err := gws[0].(*upnp).sweep(context.Background(), 6881)
+	if err != nil || n != 0 {
+		t.Fatalf("sweep removed %d (%v): a port taken after listing lost its forward", n, err)
 	}
 }

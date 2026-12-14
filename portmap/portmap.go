@@ -102,7 +102,7 @@ type Mapper struct {
 	ok    bool
 	gw    Gateway // the one cur came from
 	stale bool    // Refresh: find the router again before renewing
-	swept bool    // an earlier run's leftovers swept from a router once
+	swept bool    // an earlier run's leftovers swept from a router (once it finishes)
 	last  *grant  // the forward last asked for, until a delete confirms it gone
 	// orphan is one whose delete failed when another was asked for (a
 	// router unreachable just then), retried at each release.
@@ -222,7 +222,7 @@ func (m *Mapper) step() (time.Duration, error) {
 		got, next, err := m.ask(ctx, gw, port, cur.External.Port()) // renewing
 		if err == nil {
 			m.set(got, true, gw)
-			return next, nil
+			return m.sweepOnce(ctx, gw, port, next), nil // an interrupted sweep tried again
 		}
 		// The router known didn't answer: maybe the network changed.
 	}
@@ -255,8 +255,7 @@ func (m *Mapper) step() (time.Duration, error) {
 				return 0, nil
 			}
 			m.set(got, true, gw)
-			m.sweepOnce(ctx, gw, port)
-			return next, nil
+			return m.sweepOnce(ctx, gw, port, next), nil
 		}
 		errs = append(errs, fmt.Errorf("%s: %w", gw.Protocol(), err))
 	}
@@ -356,17 +355,25 @@ func (m *Mapper) release(ctx context.Context) {
 	}
 }
 
-// sweepOnce removes, once per Mapper, what an earlier run left on gw (a
-// UPnP router: NAT-PMP's leases always end, and it can't list its table).
-func (m *Mapper) sweepOnce(ctx context.Context, gw Gateway, keep uint16) {
+// sweepOnce removes what an earlier run left on gw (a UPnP router:
+// NAT-PMP's leases always end, and it can't list its table), until one
+// sweep finishes; one cut short is tried again at the next renewal. It
+// gets at most half of next, the wait before renewing, and returns that
+// wait less the sweep's time, so a short lease is still renewed in time.
+func (m *Mapper) sweepOnce(ctx context.Context, gw Gateway, keep uint16, next time.Duration) time.Duration {
 	s, ok := gw.(interface {
 		sweep(context.Context, uint16) (int, error)
 	})
 	if !ok || m.swept {
-		return
+		return next
 	}
-	m.swept = true
-	_, _ = s.sweep(ctx, keep)
+	start := time.Now()
+	sctx, cancel := context.WithTimeout(ctx, next/2)
+	defer cancel()
+	if _, err := s.sweep(sctx, keep); err == nil {
+		m.swept = true
+	}
+	return max(next-time.Since(start), 0)
 }
 
 // changed reports whether the socket or network moved on since addr was

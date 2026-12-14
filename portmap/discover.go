@@ -511,29 +511,29 @@ func (u *upnp) sweep(ctx context.Context, keep uint16) (int, error) {
 		if !strings.EqualFold(proto, "UDP") || desc != description || perr != nil || a.Unmap() != u.local || port == keep {
 			continue
 		}
-		if !portFree(u.local, port) {
-			continue // a live socket holds it
-		}
 		stale = append(stale, entry{ext, port})
 	}
 	n := 0
 	for _, e := range stale { // after reading: deleting shifts the indexes
+		// Held while deleting: a live run can't take the port (and renew
+		// its forward) between the check and the delete.
+		hold, ok := holdPort(u.local, e.internal)
+		if !ok {
+			continue // a live socket holds it
+		}
 		if u.Unmap(ctx, e.internal, e.external) == nil {
 			n++
 		}
+		_ = hold.Close()
 	}
 	return n, ctx.Err()
 }
 
-// portFree reports whether nothing on this host holds UDP port on local
-// (binding it succeeds), as after the run that held it died.
-func portFree(local netip.Addr, port uint16) bool {
+// holdPort binds UDP port on local, which succeeds only if nothing on this
+// host holds it, as after the run that held it died. The caller closes it.
+func holdPort(local netip.Addr, port uint16) (*net.UDPConn, bool) {
 	c, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, port)))
-	if err != nil {
-		return false
-	}
-	_ = c.Close()
-	return true
+	return c, err == nil
 }
 
 // isNoSuchEntry reports UPnP error 714, NoSuchEntryInArray.

@@ -627,11 +627,23 @@ type sweepingGateway struct {
 	*fakeGateway
 	sweeps atomic.Int32
 	keep   atomic.Uint32
+	fails  atomic.Int32  // the first fails sweeps are cut short
+	slow   time.Duration // each sweep runs this long, or until its deadline
 }
 
-func (g *sweepingGateway) sweep(_ context.Context, keep uint16) (int, error) {
+func (g *sweepingGateway) sweep(ctx context.Context, keep uint16) (int, error) {
 	g.sweeps.Add(1)
 	g.keep.Store(uint32(keep))
+	if g.slow > 0 {
+		select {
+		case <-time.After(g.slow):
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	if g.fails.Add(-1) >= 0 {
+		return 0, context.DeadlineExceeded
+	}
 	return 0, nil
 }
 
@@ -647,5 +659,35 @@ func TestSweepOnce(t *testing.T) {
 	waitFor(t, "a rediscovery's mapping", func() bool { n, _, _, _ := g.snapshot(); return n >= 4 })
 	if n := g.sweeps.Load(); n != 1 || g.keep.Load() != 6881 {
 		t.Fatalf("swept %d times (keeping %d), want once, keeping 6881", n, g.keep.Load())
+	}
+}
+
+// A sweep cut short is tried again at the next renewal, and done once it
+// finishes.
+func TestSweepRetried(t *testing.T) {
+	g := &sweepingGateway{fakeGateway: newFake()}
+	g.life = 100 * time.Millisecond
+	g.fails.Store(2)
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) { return []Gateway{g}, nil }})
+	defer m.Close()
+	waitFor(t, "renewals", func() bool { n, _, _, _ := g.snapshot(); return n >= 6 })
+	if n := g.sweeps.Load(); n != 3 {
+		t.Fatalf("swept %d times, want 3 (two cut short, then one that finished)", n)
+	}
+}
+
+// A slow sweep doesn't push a short lease's renewal past its expiry: it
+// gets half the wait, and the rest is less its time.
+func TestSlowSweepRenewsInTime(t *testing.T) {
+	g := &sweepingGateway{fakeGateway: newFake(), slow: time.Second}
+	g.life = 400 * time.Millisecond
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) { return []Gateway{g}, nil }})
+	defer m.Close()
+	waitFor(t, "a renewal", func() bool { n, _, _, _ := g.snapshot(); return n >= 2 })
+	g.mu.Lock()
+	gap := g.times[1].Sub(g.times[0])
+	g.mu.Unlock()
+	if gap >= 400*time.Millisecond {
+		t.Fatalf("renewed %v after the grant, past the 400ms lease", gap)
 	}
 }
