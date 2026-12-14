@@ -260,10 +260,19 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
+/// What the greeting adds for a device promoted, or trying to be.
+String _roleNote(String role) => switch (role) {
+      'trying' => ' · trying to route',
+      'router' => ' · routing for the overlay',
+      _ => '',
+    };
+
 class _HomeScreenState extends State<HomeScreen> {
   List<GroupInfo> groups = [];
   List<String> loadErrors = [];
+  String role = 'read-only';
   StreamSubscription<GroupEvent>? sub;
+  Timer? roleTimer;
 
   Groups get api => widget.state.api;
 
@@ -275,6 +284,17 @@ class _HomeScreenState extends State<HomeScreen> {
       if (e.kind == 'members') refresh();
     });
     if (Platform.isAndroid) _recoverPick();
+    // Only macOS promotes (Options.Promote); a phone's role never changes.
+    if (Platform.isMacOS) roleTimer = Timer.periodic(const Duration(seconds: 30), (_) => _readRole());
+  }
+
+  /// Promotion moves on its own clock (minutes), so it's polled, not
+  /// pushed.
+  Future<void> _readRole() async {
+    try {
+      final r = await api.role();
+      if (mounted && r != role) setState(() => role = r);
+    } on GroupsError catch (_) {} // closing
   }
 
   /// Shares a photo picked while Android killed the app (the gallery open),
@@ -298,16 +318,19 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     sub?.cancel();
+    roleTimer?.cancel();
     super.dispose();
   }
 
   Future<void> refresh() async {
     final gs = await api.groups();
     final errs = await api.loadErrors();
+    final r = await api.role();
     if (mounted) {
       setState(() {
         groups = gs;
         loadErrors = errs;
+        role = r;
       });
     }
   }
@@ -367,7 +390,10 @@ class _HomeScreenState extends State<HomeScreen> {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(24, 32, 24, 120),
               children: [
-                Reveal(child: Text('hello, ${widget.state.name.toLowerCase()}', style: Burrow.mono(13, color: Burrow.lantern))),
+                Reveal(
+                  child: Text('hello, ${widget.state.name.toLowerCase()}${_roleNote(role)}',
+                      style: Burrow.mono(13, color: Burrow.lantern)),
+                ),
                 const SizedBox(height: 8),
                 Reveal(delay: const Duration(milliseconds: 60), child: Text('Your burrows', style: Burrow.display(38))),
                 const SizedBox(height: 28),

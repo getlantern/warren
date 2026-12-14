@@ -48,3 +48,4 @@ app.*.map.json
 /android/app/libs/groups.aar
 /android/app/libs/groups-sources.jar
 /ios/Groups/Groups.xcframework
+/macos/Groups/Groups.xcframework

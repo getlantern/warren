@@ -76,6 +76,7 @@ class MainActivity : FlutterActivity() {
             "close" -> synchronized(lifecycle) { if (client === c) { client = null; c.close() }; null }
             "groups" -> c.groups()
             "loadErrors" -> c.loadErrors()
+            "role" -> c.role()
             "create" -> c.create(s("name"))
             "join" -> c.join(s("link"), s("name"))
             "invite" -> c.invite(s("group"), n("uses"), n("ttlSeconds"))

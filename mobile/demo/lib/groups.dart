@@ -147,6 +147,18 @@ class Groups {
   Future<List<String>> loadErrors() async =>
       (jsonDecode(await _call<String>('loadErrors') ?? '[]') as List).cast<String>();
 
+  /// What this device does for the overlay: "read-only", "trying" (routing,
+  /// until strangers show it's reachable) or "router". Only macOS promotes.
+  Future<String> role() async => (await _call<String>('role')) ?? 'read-only';
+
+  /// On macOS (whose picker ignores maxWidth and imageQuality), a still
+  /// image re-encoded in a temporary file: at most 2400px on its longer
+  /// side, upright, sRGB, without metadata, a JPEG (a PNG if a pixel is
+  /// transparent). An animation, or a file ImageIO doesn't know, comes back
+  /// as is; an image it can't read or re-encode throws, rather than go out
+  /// whole.
+  Future<String> shrink(String path) async => (await _call<String>('shrink', {'path': path})) ?? path;
+
   Future<String> create(String name) async => (await _call<String>('create', {'name': name}))!;
 
   Future<String> join(String link, String name) async =>

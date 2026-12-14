@@ -108,6 +108,7 @@ final class GroupsBridge: NSObject, FlutterStreamHandler, GroupsListenerProtocol
       return nil
     case "groups": return c.groups()
     case "loadErrors": return c.loadErrors()
+    case "role": return c.role()
     case "create": return try checked { c.create(s("name"), error: $0) }
     case "join": return try checked { c.join(s("link"), name: s("name"), error: $0) }
     case "invite": return try checked { c.invite(s("group"), uses: n("uses"), ttlSeconds: n("ttlSeconds"), error: $0) }
