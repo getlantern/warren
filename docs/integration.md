@@ -709,7 +709,7 @@ file, and nothing written to disk except in a directory you name: by
 `group/app`, or by `content.DirStore` if you use it directly.
 
 For private groups there's a gomobile binding, `mobile/groups`, which the
-demo app in `mobile/demo` uses on Android and iOS. Beyond it there
+demo app in `mobile/demo` uses on Android, iOS and macOS. Beyond it there
 are no C or other language bindings: the API uses types that gomobile
 can't export (`[32]byte`, `netip.AddrPort`, `crypto.Signer`, callbacks), so
 an app that needs more than the binding offers, and whose core is not Go,

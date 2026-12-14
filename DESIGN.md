@@ -1592,7 +1592,7 @@ fixed. In stages, each its own PR:
    `Options.Promote` and reports `Client.Role`, for the app to set per
    platform (on desktops; on phones only on unmetered networks and
    charging, as the OS allows, since routing costs battery and traffic);
-   `App.Role` reports it. Next: the demo app on macOS sets it (#75).
+   `App.Role` reports it. The demo app sets it on macOS.
 5. **Port mapping** (`portmap`, `endpoint`, built): with
    `Config.PortMap`, the endpoint asks the router to forward its IPv4 DHT
    socket's port, by NAT-PMP or UPnP IGD (`portmap`, on `go-nat-pmp` and
