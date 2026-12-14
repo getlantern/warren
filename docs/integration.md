@@ -73,7 +73,7 @@ What you import decides what you link (`go list -deps` on each package):
 | Import | Adds, beyond the standard library |
 |---|---|
 | `dht`, `driver`, `overlay` | nothing |
-| `endpoint` | `golang.org/x/sys` |
+| `endpoint` | `golang.org/x/sys`, and for port mapping (`Config.PortMap`, linked whether or not it's on) `huin/goupnp`, `jackpal/go-nat-pmp`, `libp2p/go-netroute` (with `google/gopacket`'s routing types), `golang.org/x/net` and `golang.org/x/sync` |
 | `transport/hy2` | `sagernet/sing-quic` and `sagernet/sing` (hysteria2), their QUIC, TLS and compression libraries, and the NAT port-mapping libraries `sing` links |
 | `group/keys`, `group/roster`, `group/memberlog`, `group/join` | `filippo.io/edwards25519`, `golang.org/x/crypto` |
 | `group/content` | those, and `zeebo/blake3` |
@@ -363,10 +363,13 @@ router must know its public IP before it starts. A router relays for peer pairs 
 punch, within `dht.Config.RelayRate` and `MaxRelayPairs`. Set `DisableRelay`
 to opt out.
 
-warren does not decide for you which devices are routers. The app chooses
-`ReadOnly` per device. [DESIGN.md](../DESIGN.md) (*Phase 0*) describes
-`natprobe`, which classifies a NAT, but it is a development tool and nothing
-promotes a node automatically.
+A device can also start read-only and promote itself:
+`endpoint.Config.Promote` lets an endpoint route once peers show it's
+reachable, under an ID made for the address they agree on, and
+`Config.PortMap` asks the router to forward its port so it can be
+([DESIGN.md](../DESIGN.md), track E). Both are opt-in per device, and cover
+the IPv4 node only. Routers you run at known public addresses are
+configured as above.
 
 ### Storing and reading small records
 
@@ -705,10 +708,12 @@ examples. Everything is in-process: there is no daemon, no configuration
 file, and nothing written to disk except in a directory you name: by
 `group/app`, or by `content.DirStore` if you use it directly.
 
-There are no gomobile, C or other language bindings. The API uses types
-that gomobile can't export (`[32]byte`, `netip.AddrPort`, `crypto.Signer`,
-callbacks), so an app whose core is not Go needs a thin wrapper of its own
-that it exports instead. An app whose tunnel core is already Go, as many
+For private groups there's a gomobile binding, `mobile/groups`, which the
+demo app in `mobile/demo` uses on Android, iOS and macOS. Beyond it there
+are no C or other language bindings: the API uses types that gomobile
+can't export (`[32]byte`, `netip.AddrPort`, `crypto.Signer`, callbacks), so
+an app that needs more than the binding offers, and whose core is not Go,
+needs a thin wrapper of its own that it exports instead. An app whose tunnel core is already Go, as many
 VPN and proxy clients' are, links warren into that core.
 
 `CGO_ENABLED=0 go build ./...` succeeds for `linux/amd64`, `linux/arm`,
@@ -813,7 +818,11 @@ or exclude the routes. A socket hook would be a library change.
 ### Runtime requirements
 
 - Go 1.26 or later.
-- Outbound UDP. warren uses no TCP, no DNS and no TLS to any server.
+- Outbound UDP. warren uses no TCP, no DNS and no TLS to any server. The
+  one exception is port mapping (`endpoint.Config.PortMap`), on the LAN
+  only: NAT-PMP is UDP to the default gateway, and UPnP is an SSDP
+  multicast search plus HTTP to the gateway for its description and
+  control.
 - No privileges: it opens ordinary UDP sockets on unprivileged ports and
   needs no TUN device.
 - A clock within a minute of the peer's. Connection offers are refused
@@ -939,9 +948,11 @@ that matters more than speed.
   on incompatible terms.
 - No bundled seed lists, country address ranges, or shippable snapshots.
 - No per-socket hook for VPN protection or interface binding.
-- No gomobile or C bindings.
-- No automatic choice of router or read-only mode.
-- No UPnP or NAT-PMP port mapping.
+- No C bindings (`mobile/groups` is a gomobile binding for private groups).
+- Promotion from read-only to router (`endpoint.Config.Promote`) covers the
+  IPv4 node only.
+- Port mapping (`endpoint.Config.PortMap`: NAT-PMP or UPnP, no PCP) covers
+  the IPv4 DHT socket only, not punch sockets.
 - Relays run over IPv4 only. A dual-stack node's snapshot covers only its
   IPv4 node.
 - No store-and-forward: both peers must be online to connect.

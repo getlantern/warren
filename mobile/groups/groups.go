@@ -65,6 +65,11 @@ type Options struct {
 	// also relays others' connections, bounded). It holds for the Client's
 	// life: to change it, Close and Open again.
 	Promote bool
+	// PortMap asks the router (NAT-PMP or UPnP) to forward the device's DHT
+	// port (PortMapping), so strangers reach it: with Promote, what lets a
+	// device on a home connection route. Like Promote, it holds for the
+	// Client's life.
+	PortMap bool
 	// CallSeconds bounds each call but Open, Share and Fetch (2 minutes if
 	// zero); TransferSeconds bounds Share and Fetch, which take as long as
 	// a file does (10 minutes if zero; a Fetch waiting on another of the
@@ -234,7 +239,7 @@ func Open(o *Options, l Listener) (*Client, error) {
 		Dir: o.Dir,
 		// Read-only: the ID isn't checked against an address, so any one
 		// tagged for the community works.
-		Endpoint: endpoint.Config{DHT: dht.Config{ID: k.Tag(id), Community: &k, ReadOnly: true}, Promote: o.Promote},
+		Endpoint: endpoint.Config{DHT: dht.Config{ID: k.Tag(id), Community: &k, ReadOnly: true}, Promote: o.Promote, PortMap: o.PortMap},
 		Seeds:    seeds,
 		Tick:     time.Duration(o.TickMillis) * time.Millisecond,
 		Sync:     time.Duration(o.SyncMillis) * time.Millisecond,
@@ -345,6 +350,17 @@ func (c *Client) Groups() string {
 // (routing, until a peer it never contacted shows it's reachable) or
 // "router" (Options.Promote).
 func (c *Client) Role() string { return c.a.Role().String() }
+
+// PortMapping is the port the router forwards to this device, as
+// "UPnP 198.51.100.7:6881" (or "NAT-PMP ..."), or "" if none is held
+// (Options.PortMap).
+func (c *Client) PortMapping() string {
+	m, ok := c.a.PortMapping()
+	if !ok {
+		return ""
+	}
+	return m.Protocol + " " + m.External.String()
+}
 
 // LoadErrors lists, as a JSON array of strings, the groups Open couldn't
 // start and why; their state is kept for a later Open.

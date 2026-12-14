@@ -336,7 +336,8 @@ cost of more traffic.
 In this standalone matrix the zeros have no relay. The full stack sends them
 through a router relay (see *Relay fallback*). Filtering measurements would let
 the planner skip doomed double birthdays, and port mapping (PCP/UPnP) would
-avoid the relay for some of them; neither is built yet. IPv6 (see *IPv6*)
+avoid the relay for some of them. Neither is built for punching yet: port
+mapping covers the DHT socket only (track E's stage 5). IPv6 (see *IPv6*)
 avoids it for peers with public IPv6 addresses.
 
 Times to connect in the model: 0.24–0.5 s for direct and spray, 1.6 s for
@@ -352,8 +353,8 @@ pair (so the path is known to work both ways). A few stray control datagrams
 can reach the application afterwards; layers above drop them, and
 `endpoint.Conn.Recv` skips them.
 
-**Still to come:** PCP/NAT-PMP/UPnP (Tailscale's `portmapper` is
-a candidate); low-TTL priming; filtering-aware planning. Extra sockets come
+**Still to come:** port mapping for punch sockets (`portmap` maps the
+DHT socket already, by NAT-PMP or UPnP; PCP is missing); low-TTL priming; filtering-aware planning. Extra sockets come
 from the endpoint's open-file budget (see *Open files* under the data
 plane).
 
@@ -1574,8 +1575,9 @@ fixed. In stages, each its own PR:
    address, steady for `PromoteAfter` behind endpoint-independent mapping
    (`natprobe` on its reflections), under an ID valid for that address, as
    any node joining from a new network would (indistinguishable on the
-   wire); it stays a router if a peer it never contacted queries it within
-   `PromoteTrial`, else goes back to read-only and backs off (a trial's
+   wire); it stays a router if queries from at least two IPs it hasn't
+   contacted arrive within `PromoteTrial`, else goes back to read-only and
+   backs off (a trial's
    length, doubling to six hours). Promoted, it goes back when its address
    changes or loses its quorum, or its mapping stops being endpoint-
    independent (reflections keep the newest 64, so they follow a device
@@ -1590,8 +1592,38 @@ fixed. In stages, each its own PR:
    `Options.Promote` and reports `Client.Role`, for the app to set per
    platform (on desktops; on phones only on unmetered networks and
    charging, as the OS allows, since routing costs battery and traffic);
-   `App.Role` reports it. Next: the demo app on macOS sets it, and a
-   field run on a real network.
+   `App.Role` reports it. The demo app sets it on macOS.
+5. **Port mapping** (`portmap`, `endpoint`, built): with
+   `Config.PortMap`, the endpoint asks the router to forward its IPv4 DHT
+   socket's port, by NAT-PMP or UPnP IGD (`portmap`, on `go-nat-pmp` and
+   `goupnp`), renewing at half the lease, following a rebind, and removing
+   it at `Close`. It asks for the same external port as the internal one:
+   peers learn a node's address from where its packets come from, and a
+   UPnP router typically forwards inbound to a mapping while outbound
+   traffic goes through ordinary masquerading, which keeps the internal
+   port when it can (a NAT-PMP router uses the mapping both ways). A
+   mapping the reflections agree with (the quorum's address, and the port
+   most of them name) lets a promoting endpoint skip `PromoteAfter`: the
+   router says it forwards the address peers see. The quorum,
+   endpoint-independent mapping and the trial still decide; a mapping on
+   another port, or behind a second NAT, changes nothing. It's what makes
+   a desktop on a home connection (a cone NAT that filters strangers)
+   reachable enough to route. Only the default gateway is asked: any LAN
+   device can answer a UPnP search naming a URL to fetch, so answers from
+   elsewhere are ignored unfetched, descriptions are fetched without
+   following redirects, and control URLs off the gateway are dropped. A
+   forward is deleted at `Close` or on a change whether or not its
+   request's reply arrived (a lost reply may follow the router acting),
+   and a UPnP delete first checks the entry is still ours (the port may be
+   another host's by then). Once per run it sweeps what an earlier one left
+   on a UPnP router (one killed before `Close`, on a router that takes only
+   permanent leases): entries labelled warren for this host whose port
+   nothing here holds any more, so another warren running here keeps its.
+   `cmd/groupdemo` maps only when asked (`-portmap`: opening a port to
+   the internet is the user's choice) and `status` shows the mapping; `mobile/groups` takes
+   `Options.PortMap` and reports `Client.PortMapping`. Not yet: PCP (most
+   routers that speak it answer NAT-PMP too), and mapping punch sockets.
+   Next: a field run on a real network.
 
 **D. Maintenance**: field-validate stall detection's 1 s ack grace on
 phones, and rebind debounce, once C gives real-network data; signaling's

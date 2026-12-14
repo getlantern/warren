@@ -136,6 +136,7 @@ func TestTwoDevices(t *testing.T) {
 	a, b := start(t, seed), start(t, seed)
 	a.run(t, "status")
 	a.waitFor(t, "role: read-only")
+	a.waitFor(t, "port mapping: none")
 	a.run(t, "create family")
 	a.run(t, "invite")
 	var link string

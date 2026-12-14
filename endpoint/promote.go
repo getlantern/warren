@@ -10,6 +10,7 @@ import (
 	"github.com/getlantern/warren/dht"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/natprobe"
+	"github.com/getlantern/warren/portmap"
 )
 
 // Role is what an endpoint's IPv4 DHT node does for its overlay: only uses
@@ -54,12 +55,18 @@ const (
 	// routing, unasked, for it to stay a router: one, any sender's choice,
 	// doesn't show strangers reach it.
 	minTrialSources = 2
+	// mapGrace is how long a node promoted on a mapping keeps routing
+	// without it: a renewal that fails once, or a rediscovery after a
+	// rebind, leaves none for seconds, and demoting drops every record
+	// held.
+	mapGrace = 5 * time.Minute
 )
 
 // promoter is Config.Promote's policy, as HyperDHT promotes a node it finds
 // reachable to persistent: a read-only node whose external address a quorum
-// of peers agree on, steady for PromoteAfter behind endpoint-independent
-// mapping, tries routing under an ID valid for that address (on the wire, a
+// of peers agree on, steady for PromoteAfter (or at once, if the router
+// forwards that address: mapped) behind endpoint-independent mapping, tries
+// routing under an ID valid for that address (on the wire, a
 // node joining from a new network); it stays a router if queries from at
 // least minTrialSources IPs it hasn't contacted arrive within PromoteTrial,
 // and goes back to read-only
@@ -72,6 +79,8 @@ type promoter struct {
 
 	ext        netip.Addr // the address it's steady at, or promoted for
 	extSince   time.Time
+	viaMap     bool      // promoted while a mapping confirmed ext: reachable, maybe, only through it
+	mapLost    time.Time // when that mapping stopped confirming ext; zero while it does
 	trialStart time.Time
 	backoff    time.Duration
 	nextTry    time.Time
@@ -99,6 +108,7 @@ func (p *promoter) step(now time.Time) {
 		r     dht.Reachability
 		eim   bool
 		found bool
+		seen  []dht.Reflection
 	)
 	if err := p.e.node.InspectEach(ctx, func(addr netip.AddrPort, d *dht.Node) {
 		if found || !addr.Addr().Is4() {
@@ -109,6 +119,7 @@ func (p *promoter) step(now time.Time) {
 		var obs []natprobe.Observation
 		for _, ref := range d.Reflections() {
 			obs = append(obs, natprobe.Observation{Order: ref.Order, Local: addr, Dest: ref.From, Mapped: ref.Mapped})
+			seen = append(seen, ref)
 		}
 		eim = natprobe.Analyze(addr, obs).Mapping == natprobe.MappingEndpointIndependent
 	}); err != nil || !found {
@@ -124,18 +135,21 @@ func (p *promoter) step(now time.Time) {
 		if r.External != p.ext {
 			p.ext, p.extSince = r.External, now
 		}
-		if now.Sub(p.extSince) < cfg.PromoteAfter || now.Before(p.nextTry) {
+		mapped := p.mapped(r.External, seen)
+		if (now.Sub(p.extSince) < cfg.PromoteAfter && !mapped) || now.Before(p.nextTry) {
 			return
 		}
 		if p.e.node.SetRole(ctx, "udp4", p.routerID(p.ext), false) != nil {
 			return
 		}
-		p.trialStart = now // SetRole started the unsolicited evidence over
+		p.trialStart, p.viaMap, p.mapLost = now, mapped, time.Time{} // SetRole started the unsolicited evidence over
 		p.role.Store(int32(RoleTrying))
 	case RoleTrying:
 		switch {
 		case r.External != p.ext || !eim: // moved, or a NAT that maps per destination now
 			p.demote(ctx, now, false) // moved: not a failed trial
+		case p.mapGone(now, r.External, seen):
+			p.demote(ctx, now, false) // the mapping it relied on is gone
 		case r.UnsolicitedSources >= minTrialSources:
 			p.backoff = 0
 			p.role.Store(int32(RoleRouter))
@@ -143,10 +157,65 @@ func (p *promoter) step(now time.Time) {
 			p.demote(ctx, now, true)
 		}
 	case RoleRouter:
-		if r.External != p.ext || !eim {
-			p.demote(ctx, now, false)
+		if r.External != p.ext || !eim || p.mapGone(now, r.External, seen) {
+			p.demote(ctx, now, false) // moved, or lost the mapping strangers came in by
 		}
 	}
+}
+
+// mapGone reports whether a node promoted on a mapping has gone mapGrace
+// without one confirming its address.
+func (p *promoter) mapGone(now time.Time, ext netip.Addr, seen []dht.Reflection) bool {
+	if !p.viaMap {
+		return false
+	}
+	if p.mapped(ext, seen) {
+		p.mapLost = time.Time{}
+		return false
+	}
+	if p.mapLost.IsZero() {
+		p.mapLost = now
+	}
+	return now.Sub(p.mapLost) >= p.e.mapGrace()
+}
+
+// mapped reports whether the router forwards the port peers see us at
+// (Config.PortMap): the mapping's address is the quorum's, and its port the
+// one most reflectors name, each reflector counted once by its newest word
+// (by IP, or address when Unrestricted, as the DHT's quorum counts them).
+// Then no waiting is needed to trust the address: the router said it
+// forwards it, and peers see it. A mapping on another port (an outbound
+// mapping that isn't it) or behind a second NAT (a private outside address)
+// doesn't count.
+func (p *promoter) mapped(ext netip.Addr, seen []dht.Reflection) bool {
+	m, ok := p.e.PortMapping()
+	return ok && confirms(m, ext, seen, p.e.cfg.DHT.Unrestricted)
+}
+
+// confirms reports whether reflections confirm mapping m at ext: mapped's
+// test, on its own.
+func confirms(m portmap.Mapping, ext netip.Addr, seen []dht.Reflection, unrestricted bool) bool {
+	if m.External.Addr() != ext {
+		return false
+	}
+	word := map[netip.AddrPort]netip.AddrPort{} // reflector → what it saw last
+	for _, ref := range seen {
+		from := netip.AddrPortFrom(ref.From.Addr().Unmap(), 0)
+		if unrestricted {
+			from = netip.AddrPortFrom(ref.From.Addr().Unmap(), ref.From.Port())
+		}
+		word[from] = netip.AddrPortFrom(ref.Mapped.Addr().Unmap(), ref.Mapped.Port())
+	}
+	agree, n := 0, 0
+	for _, a := range word {
+		if a.Addr() == ext {
+			n++
+			if a.Port() == m.External.Port() {
+				agree++
+			}
+		}
+	}
+	return 2*agree > n
 }
 
 // demote goes back to read-only under the configured ID; after a trial no

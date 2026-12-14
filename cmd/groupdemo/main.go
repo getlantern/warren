@@ -46,6 +46,7 @@ import (
 	"github.com/getlantern/warren/group/app"
 	"github.com/getlantern/warren/krpc"
 	"github.com/getlantern/warren/overlay"
+	"github.com/getlantern/warren/portmap"
 )
 
 func main() {
@@ -54,6 +55,7 @@ func main() {
 	community := flag.String("community", "groupdemo", "the community overlay (overlay.NewKey label) devices and routers share")
 	seeds := flag.String("seeds", "", "comma-separated host:port overlay routers to bootstrap from")
 	promote := flag.Bool("promote", true, "route for the overlay once this device shows it's reachable (a desktop on an open network, say); the status command shows its role")
+	portMap := flag.Bool("portmap", false, "ask the router (NAT-PMP or UPnP) to forward the DHT port to the internet, so strangers reach this device (or router); the status command shows the mapping")
 	router := flag.String("router", "", "run as an overlay router at this public IPv4 address instead of a device; it must be the address devices see, or they won't count it a member")
 	flag.Parse()
 
@@ -67,7 +69,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *router != "" {
-		if err := runRouter(ctx, *community, *router, *addr, seedAddrs); err != nil {
+		if err := runRouter(ctx, *community, *router, *addr, seedAddrs, *portMap); err != nil {
 			log.Fatalf("groupdemo: %v", err)
 		}
 		return
@@ -85,7 +87,7 @@ func main() {
 	out.printf("bootstrapping...\n")
 	a, err := app.Open(openCtx, app.Config{
 		Dir:      *dir,
-		Endpoint: endpoint.Config{DHT: cfg, DHTAddr: *addr, Promote: *promote},
+		Endpoint: endpoint.Config{DHT: cfg, DHTAddr: *addr, Promote: *promote, PortMap: *portMap},
 		Seeds:    seedAddrs,
 		OnEvent:  s.event,
 	})
@@ -113,7 +115,7 @@ func main() {
 
 // runRouter runs an overlay router at ip, the public address devices reach
 // it at (its ID must be valid for it under BEP 42), until ctx ends.
-func runRouter(ctx context.Context, community, ip, addr string, seeds []netip.AddrPort) error {
+func runRouter(ctx context.Context, community, ip, addr string, seeds []netip.AddrPort, portMap bool) error {
 	k := overlay.NewKey(community)
 	pub, err := netip.ParseAddr(ip)
 	if err != nil || !pub.Is4() {
@@ -124,6 +126,32 @@ func runRouter(ctx context.Context, community, ip, addr string, seeds []netip.Ad
 		return err
 	}
 	defer func() { _ = n.Close() }()
+	if portMap { // a router behind a home NAT, forwarded
+		m := portmap.Start(portmap.Config{Addr: func() netip.AddrPort {
+			for _, a := range n.LiveAddrs() {
+				if a.Addr().Is4() {
+					return a
+				}
+			}
+			return netip.AddrPort{}
+		}})
+		defer m.Close()
+		go func() { // the address devices reach it at is the mapping's, once there is one
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+				if cur, ok := m.Current(); ok {
+					fmt.Printf("port mapping: %s forwards %v; devices behind other NATs use -seeds %v\n", cur.Protocol, cur.External, cur.External)
+					return
+				}
+			}
+		}()
+	}
 	if len(seeds) > 0 {
 		bctx, cancel := context.WithTimeout(ctx, time.Minute)
 		_, err := n.Bootstrap(bctx, seeds)
