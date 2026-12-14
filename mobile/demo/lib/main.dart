@@ -26,7 +26,11 @@ class AppState extends ChangeNotifier {
   String name = '';
   String? error;
 
-  static const _seedsKey = 'seeds', _nameKey = 'name', _versionKey = 'prefs-version';
+  /// Whether to ask the router to forward this device's port: a choice,
+  /// since it opens a port to the internet. Only macOS offers it.
+  bool portMap = false;
+
+  static const _seedsKey = 'seeds', _nameKey = 'name', _versionKey = 'prefs-version', _portMapKey = 'portmap';
 
   /// Whether the last connect failed for want of a name, not the bootstrap.
   bool nameMissing = false;
@@ -44,6 +48,7 @@ class AppState extends ChangeNotifier {
     }
     seeds = prefs.getString(_seedsKey) ?? '';
     name = prefs.getString(_nameKey) ?? '';
+    portMap = Platform.isMacOS && (prefs.getBool(_portMapKey) ?? false);
     if (name.isNotEmpty) await connect(seeds.isEmpty ? defaultBootstrap : seeds, name);
     notifyListeners();
   }
@@ -63,7 +68,7 @@ class AppState extends ChangeNotifier {
     var opened = false;
     try {
       final dir = await getApplicationSupportDirectory();
-      await api.open(dir: '${dir.path}/groups', seeds: seeds);
+      await api.open(dir: '${dir.path}/groups', seeds: seeds, portMap: portMap);
       opened = true;
       final prefs = await SharedPreferences.getInstance();
       if (seeds == defaultBootstrap) {
@@ -87,6 +92,23 @@ class AppState extends ChangeNotifier {
       } catch (_) {}
     }
     notifyListeners();
+  }
+
+  /// Turns port mapping on or off, saved. The binding fixes it for a
+  /// client's life, so an open client is closed and opened again.
+  Future<void> setPortMap(bool on) async {
+    portMap = on;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_portMapKey, on);
+    if (!open) {
+      notifyListeners();
+      return;
+    }
+    open = false;
+    try {
+      await api.close();
+    } catch (_) {}
+    await connect(seeds, name);
   }
 }
 
@@ -221,6 +243,11 @@ class _SetupScreenState extends State<SetupScreen> {
                 const SizedBox(height: 6),
                 Text('Where this device first finds the group network; it finds the rest from there.',
                     style: Burrow.body(13, color: Burrow.dust)),
+                if (Platform.isMacOS) ...[
+                  const SizedBox(height: 10),
+                  _PortMapSwitch(
+                      value: widget.state.portMap, onChanged: (v) => setState(() => widget.state.portMap = v), status: ''),
+                ],
                 if (Platform.isAndroid && seeds.text == '10.0.2.2:7000') ...[
                   const SizedBox(height: 6),
                   Text('On an emulator this reaches a router on your computer, but not the devices it knows at '
@@ -260,6 +287,36 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
+/// The switch for asking the router to forward this device's port, with
+/// what it forwards once it does.
+class _PortMapSwitch extends StatelessWidget {
+  const _PortMapSwitch({required this.value, required this.onChanged, required this.status});
+  final bool value;
+  final ValueChanged<bool> onChanged;
+  final String status;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Expanded(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Open a port on my router', style: Burrow.body(14, color: Burrow.parchment)),
+          const SizedBox(height: 2),
+          Text(
+            !value
+                ? 'Lets strangers reach this Mac, so it can route for the group network (UPnP or NAT-PMP).'
+                : status.isEmpty
+                    ? 'Asking the router\u2026'
+                    : 'Forwarded: $status',
+            style: value && status.isNotEmpty ? Burrow.mono(12, color: Burrow.lantern) : Burrow.body(12, color: Burrow.dust),
+          ),
+        ]),
+      ),
+      Switch(value: value, onChanged: onChanged, activeTrackColor: Burrow.lantern),
+    ]);
+  }
+}
+
 /// What the greeting adds for a device promoted, or trying to be.
 String _roleNote(String role) => switch (role) {
       'trying' => ' · trying to route',
@@ -271,6 +328,7 @@ class _HomeScreenState extends State<HomeScreen> {
   List<GroupInfo> groups = [];
   List<String> loadErrors = [];
   String role = 'read-only';
+  String mapping = ''; // the router's forward, if any (macOS)
   StreamSubscription<GroupEvent>? sub;
   Timer? roleTimer;
 
@@ -293,7 +351,13 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _readRole() async {
     try {
       final r = await api.role();
-      if (mounted && r != role) setState(() => role = r);
+      final m = await api.portMapping();
+      if (mounted && (r != role || m != mapping)) {
+        setState(() {
+          role = r;
+          mapping = m;
+        });
+      }
     } on GroupsError catch (_) {} // closing
   }
 
@@ -326,11 +390,13 @@ class _HomeScreenState extends State<HomeScreen> {
     final gs = await api.groups();
     final errs = await api.loadErrors();
     final r = await api.role();
+    final m = Platform.isMacOS ? await api.portMapping() : '';
     if (mounted) {
       setState(() {
         groups = gs;
         loadErrors = errs;
         role = r;
+        mapping = m;
       });
     }
   }
@@ -394,6 +460,20 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: Text('hello, ${widget.state.name.toLowerCase()}${_roleNote(role)}',
                       style: Burrow.mono(13, color: Burrow.lantern)),
                 ),
+                if (Platform.isMacOS) ...[
+                  const SizedBox(height: 10),
+                  Reveal(
+                    delay: const Duration(milliseconds: 30),
+                    child: _PortMapSwitch(
+                      value: widget.state.portMap,
+                      status: mapping,
+                      onChanged: (v) async {
+                        setState(() => mapping = '');
+                        await widget.state.setPortMap(v);
+                      },
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Reveal(delay: const Duration(milliseconds: 60), child: Text('Your burrows', style: Burrow.display(38))),
                 const SizedBox(height: 28),

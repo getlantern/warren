@@ -135,8 +135,10 @@ class Groups {
     }
   }
 
-  Future<void> open({required String dir, required String seeds, String community = ''}) =>
-      _call('open', {'dir': dir, 'seeds': seeds, 'community': community});
+  /// Opens the groups in dir. portMap asks the router to forward this
+  /// device's port (Options.PortMap; only the macOS bridge acts on it).
+  Future<void> open({required String dir, required String seeds, String community = '', bool portMap = false}) =>
+      _call('open', {'dir': dir, 'seeds': seeds, 'community': community, 'portMap': portMap});
 
   Future<void> close() => _call('close');
 
@@ -150,6 +152,10 @@ class Groups {
   /// What this device does for the overlay: "read-only", "trying" (routing,
   /// until strangers show it's reachable) or "router". Only macOS promotes.
   Future<String> role() async => (await _call<String>('role')) ?? 'read-only';
+
+  /// The port the router forwards to this device, as "UPnP 198.51.100.7:6881",
+  /// or "" while none is held (or port mapping is off).
+  Future<String> portMapping() async => (await _call<String>('portMapping')) ?? '';
 
   /// On macOS (whose picker ignores maxWidth and imageQuality), a still
   /// image re-encoded in a temporary file: at most 2400px on its longer

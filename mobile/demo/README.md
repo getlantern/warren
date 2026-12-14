@@ -42,6 +42,14 @@ and stays a router if two strangers reach it within fifteen. The home
 screen's greeting says so ("trying to route", "routing for the overlay").
 Phones don't: routing costs traffic and battery.
 
+On a home connection that usually needs a port forward: most home routers
+let no stranger in. The macOS app's "Open a port on my router" switch (under
+Advanced at setup, and on the home screen) asks the router for one, by UPnP
+or NAT-PMP (the binding's `Options.PortMap`), and shows what it forwards. It
+is off until you turn it on, since it opens a port to the internet;
+switching it reopens the groups, as the binding fixes it for a client's
+life.
+
 ## Building
 
 From `mobile/demo`:
