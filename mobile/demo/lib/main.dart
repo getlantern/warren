@@ -34,6 +34,10 @@ class AppState extends ChangeNotifier {
   /// stays, and its switch waits.
   bool reopening = false;
   bool pendingPortMap = false; // the choice being reopened with, shown meanwhile
+
+  /// What closing the groups for a reopen reported, if it failed (a save,
+  /// say): the reopen goes on, but the person hears changes may be lost.
+  String? reopenWarning;
   String _dir = '';
 
   static const _seedsKey = 'seeds', _nameKey = 'name', _versionKey = 'prefs-version', _portMapKey = 'portmap';
@@ -112,11 +116,18 @@ class AppState extends ChangeNotifier {
     if (reopening || on == portMap || !open) return;
     reopening = true;
     pendingPortMap = on;
+    reopenWarning = null;
     notifyListeners();
     try {
       try {
         await api.close();
-      } catch (_) {}
+      } on GroupsError catch (e) {
+        // Already closed is nothing; anything else (a save that failed) is
+        // said once the groups are back.
+        if (e.code != 'closed') reopenWarning = 'Closing your groups reported: ${e.message}. Recent changes may not be saved.';
+      } catch (e) {
+        reopenWarning = 'Closing your groups reported: $e. Recent changes may not be saved.';
+      }
       try {
         await api.open(dir: _dir, seeds: seeds.isEmpty ? defaultBootstrap : seeds, portMap: on);
         portMap = on; // what the groups now run with
@@ -283,7 +294,8 @@ class _SetupScreenState extends State<SetupScreen> {
                 _PortMapSwitch(
                     value: widget.state.portMap,
                     onChanged: busy ? null : (v) => setState(() => widget.state.portMap = v),
-                    status: ''),
+                    status: '',
+                    setup: true),
               ],
               if (widget.state.error != null) ...[
                 const SizedBox(height: 14),
@@ -321,36 +333,57 @@ class HomeScreen extends StatefulWidget {
 /// what it forwards once it does.
 class _PortMapSwitch extends StatelessWidget {
   const _PortMapSwitch(
-      {required this.value, required this.onChanged, required this.status, this.reopening = false, this.unanswered = false});
+      {required this.value,
+      required this.onChanged,
+      required this.status,
+      this.reopening = false,
+      this.unanswered = false,
+      this.setup = false,
+      this.warning});
   final bool value;
   final ValueChanged<bool>? onChanged; // null while reopening
   final String status;
   final bool reopening; // the groups being reopened with the new choice
   final bool unanswered; // asked a minute ago, and no router has answered
+  final bool setup; // on the setup screen: nothing is asking yet
+  final String? warning; // what a reopen's close reported
 
   @override
   Widget build(BuildContext context) {
-    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Expanded(
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Open a port on my router', style: Burrow.body(14, color: Burrow.parchment)),
-          const SizedBox(height: 2),
-          Text(
-            reopening
-                ? 'Reopening your groups\u2026'
-                : !value
-                    ? 'Lets strangers reach this Mac, so it can route for the group network (UPnP or NAT-PMP).'
-                    : status.isNotEmpty
-                        ? 'Forwarded: $status'
-                        : unanswered
-                            ? 'No router has answered yet: its UPnP or NAT-PMP may be off. Still asking.'
-                            : 'Asking the router\u2026',
-            style: value && status.isNotEmpty ? Burrow.mono(12, color: Burrow.lantern) : Burrow.body(12, color: Burrow.dust),
+    // One control to a screen reader: the title and its state with the switch.
+    return MergeSemantics(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('Open a port on my router', style: Burrow.body(14, color: Burrow.parchment)),
+              const SizedBox(height: 2),
+              Text(
+                reopening
+                    ? 'Reopening your groups\u2026'
+                    : !value
+                        ? 'Lets strangers reach this Mac, so it can route for the group network (UPnP or NAT-PMP).'
+                        : setup
+                            ? 'Will ask the router when you connect.'
+                            : status.isNotEmpty
+                                ? 'Forwarded: $status'
+                                : unanswered
+                                    ? 'No router has answered yet: its UPnP or NAT-PMP may be off. Still asking.'
+                                    : 'Asking the router\u2026',
+                style: value && status.isNotEmpty && !setup
+                    ? Burrow.mono(12, color: Burrow.lantern)
+                    : Burrow.body(12, color: Burrow.dust),
+              ),
+            ]),
           ),
+          Switch(value: value, onChanged: onChanged, activeTrackColor: Burrow.lantern),
         ]),
-      ),
-      Switch(value: value, onChanged: onChanged, activeTrackColor: Burrow.lantern),
-    ]);
+        if (warning != null) ...[
+          const SizedBox(height: 6),
+          Text(warning!, style: Burrow.body(12, color: Burrow.ember)),
+        ],
+      ]),
+    );
   }
 }
 
@@ -550,6 +583,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       value: widget.state.reopening ? widget.state.pendingPortMap : widget.state.portMap,
                       status: widget.state.reopening ? '' : mapping,
                       reopening: widget.state.reopening,
+                      warning: widget.state.reopenWarning,
                       unanswered: mapping.isEmpty &&
                           askedAt != null &&
                           DateTime.now().difference(askedAt!) > const Duration(minutes: 1),

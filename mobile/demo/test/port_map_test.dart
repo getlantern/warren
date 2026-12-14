@@ -56,6 +56,19 @@ void main() {
     expect(calls.where((c) => c.method == 'open').length, 1);
   });
 
+  test('a close that fails is said once the groups are back; already closed is not', () async {
+    for (final (code, warns) in [('unknown', true), ('closed', false)]) {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'close') throw PlatformException(code: code, message: '$code: saving group ab failed');
+        return null;
+      });
+      final s = opened();
+      await s.setPortMap(true);
+      expect(s.open, true);
+      expect(s.reopenWarning != null, warns, reason: code);
+    }
+  });
+
   test('a reopen that fails goes back to setup, with its error', () async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
@@ -69,3 +82,4 @@ void main() {
     expect(s.reopening, false);
   });
 }
+
