@@ -30,6 +30,11 @@ class AppState extends ChangeNotifier {
   /// since it opens a port to the internet. Only macOS offers it.
   bool portMap = false;
 
+  /// Set while setPortMap closes and reopens the groups: the home screen
+  /// stays, and its switch waits.
+  bool reopening = false;
+  String _dir = '';
+
   static const _seedsKey = 'seeds', _nameKey = 'name', _versionKey = 'prefs-version', _portMapKey = 'portmap';
 
   /// Whether the last connect failed for want of a name, not the bootstrap.
@@ -68,9 +73,11 @@ class AppState extends ChangeNotifier {
     var opened = false;
     try {
       final dir = await getApplicationSupportDirectory();
-      await api.open(dir: '${dir.path}/groups', seeds: seeds, portMap: portMap);
+      _dir = '${dir.path}/groups';
+      await api.open(dir: _dir, seeds: seeds, portMap: portMap);
       opened = true;
       final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_portMapKey, portMap); // as opened, from setup's switch too
       if (seeds == defaultBootstrap) {
         await prefs.remove(_seedsKey);
         seeds = '';
@@ -94,21 +101,31 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Turns port mapping on or off, saved. The binding fixes it for a
-  /// client's life, so an open client is closed and opened again.
+  /// Turns port mapping on or off from the home screen, saved. The binding
+  /// fixes it for a client's life, so the groups are closed and opened
+  /// again, in place: the home screen stays (showing it), and only a reopen
+  /// that fails goes back to setup, with its error. One at a time.
   Future<void> setPortMap(bool on) async {
+    if (reopening || on == portMap || !open) return;
     portMap = on;
+    reopening = true;
+    notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_portMapKey, on);
-    if (!open) {
-      notifyListeners();
-      return;
-    }
-    open = false;
     try {
       await api.close();
     } catch (_) {}
-    await connect(seeds, name);
+    try {
+      await api.open(dir: _dir, seeds: seeds.isEmpty ? defaultBootstrap : seeds, portMap: on);
+    } on GroupsError catch (e) {
+      open = false;
+      error = e.message;
+    } catch (e) {
+      open = false;
+      error = '$e';
+    }
+    reopening = false;
+    notifyListeners();
   }
 }
 
@@ -243,17 +260,19 @@ class _SetupScreenState extends State<SetupScreen> {
                 const SizedBox(height: 6),
                 Text('Where this device first finds the group network; it finds the rest from there.',
                     style: Burrow.body(13, color: Burrow.dust)),
-                if (Platform.isMacOS) ...[
-                  const SizedBox(height: 10),
-                  _PortMapSwitch(
-                      value: widget.state.portMap, onChanged: (v) => setState(() => widget.state.portMap = v), status: ''),
-                ],
                 if (Platform.isAndroid && seeds.text == '10.0.2.2:7000') ...[
                   const SizedBox(height: 6),
                   Text('On an emulator this reaches a router on your computer, but not the devices it knows at '
                       '127.0.0.1: run them on your computer\'s LAN address (see the README).',
                       style: Burrow.body(13, color: Burrow.ember)),
                 ],
+              ],
+              if (Platform.isMacOS) ...[
+                // Not under Advanced: it opens a port to the internet, so it's
+                // in sight whenever it's on.
+                const SizedBox(height: 14),
+                _PortMapSwitch(
+                    value: widget.state.portMap, onChanged: (v) => setState(() => widget.state.portMap = v), status: ''),
               ],
               if (widget.state.error != null) ...[
                 const SizedBox(height: 14),
@@ -290,10 +309,13 @@ class HomeScreen extends StatefulWidget {
 /// The switch for asking the router to forward this device's port, with
 /// what it forwards once it does.
 class _PortMapSwitch extends StatelessWidget {
-  const _PortMapSwitch({required this.value, required this.onChanged, required this.status});
+  const _PortMapSwitch(
+      {required this.value, required this.onChanged, required this.status, this.reopening = false, this.unanswered = false});
   final bool value;
-  final ValueChanged<bool> onChanged;
+  final ValueChanged<bool>? onChanged; // null while reopening
   final String status;
+  final bool reopening; // the groups being reopened with the new choice
+  final bool unanswered; // asked a minute ago, and no router has answered
 
   @override
   Widget build(BuildContext context) {
@@ -303,11 +325,15 @@ class _PortMapSwitch extends StatelessWidget {
           Text('Open a port on my router', style: Burrow.body(14, color: Burrow.parchment)),
           const SizedBox(height: 2),
           Text(
-            !value
-                ? 'Lets strangers reach this Mac, so it can route for the group network (UPnP or NAT-PMP).'
-                : status.isEmpty
-                    ? 'Asking the router\u2026'
-                    : 'Forwarded: $status',
+            reopening
+                ? 'Reopening your groups\u2026'
+                : !value
+                    ? 'Lets strangers reach this Mac, so it can route for the group network (UPnP or NAT-PMP).'
+                    : status.isNotEmpty
+                        ? 'Forwarded: $status'
+                        : unanswered
+                            ? 'No router has answered yet: its UPnP or NAT-PMP may be off. Still asking.'
+                            : 'Asking the router\u2026',
             style: value && status.isNotEmpty ? Burrow.mono(12, color: Burrow.lantern) : Burrow.body(12, color: Burrow.dust),
           ),
         ]),
@@ -329,6 +355,7 @@ class _HomeScreenState extends State<HomeScreen> {
   List<String> loadErrors = [];
   String role = 'read-only';
   String mapping = ''; // the router's forward, if any (macOS)
+  DateTime? askedAt; // when port mapping was last turned on, for the "no router answered" note
   StreamSubscription<GroupEvent>? sub;
   Timer? roleTimer;
 
@@ -344,6 +371,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (Platform.isAndroid) _recoverPick();
     // Only macOS promotes (Options.Promote); a phone's role never changes.
     if (Platform.isMacOS) roleTimer = Timer.periodic(const Duration(seconds: 30), (_) => _readRole());
+    if (widget.state.portMap) askedAt = DateTime.now(); // on from before: asking since now
   }
 
   /// Promotion moves on its own clock (minutes), so it's polled, not
@@ -352,7 +380,8 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final r = await api.role();
       final m = await api.portMapping();
-      if (mounted && (r != role || m != mapping)) {
+      // Rebuilt while still waiting on a router too, for its minute's note.
+      if (mounted && (r != role || m != mapping || (widget.state.portMap && m.isEmpty))) {
         setState(() {
           role = r;
           mapping = m;
@@ -387,10 +416,17 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> refresh() async {
-    final gs = await api.groups();
-    final errs = await api.loadErrors();
-    final r = await api.role();
-    final m = Platform.isMacOS ? await api.portMapping() : '';
+    final List<GroupInfo> gs;
+    final List<String> errs;
+    final String r, m;
+    try {
+      gs = await api.groups();
+      errs = await api.loadErrors();
+      r = await api.role();
+      m = Platform.isMacOS ? await api.portMapping() : '';
+    } on GroupsError catch (_) {
+      return; // closed for a moment: a port-mapping switch reopening
+    }
     if (mounted) {
       setState(() {
         groups = gs;
@@ -466,11 +502,21 @@ class _HomeScreenState extends State<HomeScreen> {
                     delay: const Duration(milliseconds: 30),
                     child: _PortMapSwitch(
                       value: widget.state.portMap,
-                      status: mapping,
-                      onChanged: (v) async {
-                        setState(() => mapping = '');
-                        await widget.state.setPortMap(v);
-                      },
+                      status: widget.state.reopening ? '' : mapping,
+                      reopening: widget.state.reopening,
+                      unanswered: mapping.isEmpty &&
+                          askedAt != null &&
+                          DateTime.now().difference(askedAt!) > const Duration(minutes: 1),
+                      onChanged: widget.state.reopening
+                          ? null
+                          : (v) async {
+                              setState(() {
+                                mapping = '';
+                                askedAt = v ? DateTime.now() : null;
+                              });
+                              await widget.state.setPortMap(v);
+                              refresh();
+                            },
                     ),
                   ),
                 ],
