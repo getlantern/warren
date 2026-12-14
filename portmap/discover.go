@@ -502,10 +502,15 @@ const maxSweep = 128
 func (u *upnp) sweep(ctx context.Context, keep uint16) (int, error) {
 	type entry struct{ external, internal uint16 }
 	var stale []entry
+	var errs []error
 	for i := uint16(0); i < maxSweep; i++ {
 		_, ext, proto, port, client, _, desc, _, err := u.c.GetGenericPortMappingEntryCtx(ctx, i)
-		if err != nil {
-			break // past the last (713, SpecifiedArrayIndexInvalid), or the router won't say
+		if isEndOfTable(err) {
+			break
+		}
+		if err != nil { // the table not fully read: not done, try again later
+			errs = append(errs, err)
+			break
 		}
 		a, perr := netip.ParseAddr(strings.TrimSpace(client))
 		if !strings.EqualFold(proto, "UDP") || desc != description || perr != nil || a.Unmap() != u.local || port == keep {
@@ -521,12 +526,25 @@ func (u *upnp) sweep(ctx context.Context, keep uint16) (int, error) {
 		if !ok {
 			continue // a live socket holds it
 		}
-		if u.Unmap(ctx, e.internal, e.external) == nil {
+		if err := u.Unmap(ctx, e.internal, e.external); err != nil {
+			errs = append(errs, err) // left: not done, try again later
+		} else {
 			n++
 		}
 		_ = hold.Close()
 	}
-	return n, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		errs = append(errs, err)
+	}
+	return n, errors.Join(errs...)
+}
+
+// isEndOfTable reports a GetGenericPortMappingEntry past the last entry:
+// UPnP error 713, SpecifiedArrayIndexInvalid (or 714, which some routers
+// answer for it).
+func isEndOfTable(err error) bool {
+	var fault *soap.SOAPFaultError
+	return errors.As(err, &fault) && (fault.Detail.UPnPError.Errorcode == 713 || fault.Detail.UPnPError.Errorcode == 714)
 }
 
 // holdPort binds UDP port on local, which succeeds only if nothing on this

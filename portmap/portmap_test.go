@@ -693,3 +693,17 @@ func TestSlowSweepRenewsInTime(t *testing.T) {
 		t.Fatalf("renewed %v after the grant, past the 400ms lease", gap)
 	}
 }
+
+// A router whose sweeps never finish isn't listed at every renewal: after
+// maxSweeps tries, the run gives up on it.
+func TestSweepGivesUp(t *testing.T) {
+	g := &sweepingGateway{fakeGateway: newFake()}
+	g.life = 60 * time.Millisecond
+	g.fails.Store(1000)
+	m := Start(Config{Addr: at(6881), Discover: func(context.Context) ([]Gateway, error) { return []Gateway{g}, nil }})
+	defer m.Close()
+	waitFor(t, "many renewals", func() bool { n, _, _, _ := g.snapshot(); return n >= 8 })
+	if n := g.sweeps.Load(); n != maxSweeps {
+		t.Fatalf("swept %d times, want %d", n, maxSweeps)
+	}
+}

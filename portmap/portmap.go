@@ -80,6 +80,10 @@ const (
 	callBound      = 10 * time.Second // the requests to a router, after discovery
 	discoverBound  = 30 * time.Second // Discover in all (each phase has its own bound)
 	unmapBound     = 2 * time.Second
+	// maxSweeps bounds the sweeps tried in a run that don't finish: a
+	// router that answers the end of its table with some other error
+	// never lets one finish, and listing it at every renewal helps no one.
+	maxSweeps = 3
 )
 
 // grant is a forward the mapper may have made: asked for (answered or
@@ -97,13 +101,14 @@ type Mapper struct {
 	close   sync.Once
 	wg      sync.WaitGroup
 
-	mu    sync.Mutex
-	cur   Mapping
-	ok    bool
-	gw    Gateway // the one cur came from
-	stale bool    // Refresh: find the router again before renewing
-	swept bool    // an earlier run's leftovers swept from a router (once it finishes)
-	last  *grant  // the forward last asked for, until a delete confirms it gone
+	mu     sync.Mutex
+	cur    Mapping
+	ok     bool
+	gw     Gateway // the one cur came from
+	stale  bool    // Refresh: find the router again before renewing
+	swept  bool    // an earlier run's leftovers swept from a router (once it finishes)
+	sweeps int     // sweeps tried that didn't finish
+	last   *grant  // the forward last asked for, until a delete confirms it gone
 	// orphan is one whose delete failed when another was asked for (a
 	// router unreachable just then), retried at each release.
 	orphan *grant
@@ -372,6 +377,8 @@ func (m *Mapper) sweepOnce(ctx context.Context, gw Gateway, keep uint16, next ti
 	defer cancel()
 	if _, err := s.sweep(sctx, keep); err == nil {
 		m.swept = true
+	} else if m.sweeps++; m.sweeps >= maxSweeps {
+		m.swept = true // tried enough
 	}
 	return max(next-time.Since(start), 0)
 }

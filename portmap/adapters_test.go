@@ -30,6 +30,7 @@ type fakeIGD struct {
 	ports         map[string]string // external port → internal port, if not the same
 	descs         map[string]string // external port → description, if not "warren"
 	grab          []int             // ports a live run binds once the table's been listed
+	listFail      int               // GetGenericPortMappingEntry at this index fails (a 500, not 713), if set
 	grabbed       []*net.UDPConn
 	deleted       []string // external ports
 }
@@ -103,6 +104,10 @@ func (f *fakeIGD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			i := -1
 			if idx != nil {
 				fmt.Sscan(string(idx[1]), &i)
+			}
+			if f.listFail > 0 && i == f.listFail {
+				http.Error(w, "busy", http.StatusInternalServerError)
+				return
 			}
 			if i < 0 || i >= len(keys) {
 				for _, port := range f.grab { // listed: a live run takes its port now
@@ -419,5 +424,30 @@ func TestUPnPSweepPortTakenLate(t *testing.T) {
 	n, err := gws[0].(*upnp).sweep(context.Background(), 6881)
 	if err != nil || n != 0 {
 		t.Fatalf("sweep removed %d (%v): a port taken after listing lost its forward", n, err)
+	}
+}
+
+// A sweep that couldn't read the whole table isn't done: it reports an
+// error, so it's tried again. The end of the table (713) is success.
+func TestUPnPSweepIncomplete(t *testing.T) {
+	f := &fakeIGD{control: "/ctl"}
+	srv, gw := igdServer(t, f)
+	loc, _ := url.Parse(srv.URL + "/desc.xml")
+	gws, err := upnpAt(context.Background(), loc, gw, netip.MustParseAddr("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.entries = map[string]string{"40001": "192.168.1.55", "40002": "192.168.1.55"}
+	f.listFail = 1
+	f.mu.Unlock()
+	if _, err := gws[0].(*upnp).sweep(context.Background(), 6881); err == nil {
+		t.Fatal("a sweep cut off mid-table reported success")
+	}
+	f.mu.Lock()
+	f.listFail = 0
+	f.mu.Unlock()
+	if _, err := gws[0].(*upnp).sweep(context.Background(), 6881); err != nil {
+		t.Fatalf("a sweep that read to the end: %v", err)
 	}
 }
