@@ -33,6 +33,7 @@ class AppState extends ChangeNotifier {
   /// Set while setPortMap closes and reopens the groups: the home screen
   /// stays, and its switch waits.
   bool reopening = false;
+  bool pendingPortMap = false; // the choice being reopened with, shown meanwhile
   String _dir = '';
 
   static const _seedsKey = 'seeds', _nameKey = 'name', _versionKey = 'prefs-version', _portMapKey = 'portmap';
@@ -110,6 +111,7 @@ class AppState extends ChangeNotifier {
   Future<void> setPortMap(bool on) async {
     if (reopening || on == portMap || !open) return;
     reopening = true;
+    pendingPortMap = on;
     notifyListeners();
     try {
       try {
@@ -118,13 +120,14 @@ class AppState extends ChangeNotifier {
       try {
         await api.open(dir: _dir, seeds: seeds.isEmpty ? defaultBootstrap : seeds, portMap: on);
         portMap = on; // what the groups now run with
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool(_portMapKey, on);
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setBool(_portMapKey, on);
+        } catch (_) {} // unsaved: this run has it, the next starts as before
       } on GroupsError catch (e) {
         open = false;
         error = e.message;
       } catch (e) {
-        // storage, say: the groups may run with on unsaved; setup shows it
         open = false;
         error = '$e';
       }
@@ -373,7 +376,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    refresh();
+    refresh(quiet: true);
     sub = api.events.listen((e) {
       if (e.kind == 'members') refresh(quiet: true);
     });
@@ -469,6 +472,7 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Runs a create or join, the port-map switch waiting meanwhile: a
   /// reopen would close the groups under it.
   Future<void> _acting(Future<void> Function() f) async {
+    if (widget.state.reopening) return; // flipped while its dialog was up
     setState(() => acting++);
     try {
       await f();
@@ -543,7 +547,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   Reveal(
                     delay: const Duration(milliseconds: 30),
                     child: _PortMapSwitch(
-                      value: widget.state.portMap,
+                      value: widget.state.reopening ? widget.state.pendingPortMap : widget.state.portMap,
                       status: widget.state.reopening ? '' : mapping,
                       reopening: widget.state.reopening,
                       unanswered: mapping.isEmpty &&
