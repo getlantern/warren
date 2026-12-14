@@ -615,10 +615,12 @@ func TestRenewalChecksBoundAddress(t *testing.T) {
 	defer m.Close()
 	waitFor(t, "a mapping", func() bool { _, ok := m.Current(); return ok })
 	addr.Store(netip.MustParseAddrPort("192.168.1.99:6881"))
-	waitFor(t, "the mapping dropped", func() bool { _, ok := m.Current(); return !ok })
-	if _, held, _, _ := g.snapshot(); len(held) != 0 {
-		t.Fatalf("a forward to 192.168.1.20 kept for a socket on 192.168.1.99: %v", held)
-	}
+	// Both: Current clears before the forward's delete.
+	waitFor(t, "the mapping dropped and its forward deleted", func() bool {
+		_, ok := m.Current()
+		_, held, _, _ := g.snapshot()
+		return !ok && len(held) == 0
+	})
 }
 
 // sweepingGateway is a router that can list its table: sweep counts its
