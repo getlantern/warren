@@ -77,6 +77,7 @@ class MainActivity : FlutterActivity() {
             "groups" -> c.groups()
             "loadErrors" -> c.loadErrors()
             "role" -> c.role()
+            "portMapping" -> c.portMapping()
             "create" -> c.create(s("name"))
             "join" -> c.join(s("link"), s("name"))
             "invite" -> c.invite(s("group"), n("uses"), n("ttlSeconds"))

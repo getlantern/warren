@@ -26,7 +26,21 @@ class AppState extends ChangeNotifier {
   String name = '';
   String? error;
 
-  static const _seedsKey = 'seeds', _nameKey = 'name', _versionKey = 'prefs-version';
+  /// Whether to ask the router to forward this device's port: a choice,
+  /// since it opens a port to the internet. Only macOS offers it.
+  bool portMap = false;
+
+  /// Set while setPortMap closes and reopens the groups: the home screen
+  /// stays, and its switch waits.
+  bool reopening = false;
+  bool pendingPortMap = false; // the choice being reopened with, shown meanwhile
+
+  /// What closing the groups for a reopen reported, if it failed (a save,
+  /// say): the reopen goes on, but the person hears changes may be lost.
+  String? reopenWarning;
+  String _dir = '';
+
+  static const _seedsKey = 'seeds', _nameKey = 'name', _versionKey = 'prefs-version', _portMapKey = 'portmap';
 
   /// Whether the last connect failed for want of a name, not the bootstrap.
   bool nameMissing = false;
@@ -44,6 +58,7 @@ class AppState extends ChangeNotifier {
     }
     seeds = prefs.getString(_seedsKey) ?? '';
     name = prefs.getString(_nameKey) ?? '';
+    portMap = Platform.isMacOS && (prefs.getBool(_portMapKey) ?? false);
     if (name.isNotEmpty) await connect(seeds.isEmpty ? defaultBootstrap : seeds, name);
     notifyListeners();
   }
@@ -63,9 +78,20 @@ class AppState extends ChangeNotifier {
     var opened = false;
     try {
       final dir = await getApplicationSupportDirectory();
-      await api.open(dir: '${dir.path}/groups', seeds: seeds);
+      _dir = '${dir.path}/groups';
+      final pm = portMap; // what this open asks for: saved as such
+      await api.open(dir: _dir, seeds: seeds, portMap: pm);
       opened = true;
+      portMap = pm;
       final prefs = await SharedPreferences.getInstance();
+      // As opened, from setup's switch too. Unsaved, the next launch would
+      // start otherwise (it could open a port switched off): said on the
+      // home screen, under the switch.
+      reopenWarning = null;
+      if (!await prefs.setBool(_portMapKey, pm)) {
+        reopenWarning = 'Couldn\'t save this choice: the next launch may start with the port '
+            '${pm ? 'closed' : 'open'}, until you switch it again.';
+      }
       if (seeds == defaultBootstrap) {
         await prefs.remove(_seedsKey);
         seeds = '';
@@ -87,6 +113,54 @@ class AppState extends ChangeNotifier {
       } catch (_) {}
     }
     notifyListeners();
+  }
+
+  /// Turns port mapping on or off from the home screen, saved. The binding
+  /// fixes it for a client's life, so the groups are closed and opened
+  /// again, in place: the home screen stays (showing it), and only a reopen
+  /// that fails goes back to setup, with its error. One at a time.
+  Future<void> setPortMap(bool on) async {
+    if (reopening || on == portMap || !open) return;
+    reopening = true;
+    pendingPortMap = on;
+    reopenWarning = null;
+    notifyListeners();
+    try {
+      try {
+        await api.close();
+      } on GroupsError catch (e) {
+        // Already closed is nothing; anything else (a save that failed) is
+        // said once the groups are back.
+        if (e.code != 'closed') reopenWarning = 'Closing your groups reported: ${e.message}. Recent changes may not be saved.';
+      } catch (e) {
+        reopenWarning = 'Closing your groups reported: $e. Recent changes may not be saved.';
+      }
+      try {
+        await api.open(dir: _dir, seeds: seeds.isEmpty ? defaultBootstrap : seeds, portMap: on);
+        portMap = on; // what the groups now run with
+        // Unsaved, this run has it but the next launch starts as before:
+        // said, since that could reopen a port switched off.
+        var saved = false;
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          saved = await prefs.setBool(_portMapKey, on);
+        } catch (_) {}
+        if (!saved) {
+          final note = 'Couldn\'t save this choice: the next launch starts with the port ${on ? 'closed' : 'open'}, '
+              'as before, until you switch it again.';
+          reopenWarning = reopenWarning == null ? note : '$reopenWarning $note';
+        }
+      } on GroupsError catch (e) {
+        open = false;
+        error = e.message;
+      } catch (e) {
+        open = false;
+        error = '$e';
+      }
+    } finally {
+      reopening = false;
+      notifyListeners();
+    }
   }
 }
 
@@ -228,6 +302,16 @@ class _SetupScreenState extends State<SetupScreen> {
                       style: Burrow.body(13, color: Burrow.ember)),
                 ],
               ],
+              if (Platform.isMacOS) ...[
+                // Not under Advanced: it opens a port to the internet, so it's
+                // in sight whenever it's on.
+                const SizedBox(height: 14),
+                _PortMapSwitch(
+                    value: widget.state.portMap,
+                    onChanged: busy ? null : (v) => setState(() => widget.state.portMap = v),
+                    status: '',
+                    setup: true),
+              ],
               if (widget.state.error != null) ...[
                 const SizedBox(height: 14),
                 Text(widget.state.error!, style: Burrow.body(14, color: Burrow.ember)),
@@ -260,6 +344,64 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
+/// The switch for asking the router to forward this device's port, with
+/// what it forwards once it does.
+class _PortMapSwitch extends StatelessWidget {
+  const _PortMapSwitch(
+      {required this.value,
+      required this.onChanged,
+      required this.status,
+      this.reopening = false,
+      this.unanswered = false,
+      this.setup = false,
+      this.warning});
+  final bool value;
+  final ValueChanged<bool>? onChanged; // null while reopening
+  final String status;
+  final bool reopening; // the groups being reopened with the new choice
+  final bool unanswered; // asked a minute ago, and no router has answered
+  final bool setup; // on the setup screen: nothing is asking yet
+  final String? warning; // what a reopen's close reported
+
+  @override
+  Widget build(BuildContext context) {
+    // One control to a screen reader: the title and its state with the switch.
+    return MergeSemantics(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('Open a port on my router', style: Burrow.body(14, color: Burrow.parchment)),
+              const SizedBox(height: 2),
+              Text(
+                reopening
+                    ? 'Reopening your groups\u2026'
+                    : !value
+                        ? 'Lets strangers reach this Mac, so it can route for the group network (UPnP or NAT-PMP).'
+                        : setup
+                            ? 'Will ask the router when you connect.'
+                            : status.isNotEmpty
+                                ? 'Forwarded: $status'
+                                : unanswered
+                                    ? 'No router has answered yet: its UPnP or NAT-PMP may be off. Still asking.'
+                                    : 'Asking the router\u2026',
+                style: value && status.isNotEmpty && !setup
+                    ? Burrow.mono(12, color: Burrow.lantern)
+                    : Burrow.body(12, color: Burrow.dust),
+              ),
+            ]),
+          ),
+          Switch(value: value, onChanged: onChanged, activeTrackColor: Burrow.lantern),
+        ]),
+        if (warning != null) ...[
+          const SizedBox(height: 6),
+          Text(warning!, style: Burrow.body(12, color: Burrow.ember)),
+        ],
+      ]),
+    );
+  }
+}
+
 /// What the greeting adds for a device promoted, or trying to be.
 String _roleNote(String role) => switch (role) {
       'trying' => ' · trying to route',
@@ -271,6 +413,9 @@ class _HomeScreenState extends State<HomeScreen> {
   List<GroupInfo> groups = [];
   List<String> loadErrors = [];
   String role = 'read-only';
+  String mapping = ''; // the router's forward, if any (macOS)
+  int acting = 0; // creates and joins under way
+  DateTime? askedAt; // when port mapping was last turned on, for the "no router answered" note
   StreamSubscription<GroupEvent>? sub;
   Timer? roleTimer;
 
@@ -279,13 +424,14 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    refresh();
+    refresh(quiet: true);
     sub = api.events.listen((e) {
-      if (e.kind == 'members') refresh();
+      if (e.kind == 'members') refresh(quiet: true);
     });
     if (Platform.isAndroid) _recoverPick();
     // Only macOS promotes (Options.Promote); a phone's role never changes.
     if (Platform.isMacOS) roleTimer = Timer.periodic(const Duration(seconds: 30), (_) => _readRole());
+    if (widget.state.portMap) askedAt = DateTime.now(); // on from before: asking since now
   }
 
   /// Promotion moves on its own clock (minutes), so it's polled, not
@@ -293,8 +439,27 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _readRole() async {
     try {
       final r = await api.role();
-      if (mounted && r != role) setState(() => role = r);
+      final m = await api.portMapping();
+      _noteMapping(m);
+      // Rebuilt while still waiting on a router too, for its minute's note.
+      if (mounted && (r != role || m != mapping || (widget.state.portMap && m.isEmpty))) {
+        setState(() {
+          role = r;
+          mapping = m;
+        });
+      }
     } on GroupsError catch (_) {} // closing
+  }
+
+  /// Restarts the "no router answered" minute: a forward that was there and
+  /// went (a lease lapsed, a router rebooted) is asked for afresh, not
+  /// never answered.
+  void _noteMapping(String m) {
+    if (m.isNotEmpty) {
+      askedAt = null;
+    } else if (mapping.isNotEmpty || (widget.state.portMap && askedAt == null)) {
+      askedAt = DateTime.now();
+    }
   }
 
   /// Shares a photo picked while Android killed the app (the gallery open),
@@ -322,27 +487,58 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
-  Future<void> refresh() async {
-    final gs = await api.groups();
-    final errs = await api.loadErrors();
-    final r = await api.role();
+  /// Reads the groups again. A quiet one (an event's, the timer's, a
+  /// pull's) shrugs off the groups being closed for a moment, a port-map
+  /// switch reopening them; create and join need the list, so theirs
+  /// throws.
+  Future<void> refresh({bool quiet = false}) async {
+    final List<GroupInfo> gs;
+    final List<String> errs;
+    final String r, m;
+    try {
+      gs = await api.groups();
+      errs = await api.loadErrors();
+      r = await api.role();
+      m = Platform.isMacOS ? await api.portMapping() : '';
+      _noteMapping(m);
+    } on GroupsError catch (_) {
+      if (!quiet) {
+        rethrow;
+      }
+      return; // closed for a moment: a port-mapping switch reopening
+    }
     if (mounted) {
       setState(() {
         groups = gs;
         loadErrors = errs;
         role = r;
+        mapping = m;
       });
+    }
+  }
+
+  /// Runs a create or join, the port-map switch waiting meanwhile: a
+  /// reopen would close the groups under it.
+  Future<void> _acting(Future<void> Function() f) async {
+    if (widget.state.reopening) return; // flipped while its dialog was up
+    setState(() => acting++);
+    try {
+      await f();
+    } finally {
+      if (mounted) {
+        setState(() => acting--);
+      }
     }
   }
 
   Future<void> create() async {
     final name = await _ask(context, title: 'Dig a new burrow', label: 'Group name', action: 'Create');
     if (name == null || name.isEmpty || !mounted) return;
-    await _guard(context, () async {
-      final id = await api.create(name);
-      await refresh();
-      if (mounted) _openChat(groups.firstWhere((g) => g.id == id));
-    });
+    await _acting(() => _guard(context, () async {
+          final id = await api.create(name);
+          await refresh();
+          if (mounted) _openChat(groups.firstWhere((g) => g.id == id));
+        }));
   }
 
   Future<void> join() async {
@@ -353,7 +549,7 @@ class _HomeScreenState extends State<HomeScreen> {
         title: 'Join through an invite', label: 'Invite link', action: 'Join', initial: start, mono: true);
     if (link == null || link.isEmpty) return;
     if (!mounted) return;
-    await _guard(context, () async {
+    await _acting(() => _guard(context, () async {
       final id = await api.join(link, widget.state.name);
       // Gated from the moment the membership is saved: killed during the
       // sync below, the group reopens gated, not open to posts.
@@ -369,13 +565,13 @@ class _HomeScreenState extends State<HomeScreen> {
       if (caughtUp) await prefs.remove(historyKey(id));
       await refresh();
       if (mounted) _openChat(groups.firstWhere((g) => g.id == id), historyPending: !caughtUp);
-    }, busy: 'Finding the burrow…');
+    }, busy: 'Finding the burrow…'));
   }
 
   Future<void> _openChat(GroupInfo g, {bool historyPending = false}) async {
     await Navigator.of(context)
         .push(MaterialPageRoute(builder: (_) => ChatScreen(api: api, group: g, historyPending: historyPending)));
-    await refresh(); // a restore ended there, say
+    await refresh(quiet: true); // a restore ended there, say
   }
 
   @override
@@ -386,7 +582,7 @@ class _HomeScreenState extends State<HomeScreen> {
           child: RefreshIndicator(
             color: Burrow.lantern,
             backgroundColor: Burrow.soil,
-            onRefresh: refresh,
+            onRefresh: () => refresh(quiet: true),
             child: ListView(
               padding: const EdgeInsets.fromLTRB(24, 32, 24, 120),
               children: [
@@ -394,6 +590,31 @@ class _HomeScreenState extends State<HomeScreen> {
                   child: Text('hello, ${widget.state.name.toLowerCase()}${_roleNote(role)}',
                       style: Burrow.mono(13, color: Burrow.lantern)),
                 ),
+                if (Platform.isMacOS) ...[
+                  const SizedBox(height: 10),
+                  Reveal(
+                    delay: const Duration(milliseconds: 30),
+                    child: _PortMapSwitch(
+                      value: widget.state.reopening ? widget.state.pendingPortMap : widget.state.portMap,
+                      status: widget.state.reopening ? '' : mapping,
+                      reopening: widget.state.reopening,
+                      warning: widget.state.reopenWarning,
+                      unanswered: mapping.isEmpty &&
+                          askedAt != null &&
+                          DateTime.now().difference(askedAt!) > const Duration(minutes: 1),
+                      onChanged: widget.state.reopening || acting > 0
+                          ? null
+                          : (v) async {
+                              setState(() {
+                                mapping = '';
+                                askedAt = v ? DateTime.now() : null;
+                              });
+                              await widget.state.setPortMap(v);
+                              refresh(quiet: true);
+                            },
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Reveal(delay: const Duration(milliseconds: 60), child: Text('Your burrows', style: Burrow.display(38))),
                 const SizedBox(height: 28),
@@ -428,7 +649,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 for (final (i, g) in groups.indexed)
                   Reveal(
                     delay: Duration(milliseconds: 120 + 60 * i),
-                    child: _GroupTile(group: g, onTap: () => _openChat(g)),
+                    child: _GroupTile(group: g, onTap: widget.state.reopening ? null : () => _openChat(g)),
                   ),
               ],
             ),
@@ -438,9 +659,10 @@ class _HomeScreenState extends State<HomeScreen> {
       bottomNavigationBar: SafeArea(
         minimum: const EdgeInsets.fromLTRB(24, 0, 24, 16),
         child: Row(children: [
-          Expanded(child: OutlinedButton(onPressed: join, child: const Text('Join'))),
+          Expanded(child: OutlinedButton(onPressed: widget.state.reopening ? null : join, child: const Text('Join'))),
           const SizedBox(width: 12),
-          Expanded(child: FilledButton(onPressed: create, child: const Text('New group'))),
+          Expanded(
+              child: FilledButton(onPressed: widget.state.reopening ? null : create, child: const Text('New group'))),
         ]),
       ),
     );
@@ -450,7 +672,7 @@ class _HomeScreenState extends State<HomeScreen> {
 class _GroupTile extends StatelessWidget {
   const _GroupTile({required this.group, required this.onTap});
   final GroupInfo group;
-  final VoidCallback onTap;
+  final VoidCallback? onTap; // null while the groups reopen
 
   @override
   Widget build(BuildContext context) {

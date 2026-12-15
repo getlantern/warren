@@ -64,6 +64,28 @@ void main() {
     expect((await Groups().messages('g')).single.file!.name, '2024');
   });
 
+  test('open passes the port-mapping choice, off unless asked', () async {
+    final seen = <Object?>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'open');
+      seen.add((call.arguments as Map)['portMap']);
+      return null;
+    });
+    await Groups().open(dir: '/d', seeds: 's');
+    await Groups().open(dir: '/d', seeds: 's', portMap: true);
+    expect(seen, [false, true]);
+  });
+
+  test('portMapping passes through, empty if none', () async {
+    final answers = ['UPnP 198.51.100.7:6881', null];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'portMapping');
+      return answers.removeAt(0);
+    });
+    expect(await Groups().portMapping(), 'UPnP 198.51.100.7:6881');
+    expect(await Groups().portMapping(), '');
+  });
+
   test('role passes through, read-only if none', () async {
     final roles = ['router', null];
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
